@@ -17,11 +17,16 @@
 use crate::common::drain;
 use crate::host_paths::{Knobs, engine, write_pkg};
 use anyhow::Context as _;
-use heph::engine::{Engine, OutputMatcher, ResultOptions};
+use hcore::hasync::Cancellable;
+use heph::engine::driver_managed::{ManagedDriver, ManagedRunRequest, ManagedRunResponse};
+use heph::engine::{Engine, OutputMatcher, PluginParts, ResultOptions};
 use heph::htaddr::parse_addr;
 use heph::htmatcher::Matcher;
+use heph::{pluginbuildfile, pluginexec};
+use hplugin::driver::{self, RunInput, inputartifact};
+use hplugin_oci::pluginoci;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 /// `mid` reads `hp`; `top` reads `mid`.
 const BUILD: &str = r#"
@@ -1393,5 +1398,496 @@ async fn a_realizing_miss_is_counted_once() -> anyhow::Result<()> {
         }
     }
     assert_eq!(seen, ["asked", "local miss", "remote miss", "outcome"]);
+    Ok(())
+}
+
+// ---- What a run is told ----
+
+/// The inputs of each run, in their order.
+type Runs = Arc<Mutex<Vec<Vec<RunInput>>>>;
+
+/// The bash driver under the name `told`, which keeps what each run was given.
+struct Told {
+    bash: pluginexec::Driver,
+    runs: Runs,
+}
+
+#[async_trait::async_trait]
+impl ManagedDriver for Told {
+    fn config(&self, _: driver::ConfigRequest) -> anyhow::Result<driver::ConfigResponse> {
+        let name = "told".to_owned();
+        Ok(driver::ConfigResponse { name })
+    }
+    fn schema(&self) -> driver::DriverSchema {
+        ManagedDriver::schema(&self.bash)
+    }
+    async fn parse(
+        &self,
+        req: driver::ParseRequest,
+        ctoken: &(dyn Cancellable + Send + Sync),
+    ) -> anyhow::Result<driver::ParseResponse> {
+        ManagedDriver::parse(&self.bash, req, ctoken).await
+    }
+    async fn apply_transitive(
+        &self,
+        req: driver::ApplyTransitiveRequest,
+        ctoken: &(dyn Cancellable + Send + Sync),
+    ) -> anyhow::Result<driver::ApplyTransitiveResponse> {
+        ManagedDriver::apply_transitive(&self.bash, req, ctoken).await
+    }
+    async fn run<'a, 'io>(
+        &self,
+        req: ManagedRunRequest<'a, 'io>,
+        ctoken: &(dyn Cancellable + Send + Sync),
+    ) -> anyhow::Result<ManagedRunResponse> {
+        let inputs = req.inputs.iter().map(|i| i.input.clone()).collect();
+        self.runs.lock().expect("runs").push(inputs);
+        ManagedDriver::run(&self.bash, req, ctoken).await
+    }
+}
+
+/// A workspace whose `//pkg` is `build`, with the drivers `told`, `bash`, `exec`
+/// and those of `oci`. No host tool is on a target's `PATH`: a `run` has the
+/// shell's builtins.
+fn told(build: &str) -> anyhow::Result<(htestkit::Workspace, Runs)> {
+    let runs = Runs::default();
+    let bash = pluginexec::Driver::new_bash();
+    let driver = Told {
+        bash,
+        runs: Arc::clone(&runs),
+    };
+    let ws = htestkit::WorkspaceBuilder::new()?
+        .with_provider(|init| {
+            Box::new(pluginbuildfile::Provider::new(
+                init.root.to_path_buf(),
+                init.runtime.clone(),
+                Arc::clone(&init.functions),
+            ))
+        })
+        .with_managed_driver(Box::new(pluginexec::Driver::new_bash()))
+        .with_managed_driver(Box::new(pluginexec::Driver::new_exec()))
+        .with_managed_driver(Box::new(driver))
+        .with_plugin("oci", |_| {
+            Ok(PluginParts::default()
+                .with_managed_driver(Box::new(pluginoci::layer::Driver::new()))
+                .with_managed_driver(Box::new(pluginoci::image::Driver::new()))
+                .with_managed_driver(Box::new(pluginoci::push::Driver::new())))
+        })
+        .build()?;
+    ws.write_build_file("pkg", build);
+    Ok((ws, runs))
+}
+
+/// Deps of each kind. `twins` has the same bytes at the same path in two groups.
+const DEPS: &str = r#"
+target(name = "plain", driver = "bash", out = "plain.txt", run = "echo plain > $OUT")
+target(name = "out", driver = "bash", cache = {"key_on": "output"}, support_files = ["out.sup"],
+       out = "out.txt", run = "echo out > $OUT; echo sup > out.sup")
+target(name = "ins", driver = "bash", cache = {"key_on": "inputs"}, support_files = ["ins.sup"],
+       out = "ins.txt", run = "echo ins > $OUT; echo sup > ins.sup")
+target(name = "twins", driver = "bash", cache = {"key_on": "inputs"},
+       out = {"a": "same.txt", "b": "same.txt", "c": "c.txt"},
+       run = "echo same > $OUT_A; echo c > $OUT_C")
+target(name = "twins_out", driver = "bash",
+       out = {"a": "same.txt", "b": "same.txt", "c": "c.txt"},
+       run = "echo same > $OUT_A; echo c > $OUT_C")
+target(name = "g", driver = "group", deps = [":ins", ":out"])
+target(name = "gg", driver = "group", deps = [":g", ":plain"])
+target(name = "moved_ins", driver = "relocate", dep = ":ins", prefix = "moved")
+target(name = "moved_out", driver = "relocate", dep = ":out", prefix = "moved")
+target(name = "moved_g", driver = "relocate", dep = ":g", prefix = "moved")
+target(name = "g_moved", driver = "group", deps = [":moved_ins", ":out"])
+"#;
+
+/// `input` in one line: where it is from, its files, and what its driver is
+/// told of its hash.
+fn line(input: &RunInput) -> anyhow::Result<String> {
+    let mut files = Vec::new();
+    for entry in input.artifact.content.walk()? {
+        files.push(entry?.path.display().to_string());
+    }
+    files.sort();
+    let hashout = input.hashout()?;
+    let of_content = input.artifact.content.hashout()?;
+    assert!(!of_content.is_empty() && !of_content.contains(':'));
+    let told = match hashout {
+        None => "nothing",
+        Some(hash) if hash == of_content => "hash",
+        Some(_) => "another hash",
+    };
+    let support = match input.artifact.r#type {
+        inputartifact::Type::Support => "support ",
+        _ => "",
+    };
+    let from = &input.source_addr.name;
+    Ok(format!("{from} {support}{}: {told}", files.join("+")))
+}
+
+/// A run is told the hash of an input's content exactly when the key of its
+/// target holds it. What stands between the two, a group, doesn't matter; a
+/// `relocate` is a target of its own, keyed on its output.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_is_told_the_hashes_that_its_key_holds() -> anyhow::Result<()> {
+    const INS: [&str; 2] = [
+        "ins pkg/ins.txt: nothing",
+        "ins support pkg/ins.sup: nothing",
+    ];
+    const OUT: [&str; 2] = ["out pkg/out.txt: hash", "out support pkg/out.sup: hash"];
+    const OUT_UNHASHED: [&str; 2] = [
+        "out pkg/out.txt: nothing",
+        "out support pkg/out.sup: nothing",
+    ];
+    let both = [INS, OUT].concat();
+    let rows: &[(&str, &[&str])] = &[
+        (r#"deps = [":plain"]"#, &["plain pkg/plain.txt: hash"]),
+        (r#"deps = [":out"]"#, &OUT),
+        (r#"deps = [":ins"]"#, &INS),
+        (r#"tools = [":ins"]"#, &INS),
+        (r#"deps = [":out", ":ins"]"#, &both),
+        (r#"deps = [":g"]"#, &both),
+        (r#"tools = [":g"]"#, &both),
+        (
+            r#"deps = [":gg"]"#,
+            &[&both[..], &["plain pkg/plain.txt: hash"]].concat(),
+        ),
+        (
+            r#"deps = [":moved_ins"]"#,
+            &[
+                "moved_ins moved/pkg/ins.txt: hash",
+                "moved_ins support pkg/ins.sup: hash",
+            ],
+        ),
+        (
+            r#"deps = [":moved_out"]"#,
+            &[
+                "moved_out moved/pkg/out.txt: hash",
+                "moved_out support pkg/out.sup: hash",
+            ],
+        ),
+        (
+            r#"deps = [":moved_g"]"#,
+            &[
+                "moved_g moved/pkg/ins.txt: hash",
+                "moved_g moved/pkg/out.txt: hash",
+                "moved_g support pkg/ins.sup: hash",
+                "moved_g support pkg/out.sup: hash",
+            ],
+        ),
+        (
+            r#"deps = [":g_moved"]"#,
+            &[
+                "moved_ins moved/pkg/ins.txt: hash",
+                "moved_ins support pkg/ins.sup: hash",
+                OUT[0],
+                OUT[1],
+            ],
+        ),
+        (
+            r#"deps = [":twins"]"#,
+            &[
+                "twins pkg/c.txt: nothing",
+                "twins pkg/same.txt: nothing",
+                "twins pkg/same.txt: nothing",
+            ],
+        ),
+        (r#"deps = [":twins|b"]"#, &["twins pkg/same.txt: nothing"]),
+        (
+            r#"deps = [":twins_out"]"#,
+            &[
+                "twins_out pkg/c.txt: hash",
+                "twins_out pkg/same.txt: hash",
+                "twins_out pkg/same.txt: hash",
+            ],
+        ),
+        // One dep twice: each time as its own input says.
+        (
+            r#"deps = [":ins"], tools = [":ins"]"#,
+            &[INS[0], INS[0], INS[1], INS[1]],
+        ),
+        (
+            r#"deps = [":out"], tools = [":out"]"#,
+            &[OUT[0], OUT[0], OUT[1], OUT[1]],
+        ),
+        // No key covers a dep that isn't hashed, whatever its target says.
+        (r#"runtime_deps = [":out"]"#, &OUT_UNHASHED),
+        (r#"runtime_deps = [":ins"]"#, &INS),
+        (r#"runtime_deps = [":g"]"#, &[INS, OUT_UNHASHED].concat()),
+        // Hashed and not: each time as its own input says.
+        (
+            r#"deps = [":out"], runtime_deps = [":out"]"#,
+            &[OUT[0], OUT_UNHASHED[0], OUT[1], OUT_UNHASHED[1]],
+        ),
+        (
+            r#"deps = [":ins"], runtime_deps = [":ins"]"#,
+            &[INS[0], INS[0], INS[1], INS[1]],
+        ),
+        // Two inputs of one id, of which the target's own source is hashed.
+        (
+            r#"runtime_deps = ["//@heph/introspect:outputs", ":out"], codegen = "in_place""#,
+            &["file pkg/@SELF@: hash", OUT_UNHASHED[0], OUT_UNHASHED[1]],
+        ),
+    ];
+    let mut build = DEPS.to_owned();
+    for (i, (deps, _)) in rows.iter().enumerate() {
+        build += &format!(
+            "target(name = \"use{i}\", driver = \"told\", {deps}, out = \"u{i}\", \
+             run = \"echo {i} > $OUT\")\n"
+        );
+    }
+    let (ws, runs) = told(&build)?;
+    for (i, (deps, want)) in rows.iter().enumerate() {
+        let file = format!("u{i}");
+        if deps.contains("introspect") {
+            ws.write_file(&format!("pkg/{file}"), "the source");
+        }
+        let built = ws.run(&format!("//pkg:use{i}")).await;
+        built.with_context(|| (*deps).to_owned())?;
+        let run = runs.lock().expect("runs").pop().context("it ran")?;
+        let mut lines = run.iter().map(line).collect::<anyhow::Result<Vec<_>>>()?;
+        lines.sort();
+        let want = want.iter().map(|line| line.replace("@SELF@", &file));
+        assert_eq!(lines, want.collect::<Vec<_>>(), "{deps}");
+    }
+    Ok(())
+}
+
+/// Two deps whose files share a directory, and what they were built with.
+const SHARED_DIR: &str = r#"
+target(name = "a", driver = "bash", cache = {"key_on": "@ON@"}, out = "d/a.txt",
+       run = "read x < @STORE@/a; echo $x > $OUT")
+target(name = "b", driver = "bash", cache = {"key_on": "@ON@"}, out = "d/b.txt",
+       run = "read x < @STORE@/b; echo $x > $OUT")
+target(name = "bash", driver = "bash", deps = {"in": [":a", ":b"]}, read_only_deps = ["in"],
+       out = "o.txt", run = "for f in $SRC_IN; do echo ${f#$WORKSPACE_ROOT/}; done > $OUT")
+target(name = "exec", driver = "exec", deps = {"in": [":a", ":b"]}, read_only_deps = ["in"],
+       out = "o.txt",
+       run = ["/bin/sh", "-c", "for f in $SRC_IN; do echo ${f#$WORKSPACE_ROOT/}; done > $OUT"])
+"#;
+
+/// What this mode rests on: two machines whose `a` and `b` have other bytes
+/// give `bash` and `exec` one key, so they must make the same there. Linked
+/// read-only, the first dep is listed as the directory and the second as its
+/// file, so a run sees in `$SRC` which came first. With `"output"` that goes by
+/// their content, and the key says which it was.
+#[tokio::test(flavor = "multi_thread")]
+async fn one_key_gives_one_src_whatever_the_content() -> anyhow::Result<()> {
+    // The store of both machines: it is in the command, so in the key.
+    let store = tempfile::tempdir()?;
+    for on in ["inputs", "output"] {
+        let mut machines = Vec::new();
+        // By the hash of its content, `a` is first and then second.
+        for (a, b, a_is_first) in [("1", "2", true), ("4", "3", false)] {
+            std::fs::write(store.path().join("a"), format!("{a}\n"))?;
+            std::fs::write(store.path().join("b"), format!("{b}\n"))?;
+            let build = SHARED_DIR.replace("@STORE@", &store.path().display().to_string());
+            let (ws, _) = told(&build.replace("@ON@", on))?;
+            let mut hashes = Vec::new();
+            for dep in ["//pkg:a", "//pkg:b"] {
+                let built = ws.run(dep).await?;
+                let [artifact] = built.artifacts.as_slice() else {
+                    anyhow::bail!("{dep} has one output");
+                };
+                hashes.push(artifact.hashout()?);
+            }
+            assert_eq!(hashes.is_sorted(), a_is_first, "{hashes:?}");
+            let mut made = Vec::new();
+            for driver in ["bash", "exec"] {
+                let addr = format!("//pkg:{driver}");
+                let src = htestkit::artifact_string(&*ws.run(&addr).await?);
+                assert!(
+                    ["pkg/d\npkg/d/a.txt\n", "pkg/d\npkg/d/b.txt\n"].contains(&src.as_str()),
+                    "{src}"
+                );
+                made.push((key(&ws.engine, &addr).await?.0, src));
+            }
+            machines.push(made);
+        }
+        let [first, second] = machines.as_slice() else {
+            anyhow::bail!("two machines");
+        };
+        for (first, second) in first.iter().zip(second) {
+            if on == "inputs" {
+                assert_eq!(first, second);
+            } else {
+                assert_ne!(first.0, second.0, "the key");
+                assert_ne!(first.1, second.1, "what is made");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A registry that has every blob, and says which requests it got.
+fn registry() -> anyhow::Result<(String, Arc<Mutex<Vec<String>>>)> {
+    use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let at = listener.local_addr()?.to_string();
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let log = Arc::clone(&asked);
+    std::thread::spawn(move || {
+        while let Ok((socket, _)) = listener.accept() {
+            let answer = || -> std::io::Result<()> {
+                let mut from = BufReader::new(&socket);
+                let mut request = String::new();
+                from.read_line(&mut request)?;
+                let mut length = 0;
+                loop {
+                    let mut header = String::new();
+                    from.read_line(&mut header)?;
+                    if header.trim().is_empty() {
+                        break;
+                    }
+                    if let Some((name, value)) = header.split_once(':')
+                        && name.eq_ignore_ascii_case("content-length")
+                    {
+                        length = value.trim().parse().unwrap_or(0);
+                    }
+                }
+                std::io::copy(&mut from.take(length), &mut std::io::sink())?;
+                let mut words = request.split_whitespace();
+                let (method, path) = (words.next(), words.next().unwrap_or_default());
+                let head = match method {
+                    Some("PUT") => format!("201 Created\r\nLocation: {path}"),
+                    _ => "200 OK".to_owned(),
+                };
+                let method = method.unwrap_or_default();
+                log.lock().expect("log").push(format!("{method} {path}"));
+                write!(
+                    &socket,
+                    "HTTP/1.1 {head}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+            };
+            // A client that went away is no concern of the next one.
+            drop(answer());
+        }
+    });
+    Ok((at, asked))
+}
+
+/// `oci.push` with `${image_hashout}` makes the tag of the image's content,
+/// which the key of a push of a `"key_on": "inputs"` image doesn't hold: it
+/// fails, and has asked the registry nothing. Otherwise it pushes, and the tag
+/// is the hash.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_push_makes_no_tag_of_what_its_key_does_not_hold() -> anyhow::Result<()> {
+    let (at, asked) = registry()?;
+    let mut build = r#"
+target(name = "conf", driver = "bash", run = "echo k=v > $OUT", out = "app.conf")
+target(name = "etc", driver = "oci.layer", srcs = [":conf"], prefix = "/etc")
+target(name = "ins", driver = "oci.image", layers = [":etc"], platforms = ["linux/amd64"],
+       cache = {"key_on": "inputs"})
+target(name = "out", driver = "oci.image", layers = [":etc"], platforms = ["linux/amd64"],
+       cache = {"key_on": "output"})
+target(name = "default", driver = "oci.image", layers = [":etc"], platforms = ["linux/amd64"])
+target(name = "g_ins", driver = "group", deps = [":ins"])
+target(name = "g_out", driver = "group", deps = [":out"])
+target(name = "moved_ins", driver = "relocate", dep = ":ins[**/*.tar]", prefix = "moved")
+"#
+    .to_owned();
+    // The image, the tag, and the target that has the hash of the tag, or in
+    // whose place it is refused.
+    let rows = [
+        ("ins", "v-${image_hashout}", Err("ins")),
+        ("g_ins", "v-${image_hashout}", Err("ins")),
+        ("ins", "fixed", Ok(None)),
+        ("g_ins", "fixed", Ok(None)),
+        ("out", "v-${image_hashout}", Ok(Some("out"))),
+        ("g_out", "v-${image_hashout}", Ok(Some("out"))),
+        ("default", "v-${image_hashout}", Ok(Some("default"))),
+        ("moved_ins", "v-${image_hashout}", Ok(Some("moved_ins"))),
+    ];
+    for (i, (image, tag, _)) in rows.iter().enumerate() {
+        build += &format!(
+            "target(name = \"push{i}\", driver = \"oci.push\", image = \":{image}\", \
+             ref = \"{at}/app:{tag}\", insecure = True)\n"
+        );
+    }
+    let (ws, _) = told(&build)?;
+    for (i, (image, tag, want)) in rows.into_iter().enumerate() {
+        asked.lock().expect("asked").clear();
+        let pushed = ws.run(&format!("//pkg:push{i}")).await;
+        let asked = asked.lock().expect("asked").clone();
+        let tag = match want {
+            Err(of) => {
+                let why = pushed.err().context("the key holds no hash")?;
+                assert_eq!(
+                    format!("{why:#}"),
+                    format!(
+                        "//pkg:push{i}: substitute oci_push `ref`: `ref` of \
+                         //pkg:push{i} uses `${{image_hashout}}`, the hash of the content of the \
+                         image //pkg:{of}. heph can't give it: //pkg:{of} has `\"key_on\": \
+                         \"inputs\"` in its `cache` (written there, or its driver's default), so \
+                         heph goes by what the image is built from and would not notice other \
+                         content. Set `\"key_on\": \"output\"` in the `cache` of //pkg:{of}, or \
+                         write `ref` without `${{image_hashout}}`."
+                    )
+                );
+                assert_eq!(asked, Vec::<String>::new(), "{image}");
+                continue;
+            }
+            Ok(None) => tag.to_owned(),
+            Ok(Some(of)) => {
+                let image = ws.run_addr_outputs(&format!("//pkg:{of}"), &[""]).await?;
+                let [archive] = image.artifacts.as_slice() else {
+                    anyhow::bail!("{of} has one archive");
+                };
+                format!("v-{}", archive.hashout()?)
+            }
+        };
+        let reference = htestkit::artifact_string(&*pushed?);
+        assert_eq!(reference.trim(), format!("{at}/app:{tag}"), "{image}");
+        let manifest = format!("PUT /v2/app/manifests/{tag}");
+        assert_eq!(asked.last(), Some(&manifest), "{image}");
+    }
+    Ok(())
+}
+
+/// The def hash and the key of targets with and without such a dep: a change
+/// of what a run is told of its inputs rebuilds nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn keys_with_and_without_such_a_dep_are_as_they_were() -> anyhow::Result<()> {
+    let (ws, _) = told(
+        r#"
+target(name = "out", driver = "bash", out = "d/out.txt", support_files = ["out.sup"],
+       run = "echo out > $OUT; echo sup > out.sup")
+target(name = "ins", driver = "bash", out = "d/ins.txt", support_files = ["ins.sup"],
+       cache = {"key_on": "inputs"}, run = "echo ins > $OUT; echo sup > ins.sup")
+target(name = "of_out", driver = "bash", deps = {"in": [":out"]}, read_only_deps = ["in"],
+       out = "o.txt", run = "echo $SRC_IN > $OUT")
+target(name = "of_ins", driver = "bash", deps = {"in": [":ins"]}, read_only_deps = ["in"],
+       out = "o.txt", run = "echo $SRC_IN > $OUT")
+target(name = "of_both", driver = "bash", deps = {"in": [":ins", ":out"]}, tools = [":ins"],
+       runtime_deps = [":out"], out = "o.txt", run = "echo $SRC_IN > $OUT")
+target(name = "img", driver = "oci.image", layers = [":etc"], platforms = ["linux/amd64"])
+target(name = "etc", driver = "oci.layer", srcs = [":out"], prefix = "/etc")
+target(name = "push", driver = "oci.push", image = ":img", ref = "reg.invalid/a:${image_hashout}")
+"#,
+    )?;
+    // What a key holds of a dep keyed on its inputs is by platform.
+    let by_platform = |linux_amd64, linux_arm64, darwin_arm64| match (
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+    ) {
+        ("linux", "x86_64") => linux_amd64,
+        ("linux", _) => linux_arm64,
+        _ => darwin_arm64,
+    };
+    let of_ins = by_platform("e72313fbbff9d398", "e1b6b2bdf1997687", "f60df54b4a21d01c");
+    let of_both = by_platform("354e432842e9a22a", "54774790758ebebc", "c9815393dd6f2fb4");
+    for (name, def, hashin) in [
+        ("out", "2cbcb92f05eb5499", "3ed2060cd5094647"),
+        ("ins", "728fc4b2014442cf", "ff4ab610dd187ebd"),
+        ("of_out", "500d0b58b11ad9d7", "b30b97b6ee59ef4a"),
+        ("of_ins", "500d0b58b11ad9d7", of_ins),
+        ("of_both", "52024c65ecafb0c", of_both),
+        ("push", "619087a14905b380", "220ad10776e14d6f"),
+    ] {
+        let addr = parse_addr(&format!("//pkg:{name}"))?;
+        let rs = ws.engine.new_state();
+        let now = Arc::clone(&ws.engine).get_def(rs, &addr).await?;
+        let now = String::from_utf8(now.target_def.hash.clone())?;
+        let (key, _) = key(&ws.engine, &addr.format()).await?;
+        assert_eq!((now.as_str(), key.as_str()), (def, hashin), "{name}");
+    }
     Ok(())
 }

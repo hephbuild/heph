@@ -69,11 +69,11 @@ use std::sync::{Arc, Mutex};
 
 /// A target of one driver, with a dep in every place the driver keys.
 #[derive(Clone)]
-struct Row {
-    driver: &'static str,
+pub(super) struct Row {
+    pub(super) driver: &'static str,
     /// The spec. `$0`, `$1`, … stand for the addresses of its deps, and
     /// `${runtime_read:$0}` for a reference to one.
-    config: serde_json::Value,
+    pub(super) config: serde_json::Value,
     /// The deps that, trading places, make another build.
     swaps: Vec<(usize, usize)>,
     /// The deps that share a place whose order the run cannot see.
@@ -180,7 +180,10 @@ fn exec_row(driver: &'static str) -> Row {
 /// One row per driver, or one per shape of a driver that has two. A Go row
 /// swaps two deps of one group as well: the key binds which dep of its group
 /// each one is.
-fn rows() -> Vec<Row> {
+///
+/// `recorded_hashes` records the hashes of each row, under its driver and its
+/// place among that driver's rows: put a new row after the driver's others.
+pub(super) fn rows() -> Vec<Row> {
     let platforms = json!(["linux/amd64", "linux/arm64"]);
     let mut rows = vec![
         exec_row("exec"),
@@ -639,12 +642,12 @@ const USE: &str = "//p:use";
 type Naming = Box<dyn Fn(usize) -> String + Send + Sync>;
 
 /// The producer of file `d/f<i>.txt`.
-fn dep(i: usize) -> String {
+pub(super) fn dep(i: usize) -> String {
     format!("//d:dep{i}")
 }
 
 /// `value` with each string `$<i>` replaced by `naming(i)`.
-fn fill(value: &serde_json::Value, naming: &Naming) -> Value {
+pub(super) fn fill(value: &serde_json::Value, naming: &Naming) -> Value {
     match value {
         serde_json::Value::Null => Value::Null(),
         serde_json::Value::Bool(b) => Value::Bool(*b),
@@ -676,6 +679,16 @@ fn fill(value: &serde_json::Value, naming: &Naming) -> Value {
 #[derive(Default)]
 struct Producers {
     under_test: Arc<Mutex<TargetSpec>>,
+    fixed: Fixed,
+}
+
+/// Targets served as they are, by address, ahead of the rest.
+pub(super) type Fixed = BTreeMap<String, FixedTarget>;
+
+#[derive(Clone)]
+pub(super) struct FixedTarget {
+    pub(super) target_spec: TargetSpec,
+    pub(super) meta: Option<Arc<hattach::TargetMeta>>,
 }
 
 impl Producers {
@@ -774,6 +787,10 @@ impl Provider for Producers {
         _ctoken: &'a (dyn Cancellable + Send + Sync),
     ) -> BoxFuture<'a, Result<GetResponse, GetError>> {
         Box::pin(async move {
+            if let Some(fixed) = self.fixed.get(&req.addr.format()) {
+                let FixedTarget { target_spec, meta } = fixed.clone();
+                return Ok(GetResponse::with_meta(target_spec, meta));
+            }
             Ok(GetResponse {
                 meta: None,
                 target_spec: self.spec(&req.addr),
@@ -793,14 +810,26 @@ impl Provider for Producers {
 /// An engine with every first-party driver: the builtins as the binary
 /// registers them, and each plugin that ships as a cdylib in-process, with the
 /// drivers its `heph_plugin_create` exports.
-struct Bench {
-    _dir: hcore::fsutil::TempDir,
-    engine: Arc<Engine>,
+pub(super) struct Bench {
+    pub(super) dir: hcore::fsutil::TempDir,
+    pub(super) engine: Arc<Engine>,
     under_test: Arc<Mutex<TargetSpec>>,
 }
 
+/// Turns a driver of the named plugin into the one the engine gets.
+pub(super) type Seam = fn(&str, Box<dyn ManagedDriver>) -> anyhow::Result<Box<dyn ManagedDriver>>;
+
+/// More plugins, by name, with their drivers.
+pub(super) type MorePlugins = Vec<(&'static str, Vec<Box<dyn ManagedDriver>>)>;
+
 impl Bench {
     fn new() -> anyhow::Result<Self> {
+        Self::over(|_, driver| Ok(driver), Fixed::new(), Vec::new())
+    }
+
+    /// The bench with the drivers of the cdylib plugins, and those of `more`,
+    /// behind `seam`, and `fixed` beside the producers.
+    pub(super) fn over(seam: Seam, fixed: Fixed, more: MorePlugins) -> anyhow::Result<Self> {
         let dir = hcore::fsutil::tempdir()?;
         let root = dir.path().to_path_buf();
         let home_dir = HomeDir::resolve(&root, None)?;
@@ -819,26 +848,33 @@ impl Bench {
                 remote_cache_writes: false,
             }])?;
         }
-        let managed = |drivers: Vec<Box<dyn ManagedDriver>>| {
-            drivers
-                .into_iter()
-                .fold(PluginParts::default(), PluginParts::with_managed_driver)
-        };
         // Each from the list its cdylib exports. A fifth one goes in CDYLIBS too.
-        e.register_plugin("go", |_| {
-            Ok(managed(hplugin_go::plugingo::managed_drivers(None)))
-        })?;
-        e.register_plugin("oci", |_| {
-            Ok(managed(hplugin_oci::pluginoci::managed_drivers(Ok(
-                home.clone()
-            ))))
-        })?;
-        e.register_plugin("gh", |_| Ok(managed(hplugin_gh::managed_drivers())))?;
-        e.register_plugin("devenv", |_| {
-            let options = Default::default();
-            hplugin_devenv::plugindevenv::managed_drivers(&options, &home).map(managed)
-        })?;
-        let producers = Producers::default();
+        let options = Default::default();
+        let plugins = [
+            ("go", hplugin_go::plugingo::managed_drivers(None)),
+            (
+                "oci",
+                hplugin_oci::pluginoci::managed_drivers(Ok(home.clone())),
+            ),
+            ("gh", hplugin_gh::managed_drivers()),
+            (
+                "devenv",
+                hplugin_devenv::plugindevenv::managed_drivers(&options, &home)?,
+            ),
+        ];
+        for (name, drivers) in plugins.into_iter().chain(more) {
+            e.register_plugin(name, |_| {
+                drivers
+                    .into_iter()
+                    .try_fold(PluginParts::default(), |parts, driver| {
+                        Ok(parts.with_managed_driver(seam(name, driver)?))
+                    })
+            })?;
+        }
+        let producers = Producers {
+            fixed,
+            ..Producers::default()
+        };
         let under_test = Arc::clone(&producers.under_test);
         e.register_plugin("producers", |_| {
             Ok(PluginParts::default().with_provider(Box::new(producers)))
@@ -846,7 +882,7 @@ impl Bench {
         let engine = Arc::new(e);
         engine.install_exec_runner_host();
         Ok(Self {
-            _dir: dir,
+            dir,
             engine,
             under_test,
         })
@@ -864,11 +900,16 @@ impl Bench {
             config: config.into_iter().collect(),
             ..TargetSpec::default()
         };
+        self.keys_of(&addr).await
+    }
+
+    /// The def hash and the key of the target at `addr`.
+    pub(super) async fn keys_of(&self, addr: &Addr) -> anyhow::Result<(Vec<u8>, String)> {
         let rs = self.engine.new_state();
         let def = Arc::clone(&self.engine)
-            .get_def(Arc::clone(&rs), &addr)
+            .get_def(Arc::clone(&rs), addr)
             .await?;
-        let hashin = Arc::clone(&self.engine).meta(rs, &addr).await?.hashin;
+        let hashin = Arc::clone(&self.engine).meta(rs, addr).await?.hashin;
         Ok((def.target_def.hash.clone(), hashin))
     }
 
@@ -961,8 +1002,9 @@ fn the_bench_registers_every_cdylib_with_drivers() -> anyhow::Result<()> {
     for entry in std::fs::read_dir(crates)? {
         let entry = entry?;
         let name = entry.file_name().to_string_lossy().into_owned();
-        // The test cdylib ships with nothing.
-        if !name.ends_with("-cdylib") || name == "plugin-entrypoint-test-cdylib" {
+        // The test cdylibs ship with nothing.
+        let fixture = ["plugin-entrypoint-test-cdylib", "plugin-reflector-cdylib"];
+        if !name.ends_with("-cdylib") || fixture.contains(&name.as_str()) {
             continue;
         }
         let code = std::fs::read_to_string(entry.path().join("src/lib.rs"))?;

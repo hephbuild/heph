@@ -81,7 +81,7 @@ impl PluginFn for WrapperFn {
     }
 }
 
-fn rule_def(func: Arc<dyn PluginFn>) -> PluginFnDef {
+pub fn rule_def(func: Arc<dyn PluginFn>) -> PluginFnDef {
     PluginFnDef {
         name: "rule".to_string(),
         signature: FnSignature {
@@ -97,12 +97,12 @@ fn rule_def(func: Arc<dyn PluginFn>) -> PluginFnDef {
 
 /// `defs` as a cdylib exports them and the host loads them: every call encodes
 /// a `CallFunctionRequest` and decodes a `CallFunctionResponse`.
-fn behind_the_abi(plugin: &str, defs: Vec<PluginFnDef>) -> anyhow::Result<Vec<PluginFnDef>> {
+pub fn behind_the_abi(plugin: &str, defs: Vec<PluginFnDef>) -> anyhow::Result<Vec<PluginFnDef>> {
     let (named, handle) = hplugin_sdk::stabby::make_plugin_functions(plugin, defs)?;
     hplugin_stabby::load_stable::decode_functions(plugin, named.into_iter().collect(), handle)
 }
 
-fn workspace(builder: htestkit::WorkspaceBuilder) -> anyhow::Result<htestkit::Workspace> {
+pub fn workspace(builder: htestkit::WorkspaceBuilder) -> anyhow::Result<htestkit::Workspace> {
     builder
         .with_provider(|init| {
             Box::new(heph::pluginbuildfile::Provider::new(

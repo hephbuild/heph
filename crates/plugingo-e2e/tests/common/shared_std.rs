@@ -38,7 +38,7 @@ pub(super) fn read_only() -> anyhow::Result<RemoteCacheDef> {
     Ok(cache_def(dir, false))
 }
 
-fn cache_def(dir: &Path, write: bool) -> RemoteCacheDef {
+pub fn cache_def(dir: &Path, write: bool) -> RemoteCacheDef {
     RemoteCacheDef {
         name: "shared_std".to_string(),
         uri: format!("file://{}", dir.display()),
