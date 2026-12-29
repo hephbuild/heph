@@ -181,6 +181,24 @@ async fn a_run_without_a_runner_gets_none() {
     }
 }
 
+/// The driver itself notes down what it is told. The build's error would prove nothing, since heph also
+/// has the runner's words from the runner.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_driver_does_not_hear_a_secret_in_the_error_of_its_runner() {
+    const SECRET: &str = "runner-secret-0123456789";
+    logs::add_log_redaction("elsewhere", [SECRET]);
+    let dir = hcore::fsutil::tempdir().expect("a directory");
+    let runner = elsewhere("f", json!({"do": format!("to /etc/x with {SECRET}!")}));
+    let targets = targets(dir.path(), "hears", "", &runner);
+    let engine = engine_with(dir.path(), targets, &["makes", "runs_elsewhere"], vec![]);
+    let made = made(engine, "//a:hears").await;
+    made.expect_err("a failure");
+    let heard = std::fs::read_to_string(dir.path().join("ran")).expect("a file");
+    assert!(!heard.contains(SECRET), "{heard}");
+    let rest = "no such way: \"to /etc/x with [redacted]!\"";
+    assert!(heard.contains(rest), "{heard}");
+}
+
 /// A cancel of the target reaches the runner through the plugin and heph, and the target is cancelled
 /// then, and not failed.
 #[tokio::test(flavor = "multi_thread")]

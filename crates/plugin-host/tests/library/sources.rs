@@ -15,6 +15,8 @@ pub(super) enum Answers {
     Well,
     /// It fails, as a command may.
     Fails,
+    /// It fails with this text.
+    Quotes(&'static str),
     /// The user stops it, as with Ctrl-C.
     Stops,
     /// heph refuses it.
@@ -122,6 +124,7 @@ impl Heph {
                 let exited = ProcessFailed::new("exit status: 7", Some(Exit::Code(7)));
                 return Err(anyhow::Error::new(exited).context("the tool said no"));
             }
+            Answers::Quotes(text) => return Err(anyhow::Error::msg(*text)),
             Answers::Stops => return Err(CancelledError.into()),
             Answers::Refuses => {
                 let reason = "not this one".to_owned();
