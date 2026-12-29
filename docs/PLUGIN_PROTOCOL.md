@@ -4,6 +4,8 @@ How heph and a loaded plugin talk, and how to add to it without breaking a plugi
 
 **The one rule:** what is on `origin/master` stays as it is, forever. You only add. A plugin that was built once keeps loading.
 
+That is about built plugins, not about their source code. A new major version of the SDK may change its source surface, and an author who chooses to upgrade may have to edit code.
+
 ## How it is put together
 
 | Layer | What it is | Where |

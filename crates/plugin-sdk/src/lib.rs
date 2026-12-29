@@ -20,12 +20,16 @@
 //!
 //! `docs/PLUGINS.md`, "Authoring a native plugin", goes from an empty directory
 //! to a loaded plugin.
+//!
+//! A plugin that is built loads in every later heph. Its source code has no such
+//! promise: a new major version of this SDK may change what is here, and an author
+//! who chooses to upgrade may have to edit code.
 
 // The contract that an author writes against, and all that its signatures name: a plugin depends on
 // this crate and on no other of heph's.
 //
-// Each name is here for good, so what only heph needs stays out: a name can be added at any time,
-// and never taken away. What is named here can grow (`tests/root/author_types_gate.rs`).
+// Only a new major version takes a name away, so what only heph needs stays out. A name can be added
+// at any time, and what is named here can grow (`tests/root/author_types_gate.rs`).
 
 /// What a remote cache is.
 pub mod cache_backend {
@@ -199,7 +203,7 @@ pub mod exec_runner {
 /// mean. `async_trait` goes on an `impl` of a trait here that has `async` methods.
 ///
 /// On purpose, and no more than these (`tests/root/author_types_gate.rs`): each keeps its major version
-/// here for good, whatever heph itself moves to.
+/// here for as long as this crate keeps its own, whatever heph itself moves to.
 pub use {anyhow, async_trait::async_trait, futures::future::BoxFuture, serde_json};
 
 /// Running a program in the caller's terminal, for a driver that honours

@@ -811,6 +811,10 @@ It writes the manifest's checksum to `<out>.sha256` and to stderr.
 the installed manifest, so a `path:` install resolves its relative urls on
 disk.
 
+A new major version of the SDK may change its source surface: an author who
+chooses to upgrade may have to edit code. No plugin that is already built is
+affected (see [PLUGIN_PROTOCOL.md](PLUGIN_PROTOCOL.md)).
+
 ## Trust and hermeticity
 
 - **Installing any plugin trusts its author with code execution.** A Starlark
