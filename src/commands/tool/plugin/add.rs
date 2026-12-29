@@ -117,7 +117,7 @@ fn pin(config: &Path, url: &str, checksum: &str) -> anyhow::Result<()> {
     let snippet = || {
         format!(
             "add this entry to `plugins:` in {shown} yourself:\n{}",
-            entry_lines(url, checksum, "  ").join("\n")
+            entry_to_paste(url, checksum)
         )
     };
     let before = parse(&text).with_context(|| format!("parsing {shown}"))?;
@@ -143,6 +143,16 @@ fn parse(text: &str) -> anyhow::Result<ConfigYaml> {
         return Ok(ConfigYaml::default());
     }
     Ok(serde_yaml::from_str(text)?)
+}
+
+/// The entry as a message shows it, to be pasted. A url with userinfo or a
+/// query, which may be secret, is left for the reader to fill in.
+fn entry_to_paste(url: &str, checksum: &str) -> String {
+    let shown = hcore::redact::redact_url(url);
+    if shown == url {
+        return entry_lines(url, checksum, "  ").join("\n");
+    }
+    format!("  - url: <the url you gave> # of {shown}\n    checksum: {checksum}")
 }
 
 /// The entry's lines, each item line under `indent`.
@@ -322,6 +332,27 @@ mod tests {
             "{msg}"
         );
         assert_eq!(std::fs::read_to_string(&config).expect("read"), text);
+    }
+
+    /// It has a password and a token.
+    const SECRET_URL: &str = "https://me:hunter2@h/node-plugin.json?token=s3cret";
+
+    fn asks_for_the_url(msg: &str) {
+        let entry = "  - url: <the url you gave> # of https://h/node-plugin.json\n    \
+                     checksum: sha256:ab";
+        assert!(msg.contains(entry), "{msg}");
+        for secret in ["me:", "hunter2", "token", "s3cret"] {
+            assert!(!msg.contains(secret), "{secret}: {msg}");
+        }
+    }
+
+    #[test]
+    fn an_entry_to_paste_has_no_secret() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config = dir.path().join(".hephconfig");
+        std::fs::write(&config, "plugins: []\n").expect("write");
+        let err = pin(&config, SECRET_URL, SUM).expect_err("refused");
+        asks_for_the_url(&format!("{err:#}"));
     }
 
     #[test]
