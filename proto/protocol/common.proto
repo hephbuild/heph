@@ -1,0 +1,192 @@
+edition = "2024";
+
+// What several kinds of component share: addresses, states, matchers, types, schemas, log levels.
+package heph.protocol;
+
+import "protocol/options.proto";
+import "protocol/value.proto";
+
+// A target's address. Two are equal when their three fields are. A plugin compares and hashes the
+// fields (`args` in key order), never a text it was shown: how heph writes an address may change.
+message Addr {
+  option (heph.view) = true;
+
+  // Relative to the workspace root, without slashes at either end. Empty: the root package. A `:` or a
+  // space is allowed, as in a directory's name. No written address can name such a package, so its
+  // targets are found by a query only, and a BUILD file cannot depend on them.
+  string package = 1;
+  // Not empty. A target that a plugin declares or depends on has no `@`, `:`, `|`, `/` or space in it. In
+  // what heph asks about, a name is what a user typed: `a/b` is one that no target has. heph alone checks
+  // that, and the same goes for the keys of `args`.
+  string name = 2;
+  // A key is not empty, and has no `=`, `,`, `@`, `|`, `"` or space. A value is any text.
+  map<string, string> args = 3;
+}
+
+// A target, or one output of it.
+message TargetAddr {
+  Addr ref = 1;
+  // An output group's name. Empty: the unnamed group. Absent: all of the target's outputs.
+  string output = 2;
+  // Keep only the files that one of these matches, by their paths relative to the workspace root. Empty:
+  // keep all.
+  // - One without any of `*?[]{}<>\,` is a path as it is written: `a(b)`, `$.go`.
+  // - Any other is a pattern as in `AttachEntry.files`, and not as in `Path.glob`: `{a,b}` is one of the
+  //   alternatives. It also has a backslash, behind which a character with a meaning stands for itself.
+  // - One that does not parse as such a pattern is a path as it is written too: `a,b`, `[`.
+  // So heph accepts every filter, and every later heph does, with the same meaning.
+  repeated string filters = 3;
+}
+
+// Where something listens on the machine's own loopback.
+message Loopback {
+  // "127.0.0.1".
+  string ip = 1;
+  // From 1 to 65535.
+  uint32 port = 2;
+}
+
+// A variable of a process's environment.
+message EnvVar {
+  // The variable's name. Never empty, and without a zero byte. One with a `=` in it may come: a caller's
+  // environment can have it.
+  bytes key = 1;
+  // SECRET, since a variable may hold one. Absent: empty.
+  bytes value = 2 [(heph.secret) = true];
+}
+
+// What a package tells a provider about itself: one `provider_state(…)` call.
+message State {
+  // The package that declared it, as `Addr.package`.
+  string package = 1;
+  // The name of the provider it is for.
+  string provider = 2;
+  map<string, Value> state = 3;
+}
+
+// Which targets a query selects.
+message Matcher {
+  oneof kind {
+    Addr addr = 1;
+    string label = 2;
+    // The targets of exactly this package, as `Addr.package`.
+    string package = 3;
+    // The targets of this package, as `Addr.package`, and of those below it. Empty: every target.
+    string package_prefix = 4;
+    // The targets that write generated files into the source tree, at or below the directory of this
+    // package, as `Addr.package`.
+    string tree_output_to = 5;
+    // At least one of them matches. An empty list matches nothing.
+    MatcherList or = 6;
+    // Each of them matches. An empty list matches everything.
+    MatcherList and = 7;
+    Matcher not = 8;
+    // The targets this driver runs, by the name a BUILD file uses.
+    string driver = 9;
+  }
+}
+
+message MatcherList {
+  repeated Matcher matchers = 1;
+}
+
+// The type of a function's argument or of an option.
+//
+// No arm: any value. A sender whose peer does not know a type leaves the arm out, so that a newer
+// type is not checked there rather than refused.
+message ParamType {
+  option (heph.unset) = true;
+
+  enum Scalar {
+    SCALAR_UNSPECIFIED = 0;
+    SCALAR_STRING = 1;
+    SCALAR_BOOL = 2;
+    SCALAR_INT = 3;
+    SCALAR_UINT = 4;
+    SCALAR_FLOAT = 5;
+    SCALAR_NULL = 6;
+  }
+  message Union {
+    // At least one.
+    repeated ParamType types = 1;
+  }
+  // A map with these keys only, each with a type of its own.
+  message Struct {
+    message Field {
+      string name = 1;
+      ParamType ty = 2;
+    }
+    // A name is there once.
+    repeated Field fields = 1;
+  }
+  // A type that heph defines once every plugin is loaded, such as the name of a driver.
+  message Named {
+    string name = 1;
+    // What it stands for where heph defines no such name.
+    ParamType fallback = 2;
+  }
+
+  oneof kind {
+    Scalar scalar = 1;
+    // A list; this is the type of its elements.
+    ParamType list = 2;
+    // A map with any string as a key; this is the type of its values.
+    ParamType map = 3;
+    // A value of any one of the types.
+    Union union = 4;
+    Struct struct = 5;
+    // Exactly this string, the empty one included.
+    string literal = 6;
+    Named named = 7;
+  }
+}
+
+// The arguments a component takes by name: a driver's options, or a provider's `provider_state`.
+message Schema {
+  // In the order they are shown. A name is there once.
+  repeated SchemaField fields = 1;
+}
+
+message SchemaField {
+  string name = 1;
+  ParamType ty = 2;
+  // Markdown for the editor. Absent or empty: none.
+  string doc = 3;
+  // Whether leaving it out is an error. Absent: no.
+  bool required = 4;
+  // A driver's options only: the value is data and does not shape the graph, so heph may put a
+  // param's value into it (`${param:…}`). Absent: no, and heph refuses `${param:…}` there. True in the
+  // schema of a provider's state fails the call.
+  bool deferred = 5;
+}
+
+// From the least to the most verbose. A level admits itself and all before it.
+enum LogLevel {
+  LOG_LEVEL_UNSPECIFIED = 0;
+  // Admits nothing. Only in a filter.
+  LOG_LEVEL_OFF = 1;
+  LOG_LEVEL_ERROR = 2;
+  LOG_LEVEL_WARN = 3;
+  LOG_LEVEL_INFO = 4;
+  LOG_LEVEL_DEBUG = 5;
+  LOG_LEVEL_TRACE = 6;
+}
+
+// Which log events heph wants. It only saves work: heph filters what it receives once more, so a
+// plugin that sends everything is right and slow. Where heph's own filter cannot be said this way,
+// this one admits more, never less.
+//
+// An event is wanted when its level is admitted by the directive with the longest `target_prefix`
+// that the event's target starts with, or by `default_level` when there is none. The comparison is
+// of bytes and knows no segments: `http` is a prefix of `http_client`.
+message LogFilter {
+  message Directive {
+    // Empty: every target, and it still goes before `default_level`.
+    string target_prefix = 1;
+    LogLevel level = 2;
+  }
+
+  LogLevel default_level = 1;
+  // Their order means nothing. Of two with one prefix, the more verbose holds.
+  repeated Directive directives = 2;
+}

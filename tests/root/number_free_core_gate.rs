@@ -1,0 +1,254 @@
+//! Nothing but `plugin-abi` knows that the plugin protocol has numbers.
+//!
+//! heph and a plugin agree on a number when they connect, and `plugin-abi` turns whatever the other
+//! side speaks into the newest messages, and back. The engine, the host's adapters and the SDK see
+//! those messages, and ask whether a feature is there. Code of theirs that asks for a number, or for
+//! what an old number had, is a second place that every later number has to be right in, and no test
+//! of today's number could notice.
+//!
+//! The compiler refuses what it can: `protocol::wire` and `protocol::reshapes`, where the retired
+//! elements are, are private. What has to be public, since generated code outside the crate names it
+//! too, is refused here by its name.
+//!
+//! What it scans: the non-test code of every crate that depends on `plugin-abi`. The host and the SDK
+//! are read whole, for they hand its types around; elsewhere, only a file that names `plugin-abi`,
+//! since `number` and `since` are ordinary words. Comments and string literals are free.
+
+use super::execrunner_gate::repo_root;
+use super::plugin_agnostic_gate::{Scanned, non_test_sources, scan};
+use std::path::Path;
+
+/// Read whole.
+const WHOLE: [&str; 2] = ["crates/plugin-runtime", "crates/plugin-sdk"];
+
+/// The names by which `plugin-abi` shows a number, or what an older one had.
+const WORDS: [&str; 15] = [
+    "convert", "number", "since", "until", "digests", "ledger", "Ledger", "NEWEST", "Newest",
+    "Past", "Wire", "reshape", "reshapes", "revs", "vectors",
+];
+
+/// What may be named all the same: below which path, what, and why.
+const ALLOWED: [(&str, &str, &str); 2] = [
+    (
+        "crates/plugin-runtime/src",
+        "convert",
+        "the one way between the messages and heph's own types. It follows the newest number",
+    ),
+    (
+        "crates/plugin-sdk/src",
+        "convert",
+        "the same, on the plugin's side",
+    ),
+];
+
+/// What a crate may hand on of `plugin-abi`, so that whoever depends on it can name that too.
+const HANDED_ON: [(&str, &str, &str); 3] = [
+    (
+        "crates/plugin-sdk/src/serve/mod.rs",
+        "pub use plugin_abi::capi;",
+        "`export!` writes the C entry with it, and the C layer has no number",
+    ),
+    (
+        "crates/plugin-sdk/src/lib.rs",
+        "pub use plugin_abi::convert_stabby::{CreateConfig, HostCapabilities};",
+        "the old interface",
+    ),
+    (
+        "crates/plugin-sdk/src/lib.rs",
+        "pub use plugin_abi::ABI_SEMVER;",
+        "the old interface",
+    ),
+];
+
+fn is_ident(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_'
+}
+
+/// `name` followed by nothing but digits, `digits` of them or any number from one.
+fn numbered(word: &str, name: &str, digits: Option<usize>) -> bool {
+    word.strip_prefix(name).is_some_and(|rest| {
+        !rest.is_empty()
+            && rest.bytes().all(|b| b.is_ascii_digit())
+            && digits.is_none_or(|n| rest.len() == n)
+    })
+}
+
+/// What a line of code names that belongs to `plugin-abi` alone.
+fn named(code: &str) -> Vec<&str> {
+    let mut found = Vec::new();
+    let mut rest = code;
+    let mut last = "";
+    while let Some(start) = rest.find(is_ident) {
+        let before = rest.get(..start).and_then(|s| s.chars().next_back());
+        let tail = rest.get(start..).unwrap_or_default();
+        let end = tail.find(|c| !is_ident(c)).unwrap_or(tail.len());
+        let (word, after) = tail.split_at(end);
+        // The two ends of a hello's range, and not `Iterator::max`.
+        let end_of_range =
+            matches!(word, "min" | "max") && before == Some('.') && !after.starts_with(['(', ':']);
+        // `std` has a `convert` too.
+        if (WORDS.contains(&word) && (last, word) != ("std", "convert"))
+            || end_of_range
+            || numbered(word, "convert", None)
+            || numbered(word, "r", Some(4))
+        {
+            found.push(word);
+        }
+        last = word;
+        rest = after;
+    }
+    found
+}
+
+fn names_plugin_abi(file: &Scanned) -> bool {
+    file.code
+        .iter()
+        .any(|(_, code)| code.contains("plugin_abi"))
+}
+
+/// The offending lines of a file, and which of [`ALLOWED`] and [`HANDED_ON`] it made use of.
+fn offenders(rel: &Path, file: &Scanned, used: &mut Vec<&'static str>) -> Vec<String> {
+    let mut out = Vec::new();
+    let at = |n: usize| format!("{}:{n}", rel.display());
+    for (n, code) in &file.code {
+        for word in named(code) {
+            let allowed = ALLOWED
+                .iter()
+                .find(|(below, what, _)| rel.starts_with(below) && *what == word);
+            match allowed {
+                Some((below, _, _)) => used.push(below),
+                None => out.push(format!("{}: names `{word}`", at(*n))),
+            }
+        }
+        let code = code.trim();
+        if code.starts_with("pub use") && code.contains("plugin_abi") {
+            let handed_on = HANDED_ON
+                .iter()
+                .find(|(of, what, _)| rel == Path::new(of) && *what == code);
+            match handed_on {
+                Some((_, what, _)) => used.push(what),
+                None => out.push(format!("{}: hands on `{code}`", at(*n))),
+            }
+        }
+    }
+    out
+}
+
+/// The crates whose manifest has `plugin-abi`, by the path that each such line has.
+fn dependents() -> Vec<String> {
+    let crates = std::fs::read_dir(repo_root().join("crates")).expect("crates/");
+    let mut out: Vec<String> = crates
+        .map(|entry| entry.expect("an entry of crates/"))
+        .filter(|entry| {
+            let manifest = std::fs::read_to_string(entry.path().join("Cargo.toml"));
+            manifest.is_ok_and(|text| text.contains("path = \"../plugin-abi\""))
+        })
+        .map(|entry| format!("crates/{}", entry.file_name().to_string_lossy()))
+        .collect();
+    out.sort();
+    out
+}
+
+#[test]
+fn only_plugin_abi_knows_the_protocols_numbers() {
+    let crates = dependents();
+    for expected in WHOLE.into_iter().chain(["crates/engine"]) {
+        assert!(
+            crates.iter().any(|c| c == expected),
+            "{expected} no longer depends on plugin-abi by its path, so this gate reads none of it: {crates:?}"
+        );
+    }
+    let crates: Vec<&str> = crates.iter().map(String::as_str).collect();
+    let files = non_test_sources(&crates);
+    let mut used = Vec::new();
+    let mut found = Vec::new();
+    for (rel, file) in &files {
+        if WHOLE.iter().any(|krate| rel.starts_with(krate)) || names_plugin_abi(file) {
+            found.extend(offenders(rel, file, &mut used));
+        }
+    }
+    assert!(
+        found.is_empty(),
+        "these know of a number of the plugin protocol, which only `plugin-abi` may:\n  {}\n\n\
+         Ask whether a feature is there (`Features::has`), and let the converters bring an older \
+         peer's messages to today's. If the word means something else here, give that another name.",
+        found.join("\n  ")
+    );
+    // An entry that nothing uses would let the next one in unseen.
+    let entries = ALLOWED.iter().map(|(below, _, _)| below);
+    for entry in entries.chain(HANDED_ON.iter().map(|(_, what, _)| what)) {
+        assert!(used.contains(entry), "nothing uses the exemption `{entry}`");
+    }
+}
+
+/// Everything a retired element can be named by from outside.
+#[test]
+fn the_retired_elements_are_private() {
+    let path = repo_root().join("crates/plugin-abi/src/protocol/mod.rs");
+    let code = scan(&std::fs::read_to_string(path).expect("protocol/mod.rs")).code;
+    let code: Vec<&str> = code.iter().map(|(_, line)| line.trim()).collect();
+    for module in ["wire", "reshapes"] {
+        assert!(
+            code.contains(&format!("mod {module};").as_str()),
+            "`plugin_abi::protocol::{module}` has to be there and private"
+        );
+    }
+    let revs = code.iter().find(|line| line.ends_with("mod revs;"));
+    assert!(
+        revs.is_none_or(|line| *line == "mod revs;"),
+        "`plugin_abi::protocol::revs` has to be private"
+    );
+}
+
+/// The gate itself, on lines that nobody has written.
+#[test]
+fn a_made_up_line_is_found() {
+    let found = |path: &str, text: &str| offenders(Path::new(path), &scan(text), &mut Vec::new());
+    let host = "crates/plugin-runtime/src/made_up.rs";
+    for (line, word) in [
+        ("if session.agreement().number() >= 2 {}", "number"),
+        ("let Terms { number, .. } = cx.terms();", "number"),
+        ("if features::PLUGIN_ASSETS.since > 1 {}", "since"),
+        ("use plugin_abi::ledger::Entry;", "ledger"),
+        ("use plugin_abi::{agree, ledger};", "ledger"),
+        ("let newest = features::NEWEST;", "NEWEST"),
+        ("type Old = <pb::Def as Message>::Wire;", "Wire"),
+        ("use plugin_abi::protocol::revs;", "revs"),
+        ("fn f(old: &r0002::Reshapes) {}", "r0002"),
+        ("use plugin_abi::convert2::def;", "convert2"),
+        ("if theirs.max < 3 {}", "max"),
+        ("let low = hello.min;", "min"),
+    ] {
+        let expected = [format!("{host}:1: names `{word}`")];
+        assert_eq!(found(host, line), expected, "{line}");
+    }
+    // What the host may name, the engine may not.
+    let converter = "use plugin_abi::convert::def::target_def_from_pb;";
+    assert_eq!(found(host, converter), [""; 0]);
+    let engine = "crates/engine/src/made_up.rs";
+    assert_eq!(
+        found(engine, converter),
+        [format!("{engine}:1: names `convert`")]
+    );
+    assert_eq!(found(engine, "use std::convert::Infallible;"), [""; 0]);
+    // An author could name whatever the SDK hands on.
+    let sdk = "crates/plugin-sdk/src/serve/mod.rs";
+    assert_eq!(
+        found(sdk, "pub use plugin_abi::feature::Feature;"),
+        [format!(
+            "{sdk}:1: hands on `pub use plugin_abi::feature::Feature;`"
+        )]
+    );
+    assert_eq!(found(sdk, "pub use plugin_abi::capi;"), [""; 0]);
+
+    for fine in [
+        "// the number since 2",
+        "bail!(\"no whole number since then\");",
+        "let numbers = a.iter().max(); let b = a.max(1); let c = xs.max::<u8>();",
+        "let r = r01; let converted = convert(renumber);",
+        "#[cfg(test)]\nmod tests { fn f() { let number = 1; } }",
+        "if features.has(&features::PLUGIN_ASSETS) {}",
+    ] {
+        assert_eq!(found(host, fine), [""; 0], "{fine}");
+    }
+}

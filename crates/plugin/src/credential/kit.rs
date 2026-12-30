@@ -23,6 +23,7 @@ pub const NETRC_KIND: &str = "netrc";
 /// curl reads a leading `"` as a quote. Its `Display` never quotes the value,
 /// which may be material.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub enum NetrcTokenProblem {
     Empty,
     Whitespace,
@@ -55,8 +56,10 @@ impl std::fmt::Display for NetrcTokenProblem {
 
 /// Everything a presentation template resolves against except the files, which
 /// are still being rendered while the templates naming them render — so they
-/// stay a separate argument rather than a borrow frozen into this.
-#[derive(Debug, Clone, Copy)]
+/// stay a separate argument rather than a borrow frozen into this. Its `Debug`
+/// is as [`PresentRequest`]'s.
+#[derive(Clone, Copy)]
+#[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub struct RenderCtx<'a> {
     pub material: &'a Material,
     /// The callback argv, when the presentation has a helper: what
@@ -64,9 +67,48 @@ pub struct RenderCtx<'a> {
     pub helper: Option<&'a HelperCall>,
     /// Deferred values the host resolved, by full address.
     pub deferred: &'a BTreeMap<String, String>,
-    /// The *declaring* package, which is what a relative `${read::v}` is
-    /// normalized against.
+    /// The *declaring* package, which [`render`] normalizes a relative
+    /// `${read::v}` against. In a presenter's own config a relative one fails
+    /// the run: see [`PresentRequest::package`].
     pub pkg: &'a PkgBuf,
+}
+
+impl<'a> RenderCtx<'a> {
+    pub fn new(
+        material: &'a Material,
+        deferred: &'a BTreeMap<String, String>,
+        pkg: &'a PkgBuf,
+    ) -> Self {
+        Self {
+            material,
+            helper: None,
+            deferred,
+            pkg,
+        }
+    }
+
+    /// With the helper of the request, if it has one.
+    pub fn with_helper(mut self, helper: Option<&'a HelperCall>) -> Self {
+        self.helper = helper;
+        self
+    }
+}
+
+impl std::fmt::Debug for RenderCtx<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            material,
+            helper,
+            deferred,
+            pkg,
+        } = self;
+        f.debug_struct("RenderCtx")
+            .field("material", material)
+            .field("helper", helper)
+            .field("deferred", &super::RedactedValues(deferred.iter()))
+            .field("pkg", pkg)
+            .finish()
+    }
 }
 
 /// Substitute a presentation template.
@@ -402,9 +444,12 @@ pub fn json_line(doc: &serde_json::Value) -> Vec<u8> {
 /// one.
 #[cfg(any(test, feature = "test-support"))]
 pub mod testing {
-    use super::super::CredentialPresenter;
-    use super::super::{CheckRequest, Claim, HelperCall, Material, PresentRequest, RespondRequest};
-    use super::super::{HelperField, HelperFieldType};
+    use super::super::{
+        AcceptedField, Admission, CheckRequest, Claim, CredentialPresenter, HelperCall,
+        HelperField, HelperFieldType, Material, MergeRequest, Merged, PresentRequest,
+        PresenterDecl, Rendered, RespondRequest, ServeRequest, ServeResponse,
+    };
+    use hcore::blocking::block_on;
     use std::collections::{BTreeMap, BTreeSet};
     use std::path::PathBuf;
 
@@ -448,6 +493,53 @@ pub mod testing {
         assert_eq!(declared, decoded, "declared helper fields vs the config's");
     }
 
+    /// A presenter's calls, each run to its end where it is made: for a unit
+    /// test of a presenter that waits on nothing. Its methods have the
+    /// presenter's names, so a test module whose glob import brings
+    /// [`CredentialPresenter`] in shadows it:
+    /// `use …::testing::PresenterNow as CredentialPresenter;`.
+    pub trait PresenterNow {
+        fn name(&self) -> &str;
+        fn declaration(&self) -> PresenterDecl;
+        fn present(&self, req: &PresentRequest) -> anyhow::Result<Rendered>;
+        fn requires(&self, config: &serde_json::Value) -> anyhow::Result<Vec<AcceptedField>>;
+        fn check(&self, req: &CheckRequest) -> anyhow::Result<Vec<Claim>>;
+        fn merge(&self, req: &MergeRequest) -> anyhow::Result<Merged>;
+        fn respond(&self, req: &RespondRequest) -> anyhow::Result<Vec<u8>>;
+        fn admit(&self, req: &ServeRequest) -> anyhow::Result<Admission>;
+        fn serve(&self, req: &ServeRequest) -> anyhow::Result<ServeResponse>;
+    }
+
+    impl<P: CredentialPresenter + ?Sized> PresenterNow for P {
+        fn name(&self) -> &str {
+            CredentialPresenter::name(self)
+        }
+        fn declaration(&self) -> PresenterDecl {
+            CredentialPresenter::declaration(self)
+        }
+        fn present(&self, req: &PresentRequest) -> anyhow::Result<Rendered> {
+            block_on(CredentialPresenter::present(self, req))
+        }
+        fn requires(&self, config: &serde_json::Value) -> anyhow::Result<Vec<AcceptedField>> {
+            block_on(CredentialPresenter::requires(self, config))
+        }
+        fn check(&self, req: &CheckRequest) -> anyhow::Result<Vec<Claim>> {
+            block_on(CredentialPresenter::check(self, req))
+        }
+        fn merge(&self, req: &MergeRequest) -> anyhow::Result<Merged> {
+            block_on(CredentialPresenter::merge(self, req))
+        }
+        fn respond(&self, req: &RespondRequest) -> anyhow::Result<Vec<u8>> {
+            block_on(CredentialPresenter::respond(self, req))
+        }
+        fn admit(&self, req: &ServeRequest) -> anyhow::Result<Admission> {
+            block_on(CredentialPresenter::admit(self, req))
+        }
+        fn serve(&self, req: &ServeRequest) -> anyhow::Result<ServeResponse> {
+            block_on(CredentialPresenter::serve(self, req))
+        }
+    }
+
     /// Material holding these fields.
     pub fn material(pairs: &[(&str, &str)], expires_at: Option<u64>) -> Material {
         Material {
@@ -475,12 +567,12 @@ pub mod testing {
         stdin: &str,
         config: Option<serde_json::Value>,
     ) -> anyhow::Result<Vec<u8>> {
-        p.respond(&RespondRequest {
+        block_on(p.respond(&RespondRequest {
             operation: Some("get".to_string()),
             stdin: stdin.to_string(),
             material: m.clone(),
             config,
-        })
+        }))
     }
 
     /// A helper answer as text.
@@ -513,6 +605,7 @@ pub mod testing {
             files: BTreeMap::new(),
             helper: Some(call()),
             listener: None,
+            credential_shims: BTreeMap::new(),
         }
     }
 
@@ -530,11 +623,11 @@ pub mod testing {
                 .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
                 .collect()
         };
-        p.check(&CheckRequest {
+        block_on(p.check(&CheckRequest {
             credential: "//auth:c".to_string(),
             config,
             env: owned(env),
             files: owned(files),
-        })
+        }))
     }
 }

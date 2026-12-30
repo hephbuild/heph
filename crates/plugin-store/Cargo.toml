@@ -19,7 +19,7 @@ hfetch = { package = "fetch", path = "../fetch" }
 # `FRWLock`: the per-key flock the build, the holds and the removals share.
 hlock = { package = "lock", path = "../lock" }
 # `CancelledError`, the engine's typed cancellation.
-hplugin = { package = "plugin", path = "../plugin" }
+hplugin = { package = "plugin", path = "../plugin", features = ["in-tree"] }
 hex = "0.4"
 # `fsync`: std's `sync_all` is `F_FULLFSYNC` on macOS, too slow for each file.
 rustix = { version = "1.1", features = ["fs"] }

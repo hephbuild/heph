@@ -6,6 +6,7 @@
 //! the host executor natively ([`DynExecutor`]) so the plugin's hot callbacks are
 //! direct calls — no mux, no channels, no task spawn (see ai-docs/PERFORMANCE.md).
 
+use crate::backend_runtime::backend_runtime;
 use crate::guest::GuestExecutor;
 use crate::seam_panic::{self, SeamLabel};
 use anyhow::{Context, Result};
@@ -16,8 +17,8 @@ use hcore::hasync::StdCancellationToken;
 use hdriver_support::driver_managed::{ManagedDriver, ManagedRunInput, ManagedRunRequest};
 use hmodel::htpkg::PkgBuf;
 use hplugin::driver::{
-    ApplyTransitiveRequest, ConfigRequest as DriverConfigRequest, ParseRequest, RunInput,
-    RunRequest, inputartifact,
+    ApplyTransitiveRequest, ConfigRequest as DriverConfigRequest, InputHash, ParseRequest,
+    RunInput, RunRequest, inputartifact,
 };
 use hplugin::function::{FnArgs, FnCallContext, FnOutcome, FunctionCaller, PluginFn, PluginFnDef};
 use hplugin::hook::Hook;
@@ -32,8 +33,8 @@ use hplugin_stabby::abi::{
 };
 use hplugin_stabby::seam::{encode_svec, item_stream, panic_text};
 use hplugin_stabby::vtable::dynify;
-use plugin_abi::convert;
-use plugin_abi::convert::{absent_not_empty, required, required_msg};
+use plugin_abi::convert_stabby;
+use plugin_abi::convert_stabby::{absent_not_empty, required, required_msg};
 use plugin_abi::pb;
 use plugin_abi::pb::frame::Body;
 use plugin_abi::{error_body, wire_error};
@@ -67,62 +68,6 @@ fn cdylib_runtime() -> &'static tokio::runtime::Runtime {
             .build()
             .expect("build cdylib plugin runtime")
     })
-}
-
-/// Worker threads of the [`backend_runtime`]. A backend's work is network IO
-/// on object_store/reqwest, which a worker per core (the [`cdylib_runtime`]
-/// sizing) only padded with idle threads. Measured on an object-store remote hit of
-/// 400 blobs (darwin/arm64, interleaved): 4 workers keep the wall time of
-/// the per-core runtime and save ~2.5% CPU; 2 workers save ~4% CPU but add
-/// ~1.3% wall.
-pub(crate) const BACKEND_WORKERS: usize = 4;
-
-/// Blocking threads of the [`backend_runtime`]: the `tokio::fs` calls that
-/// bracket a transfer (create, buffered write, open) and the resolver's
-/// `getaddrinfo`. Each is short and the host bounds the transfers in flight,
-/// so a small pool queues them briefly instead of growing a thread per call.
-/// Raising it to 64 measured no different.
-pub(crate) const BACKEND_BLOCKING_THREADS: usize = 8;
-
-/// How many backend runtimes this cdylib has built: at most one, however
-/// many caches it opens. Read by a test.
-static BACKEND_RUNTIMES_BUILT: AtomicU64 = AtomicU64::new(0);
-
-/// The runtime every cache backend this cdylib opens runs on, built at the
-/// first `open` and shared by every instance after it. Separate from
-/// [`cdylib_runtime`] so a backend-only plugin (a cloud object store) never pays
-/// for that one's per-core workers and wide blocking pool, and a plugin with
-/// both keeps its drivers' sizing. Each cdylib links its own tokio, so the
-/// three backend plugins cannot share one runtime between them.
-///
-/// A runtime that cannot be built (no thread to spawn) is the call's error,
-/// and a later call tries again.
-fn backend_runtime() -> anyhow::Result<&'static tokio::runtime::Runtime> {
-    use std::sync::{Mutex, OnceLock, PoisonError};
-    static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
-    // `OnceLock` has no fallible init: two first calls must not build two.
-    static BUILDING: Mutex<()> = Mutex::new(());
-    if let Some(rt) = RT.get() {
-        return Ok(rt);
-    }
-    let _building = BUILDING.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some(rt) = RT.get() {
-        return Ok(rt);
-    }
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(BACKEND_WORKERS)
-        .max_blocking_threads(BACKEND_BLOCKING_THREADS)
-        .thread_name("heph-plugin-backend")
-        .enable_all()
-        .build()
-        .context("build the cache backends' runtime")?;
-    BACKEND_RUNTIMES_BUILT.fetch_add(1, Ordering::Relaxed);
-    Ok(RT.get_or_init(|| rt))
-}
-
-#[cfg(test)]
-pub(crate) fn backend_runtimes_built() -> u64 {
-    BACKEND_RUNTIMES_BUILT.load(Ordering::Relaxed)
 }
 
 /// The cdylib runtime's handle, for the plugin's own construction code: what
@@ -246,8 +191,8 @@ where
         &label,
         "call",
         String::new(),
-        async move { crate::credential::source_reply(body.await) },
-        |m| crate::credential::source_reply(Err(anyhow::anyhow!(m))),
+        async move { crate::old_credential::source_reply(body.await) },
+        |m| crate::old_credential::source_reply(Err(anyhow::anyhow!(m))),
     )
     .await
 }
@@ -402,7 +347,7 @@ pub fn make_dyn_provider(provider: Arc<dyn Provider>) -> hplugin_stabby::abi::Dy
 }
 
 /// [`make_dyn_provider`] for a cdylib's provider: `plugin` (its
-/// [`CreateConfig::name`](plugin_abi::convert::CreateConfig::name)) names it
+/// [`CreateConfig::name`](plugin_abi::convert_stabby::CreateConfig::name)) names it
 /// in a seam diagnostic, `plugin `go` panicked in provider `go` during get(…)`.
 pub fn make_dyn_plugin_provider(
     plugin: &str,
@@ -439,7 +384,7 @@ pub fn make_dyn_managed_driver(
 }
 
 /// [`make_dyn_managed_driver`] for a cdylib's driver: `plugin` (its
-/// [`CreateConfig::name`](plugin_abi::convert::CreateConfig::name)) names it
+/// [`CreateConfig::name`](plugin_abi::convert_stabby::CreateConfig::name)) names it
 /// `<plugin>.<local>` in a seam diagnostic.
 pub fn make_dyn_plugin_managed_driver(
     plugin: &str,
@@ -463,7 +408,7 @@ fn driver_handle(
 }
 
 /// Export a managed driver of `plugin` (its
-/// [`CreateConfig::name`](plugin_abi::convert::CreateConfig::name)) for a
+/// [`CreateConfig::name`](plugin_abi::convert_stabby::CreateConfig::name)) for a
 /// cdylib's `PluginComponents.drivers`, under the local name its own
 /// `config()` reports — the name the host registers it by (prefixed with the
 /// plugin's). The driver states its name once; a cdylib never repeats it as a
@@ -782,7 +727,7 @@ async fn provider_list_stream(
         Ok(ListRequest {
             request_id: required(req.request_id, "ListRequest.request_id")?,
             package: PkgBuf::from(required(req.package, "ListRequest.package")?),
-            states: convert::states_from_pb(req.states)?,
+            states: convert_stabby::states_from_pb(req.states)?,
             executor,
         })
     })();
@@ -793,8 +738,8 @@ async fn provider_list_stream(
     match provider.list(lreq, &tok).await {
         Ok(iter) => item_stream(frame_iter(iter, |lr| {
             pb::ListResponse {
-                addr: convert::addr_to_pb(&lr.addr).into(),
-                facts: convert::listed_facts_to_pb(&lr.facts).into(),
+                addr: convert_stabby::addr_to_pb(&lr.addr).into(),
+                facts: convert_stabby::listed_facts_to_pb(&lr.facts).into(),
                 ..Default::default()
             }
             .encode_to_vec()
@@ -838,24 +783,28 @@ async fn provider_get(
     let greq = (|| -> Result<GetRequest> {
         Ok(GetRequest {
             request_id: required(req.request_id, "GetRequest.request_id")?,
-            addr: convert::addr_field(req.addr, "GetRequest.addr")?,
-            states: convert::states_from_pb(req.states)?,
+            addr: convert_stabby::addr_field(req.addr, "GetRequest.addr")?,
+            states: convert_stabby::states_from_pb(req.states)?,
             executor,
         })
     })();
     let greq = match greq {
         Ok(r) => r,
-        Err(e) => return frame_bytes(Body::from(convert::get_error_to_pb(&e))),
+        Err(e) => return frame_bytes(Body::from(convert_stabby::get_error_to_pb(&e))),
     };
     let guard = cancels.enter(&greq.request_id);
     let body = match provider.get(greq, guard.token()).await {
         Ok(gr) => Body::from(pb::GetResponse {
-            target_spec: convert::target_spec_to_pb(&gr.target_spec).into(),
-            meta: gr.meta.as_deref().map(convert::target_meta_to_pb).into(),
+            target_spec: convert_stabby::target_spec_to_pb(&gr.target_spec).into(),
+            meta: gr
+                .meta
+                .as_deref()
+                .map(convert_stabby::target_meta_to_pb)
+                .into(),
             ..Default::default()
         }),
-        Err(GetError::NotFound) => Body::from(convert::get_not_found_pb()),
-        Err(GetError::Other(e)) => Body::from(convert::get_error_to_pb(&e)),
+        Err(GetError::NotFound) => Body::from(convert_stabby::get_not_found_pb()),
+        Err(GetError::Other(e)) => Body::from(convert_stabby::get_error_to_pb(&e)),
     };
     frame_bytes(body)
 }
@@ -890,7 +839,7 @@ async fn provider_probe(
     let guard = cancels.enter(&preq.request_id);
     let body = match provider.probe(preq, guard.token()).await {
         Ok(pr) => Body::from(pb::ProbeResponse {
-            states: pr.states.iter().map(convert::state_to_pb).collect(),
+            states: pr.states.iter().map(convert_stabby::state_to_pb).collect(),
             ..Default::default()
         }),
         Err(e) => err_body(&e),
@@ -931,12 +880,14 @@ async fn plugin_call_function(
             );
             // Only the refusal path errors here, so this context is about the
             // peer: name the side that is old and what fixes it.
-            convert::call_function_response(o, call.accepts_declarations).with_context(|| {
-                format!(
-                    "plugin function {name:?}: the calling host does not carry declarations \
+            convert_stabby::call_function_response(o, call.accepts_declarations).with_context(
+                || {
+                    format!(
+                        "plugin function {name:?}: the calling host does not carry declarations \
                      (heph older than plugin ABI 0.15.0) — upgrade heph"
-                )
-            })
+                    )
+                },
+            )
         }
         Err(e) => Err(e).with_context(|| format!("plugin function {name:?}")),
     };
@@ -963,7 +914,7 @@ impl FunctionCall {
         Ok(Self {
             pkg: required(req.pkg, "CallFunctionRequest.pkg")?,
             root: required(req.root, "CallFunctionRequest.root")?.into(),
-            args: convert::fn_args_from_pb(req.positional, req.named)?,
+            args: convert_stabby::fn_args_from_pb(req.positional, req.named)?,
             accepts_declarations: req.accepts_declarations.unwrap_or(false),
         })
     }
@@ -1015,7 +966,7 @@ fn provider_state_schema(label: &SeamLabel, provider: &Arc<dyn Provider>) -> SVe
     // panic (this runs in the host's `extern "C"` call, where an unwind
     // aborts) answers `None`, as a provider with no schema.
     match seam_panic::catch(|| provider.state_schema()) {
-        Ok(Some(s)) => match convert::state_schema_to_pb(&s) {
+        Ok(Some(s)) => match convert_stabby::state_schema_to_pb(&s) {
             Ok(pb) => encode_svec(&pb),
             Err(err) => {
                 log_meta_panic(label, "state_schema", &format!("{err:#}"));
@@ -1067,7 +1018,7 @@ pub fn make_plugin_functions(
     for def in defs {
         let meta = encode_svec(&pb::FunctionDef {
             name: Some(def.name.clone()),
-            signature: convert::fn_signature_to_pb(&def.signature)
+            signature: convert_stabby::fn_signature_to_pb(&def.signature)
                 .with_context(|| format!("plugin {plugin:?} function {:?}", def.name))?
                 .into(),
             doc: Some(def.doc),
@@ -1124,7 +1075,7 @@ impl StablePluginFunctions for StablePluginFunctionsImpl {
                         Ok(r) => r,
                         Err(e) => {
                             let e = e.context(format!("decoding the call of function {name:?}"));
-                            let body = frame_bytes(Body::from(convert::error_to_pb(&e)));
+                            let body = frame_bytes(Body::from(convert_stabby::error_to_pb(&e)));
                             return ready(body);
                         }
                     };
@@ -1292,7 +1243,7 @@ impl StableProvider for StableProviderImpl {
                 let req = match decode_req::<pb::GetRequest>(&req[..], "GetRequest") {
                     Ok(r) => r,
                     Err(e) => {
-                        let body = frame_bytes(Body::from(convert::get_error_to_pb(&e)));
+                        let body = frame_bytes(Body::from(convert_stabby::get_error_to_pb(&e)));
                         return ready(body);
                     }
                 };
@@ -1333,7 +1284,7 @@ impl FunctionCaller for GuestFunctions {
         ctx: &FnCallContext<'_>,
         args: FnArgs,
     ) -> Result<FnOutcome> {
-        let (positional, named) = convert::fn_args_to_pb(&args);
+        let (positional, named) = convert_stabby::fn_args_to_pb(&args);
         let pb_req = pb::CallRegisteredRequest {
             plugin: Some(plugin.to_string()),
             name: Some(name.to_string()),
@@ -1350,13 +1301,13 @@ impl FunctionCaller for GuestFunctions {
         };
         let bytes = self.reg.call_registered(encode_svec(&pb_req)).await;
         match decode_req::<pb::Frame>(&bytes[..], "the call_registered reply")?.body {
-            Some(Body::CallFunctionResp(r)) => convert::fn_outcome_from_pb(*r),
+            Some(Body::CallFunctionResp(r)) => convert_stabby::fn_outcome_from_pb(*r),
             // The calling plugin is not known here: the registry proxy is
             // shared by every function of the cdylib.
             Some(Body::Error(e)) => Err(crate::guest::callback_error(
                 &format!("{plugin}.{name}"),
                 None,
-                convert::error_from_pb_of(*e, hplugin::diagnostic::Stage::Eval, None),
+                convert_stabby::error_from_pb_of(*e, hplugin::diagnostic::Stage::Eval, None),
             )),
             other => anyhow::bail!("unexpected call_registered response: {other:?}"),
         }
@@ -1365,17 +1316,17 @@ impl FunctionCaller for GuestFunctions {
 
 fn stream_err(e: &anyhow::Error) -> Body {
     Body::from(pb::StreamEnd {
-        error: convert::error_to_pb(e).into(),
+        error: convert_stabby::error_to_pb(e).into(),
         ..Default::default()
     })
 }
 
-/// The `Error` reply for `e` ([`convert::error_to_pb`]): a cancel, a cycle
+/// The `Error` reply for `e` ([`convert_stabby::error_to_pb`]): a cancel, a cycle
 /// (a host callback's included) or a
 /// [`Diagnostic`](hplugin::diagnostic::Diagnostic) reaches the host typed,
 /// with the rest of its chain as frames.
 fn err_body(e: &anyhow::Error) -> Body {
-    Body::from(convert::error_to_pb(e))
+    Body::from(convert_stabby::error_to_pb(e))
 }
 
 /// Wraps an author `ManagedDriver` as a [`StableManagedDriver`].
@@ -1409,7 +1360,7 @@ fn driver_schema(label: &SeamLabel, driver: &Arc<dyn ManagedDriver>) -> SVec<u8>
         log_meta_panic(label, "schema", &msg);
         hplugin::driver::DriverSchema::default()
     });
-    let pb = convert::driver_schema_to_pb(&schema).unwrap_or_else(|err| {
+    let pb = convert_stabby::driver_schema_to_pb(&schema).unwrap_or_else(|err| {
         log_meta_panic(label, "schema", &format!("{err:#}"));
         pb::Schema::default()
     });
@@ -1421,7 +1372,7 @@ fn driver_schema(label: &SeamLabel, driver: &Arc<dyn ManagedDriver>) -> SVec<u8>
 /// caches one.
 fn def_to_wire(def: &hplugin::driver::targetdef::TargetDef) -> Result<pb::TargetDef> {
     crate::capabilities::check_def(crate::capabilities::host_capabilities(), def)?;
-    convert::target_def_to_pb(def)
+    convert_stabby::target_def_to_pb(def)
 }
 
 async fn driver_parse(
@@ -1433,7 +1384,7 @@ async fn driver_parse(
     let preq = (|| -> Result<ParseRequest> {
         Ok(ParseRequest {
             request_id: required(req.request_id, "ParseRequest.request_id")?,
-            target_spec: Arc::new(convert::target_spec_from_pb(required_msg(
+            target_spec: Arc::new(convert_stabby::target_spec_from_pb(required_msg(
                 req.target_spec,
                 "ParseRequest.target_spec",
             )?)?),
@@ -1467,11 +1418,11 @@ async fn driver_apply_transitive(
     let areq = (|| -> Result<ApplyTransitiveRequest> {
         Ok(ApplyTransitiveRequest {
             request_id: required(req.request_id, "ApplyTransitiveRequest.request_id")?,
-            target_def: convert::target_def_from_pb(required_msg(
+            target_def: convert_stabby::target_def_from_pb(required_msg(
                 req.target_def,
                 "ApplyTransitiveRequest.target_def",
             )?)?,
-            sandbox: convert::sandbox_from_pb(required_msg(
+            sandbox: convert_stabby::sandbox_from_pb(required_msg(
                 req.sandbox,
                 "ApplyTransitiveRequest.sandbox",
             )?)?,
@@ -1858,13 +1809,13 @@ fn read_signal_frames(
     }
 }
 
-/// A run's terminal failure frame ([`convert::run_failure_to_pb`]): the error,
+/// A run's terminal failure frame ([`convert_stabby::run_failure_to_pb`]): the error,
 /// plus the process's exit status when the failure is a process's exit
 /// ([`hplugin::error::ProcessFailed`]) and the
 /// [`hplugin::error::FailureArtifacts`] riding the error, whatever it is.
 /// What failed after the exit crosses typed, in fields of its own.
 fn run_out_failure(e: &anyhow::Error) -> pb::RunOutFrame {
-    run_out_failure_frame(convert::run_failure_to_pb(e))
+    run_out_failure_frame(convert_stabby::run_failure_to_pb(e))
 }
 
 /// An `AsyncWrite` that turns everything written to it into `RunOutFrame`s on the
@@ -1937,11 +1888,12 @@ impl tokio::io::AsyncWrite for FrameSink {
 
 /// The decoded parts of a `ManagedRunRequest`. The target, `hashin` and every
 /// path are required: a defaulted `""` sandbox dir would run the target in the
-/// plugin's cwd, and a defaulted `hashin` would key it as nothing. `shell` is
+/// plugin's cwd, and a missing `hashin` is no word for none. `shell` is
 /// off unless said. `driver` is informational (each driver has its own handle).
 struct RunStart {
     shell: bool,
     target: hplugin::driver::targetdef::TargetDef,
+    /// `""`: the run has none.
     hashin: String,
     tree_root_path: PathBuf,
     sandbox_dir: PathBuf,
@@ -1954,7 +1906,7 @@ struct RunStart {
     /// The run's caller-side options; default for every build.
     options: hplugin::driver::RunOptions,
     /// What the run's streams feed, for a run in the caller's terminal.
-    channels: convert::RunChannels,
+    channels: convert_stabby::RunChannels,
     /// What the host reserved for the run; `None` from a host before 0.17.4.
     allotment: Option<hplugin::driver::Allotment>,
     /// The run's stdout/stderr frames are its log (see
@@ -1966,19 +1918,19 @@ impl RunStart {
     fn from_pb(req: pb::ManagedRunRequest) -> Result<Self> {
         let path = |v: Option<String>, field| required(v, field).map(PathBuf::from);
         // A cdylib shares the host's process, so a PTY slave's number is good.
-        let (options, channels) = convert::run_options_from_pb(
+        let (options, channels) = convert_stabby::run_options_from_pb(
             req.options.into_option(),
-            convert::FdScope::SharedProcess,
+            convert_stabby::FdScope::SharedProcess,
         )
         .context("decoding the run's options")?;
         Ok(Self {
             options,
             channels,
-            allotment: convert::allotment_from_pb(req.allotment)
+            allotment: convert_stabby::allotment_from_pb(req.allotment)
                 .context("decoding the run's allotment")?,
             shell: req.shell.unwrap_or(false),
             log_capture: req.log_capture.unwrap_or(false),
-            target: convert::target_def_from_pb(required_msg(
+            target: convert_stabby::target_def_from_pb(required_msg(
                 req.target,
                 "ManagedRunRequest.target",
             )?)?,
@@ -1994,12 +1946,12 @@ impl RunStart {
             credentials: req
                 .credentials
                 .into_iter()
-                .map(convert::credential_mount_from_pb)
+                .map(convert_stabby::credential_mount_from_pb)
                 .collect::<Result<_>>()?,
             scratch: req
                 .scratch
                 .into_iter()
-                .filter_map(convert::scratch_mount_from_pb)
+                .filter_map(convert_stabby::scratch_mount_from_pb)
                 .collect(),
             // The wire carries finished values and nothing else: a `NeedsSandbox`
             // is completed host-side before serialization, and `load_stable`
@@ -2008,7 +1960,7 @@ impl RunStart {
             deferred: req
                 .deferred
                 .into_iter()
-                .map(|(k, v)| (k, hplugin::driver::DeferredValue::Ready(v)))
+                .map(|(k, v)| (k, hplugin::driver::DeferredValue::ready(v)))
                 .collect(),
         })
     }
@@ -2034,7 +1986,7 @@ async fn run_once(
     let mut rr = RunRequest::new(&request_id, &start.target, start.sandbox_dir.clone());
     rr.tree_root_path = start.tree_root_path;
     rr.inputs = run_inputs;
-    rr.hashin = start.hashin.as_str();
+    rr.hashin = Some(start.hashin.as_str()).filter(|it| !it.is_empty());
     // A run in the caller's terminal has no output to carry: the process
     // writes to the fds it inherited.
     // `log_capture` says the writers are the log, so it holds only where there
@@ -2066,7 +2018,7 @@ async fn run_once(
         Ok(resp) => match resp
             .artifacts
             .iter()
-            .map(convert::output_artifact_to_pb)
+            .map(convert_stabby::output_artifact_to_pb)
             .collect::<anyhow::Result<Vec<_>>>()
         {
             Ok(artifacts) => pb::RunOutFrame {
@@ -2125,14 +2077,13 @@ fn managed_inputs_from_pb(inputs: Vec<pb::ManagedRunInput>) -> Result<Vec<Manage
 
 /// A managed run input, decoded. `type`, `source_addr` and `unpack_root` are
 /// required; an absent `list_path` is a Support input (which has none) and an
-/// absent `hashout` is one the host could not read — the in-process content
-/// reports that as `""`, as it always has. `list_hashouts` are those of every
+/// absent `hashout` is one the host could not read. `list_hashouts` are those of every
 /// input of its list file, its own included (`None`: its own only).
 fn managed_input_sharing(
     mi: pb::ManagedRunInput,
     list_hashouts: Option<Arc<[String]>>,
 ) -> Result<ManagedRunInput> {
-    let ty = match convert::required_enum(mi.r#type, "ManagedRunInput.type")? {
+    let ty = match convert_stabby::required_enum(mi.r#type, "ManagedRunInput.type")? {
         pb::InputArtifactType::Dep => inputartifact::Type::Dep,
         pb::InputArtifactType::Support => inputartifact::Type::Support,
         pb::InputArtifactType::Unspecified => {
@@ -2143,6 +2094,11 @@ fn managed_input_sharing(
     let list_path = absent_not_empty(mi.list_path, "ManagedRunInput.list_path")?.map(PathBuf::from);
     let origin_id = mi.origin_id.unwrap_or_default();
     let hashout = absent_not_empty(mi.hashout, "ManagedRunInput.hashout")?.unwrap_or_default();
+    let hash = if hashout.is_empty() {
+        InputHash::NotSent
+    } else {
+        InputHash::OfContent
+    };
     let list_hashouts = list_hashouts.unwrap_or_else(|| {
         if hashout.is_empty() {
             Arc::from([])
@@ -2165,15 +2121,17 @@ fn managed_input_sharing(
                 list_hashouts,
             }),
         },
+        hash,
         origin_id,
-        source_addr: convert::addr_field(mi.source_addr, "ManagedRunInput.source_addr")?,
+        source_addr: convert_stabby::addr_field(mi.source_addr, "ManagedRunInput.source_addr")?,
         filters: mi.filters,
         annotations: mi.annotations.into_iter().collect(),
     };
     Ok(ManagedRunInput {
         input,
-        list_path,
+        list_path: list_path.map(Into::into),
         unpack_root,
+        stage: None,
     })
 }
 
@@ -2438,7 +2396,7 @@ impl Content for DiskInputContent {
     }
 
     fn hashout(&self) -> Result<String> {
-        // Empty when the host could not read it, or predates the field.
+        anyhow::ensure!(!self.hashout.is_empty(), "heph sent no hash of the content");
         Ok(self.hashout.clone())
     }
 }
@@ -2526,14 +2484,14 @@ mod tests {
 
     /// What the host makes of a run's wire failure, as `{:#}` renders it.
     fn failure_text(f: pb::RunFailure) -> String {
-        format!("{:#}", convert::run_failure_from_pb(f))
+        format!("{:#}", convert_stabby::run_failure_from_pb(f))
     }
 
     /// What the host makes of a wire `Error` reply, as `{:#}` renders it.
     fn error_text(e: pb::Error) -> String {
         format!(
             "{:#}",
-            convert::error_from_pb(e, hplugin::diagnostic::Stage::Eval)
+            convert_stabby::error_from_pb(e, hplugin::diagnostic::Stage::Eval)
         )
     }
 
@@ -2552,7 +2510,7 @@ mod tests {
     fn a_managed_input_list_path_is_absent_or_real_never_empty() {
         let base = |ty: pb::InputArtifactType| pb::ManagedRunInput {
             r#type: Some(ty.into()),
-            source_addr: convert::addr_to_pb(
+            source_addr: convert_stabby::addr_to_pb(
                 &hmodel::htaddr::parse_addr("//app:img").expect("addr"),
             )
             .into(),
@@ -2560,12 +2518,13 @@ mod tests {
             ..Default::default()
         };
         let support = managed_input_from_pb(base(pb::InputArtifactType::Support)).expect("support");
-        assert_eq!(support.list_path, None);
+        assert!(support.list_path.is_none());
 
         let mut dep = base(pb::InputArtifactType::Dep);
         dep.list_path = Some("/u/list".into());
         let dep = managed_input_from_pb(dep).expect("dep");
-        assert_eq!(dep.list_path, Some(PathBuf::from("/u/list")));
+        let list = dep.require_list_path().expect("a list");
+        assert_eq!(list.file(), Some(Path::new("/u/list")));
 
         let mut empty = base(pb::InputArtifactType::Support);
         empty.list_path = Some(String::new());
@@ -2597,7 +2556,7 @@ mod tests {
     /// decoding (an empty raw_def blob fails JSON parse, so a trivial `{}`).
     fn wire_target() -> pb::TargetDef {
         pb::TargetDef {
-            addr: convert::addr_to_pb(&hmodel::htaddr::Addr::new(
+            addr: convert_stabby::addr_to_pb(&hmodel::htaddr::Addr::new(
                 PkgBuf::from("p"),
                 "t".into(),
                 Default::default(),
@@ -2729,7 +2688,7 @@ mod tests {
         let wire = |hashout: Option<&str>| pb::ManagedRunInput {
             r#type: Some(pb::InputArtifactType::Dep.into()),
             origin_id: Some("image".to_string()),
-            source_addr: convert::addr_to_pb(
+            source_addr: convert_stabby::addr_to_pb(
                 &hmodel::htaddr::parse_addr("//app:img").expect("addr"),
             )
             .into(),
@@ -2739,13 +2698,16 @@ mod tests {
         };
         let input = managed_input_from_pb(wire(Some("abc123"))).expect("decode");
         assert_eq!(
-            input.input.artifact.content.hashout().expect("hashout"),
-            "abc123"
+            input.input.hashout().expect("hashout").as_deref(),
+            Some("abc123")
         );
-        // Absent is "the host could not read one", which the content reports
-        // as `""`; a present empty one is no longer a way to say that.
-        let none = managed_input_from_pb(wire(None)).expect("decode");
-        assert_eq!(none.input.artifact.content.hashout().expect("hashout"), "");
+        // Absent is "the host could not read one", which no text stands for;
+        // a present empty one is no longer a way to say that.
+        let none = managed_input_from_pb(wire(None)).expect("decode").input;
+        assert_eq!(none.hash, InputHash::NotSent);
+        assert_eq!(none.hashout().expect("known to be absent"), None);
+        let why = none.artifact.content.hashout().expect_err("none was sent");
+        assert_eq!(why.to_string(), "heph sent no hash of the content");
         assert!(managed_input_from_pb(wire(Some(""))).is_err());
         // A Dep input with no `source_addr` is malformed, not `//:`.
         let mut no_addr = wire(None);
@@ -3083,8 +3045,10 @@ mod tests {
         let wire = |hashout: &str| pb::ManagedRunInput {
             r#type: Some(pb::InputArtifactType::Dep.into()),
             origin_id: Some("dep|tool|0".into()),
-            source_addr: convert::addr_to_pb(&hmodel::htaddr::parse_addr("//:tool").expect("addr"))
-                .into(),
+            source_addr: convert_stabby::addr_to_pb(
+                &hmodel::htaddr::parse_addr("//:tool").expect("addr"),
+            )
+            .into(),
             unpack_root: Some(root.display().to_string()),
             list_path: Some(list.display().to_string()),
             hashout: Some(hashout.into()),
@@ -3724,7 +3688,7 @@ mod tests {
             _c: &(dyn Cancellable + Send + Sync),
         ) -> Result<hdriver_support::driver_managed::ManagedRunResponse> {
             let err = diag_err("run");
-            if r.request.hashin == "exit" {
+            if r.request.hashin == Some("exit") {
                 let exit = hcore::process::Exit::Code(3);
                 return Err(err.context(hplugin::error::ProcessFailed::new(
                     "exit status: 3".to_string(),
@@ -3762,11 +3726,11 @@ mod tests {
     fn a_run_error_diagnostic_crosses_the_seam() {
         let host = diag_driver_host();
         let ct = StdCancellationToken::new();
-        let target = convert::target_def_from_pb(wire_target()).expect("def");
+        let target = convert_stabby::target_def_from_pb(wire_target()).expect("def");
         let id = "r".to_string();
         for (hashin, exit) in [("h", None), ("exit", Some(hcore::process::Exit::Code(3)))] {
             let mut rr = RunRequest::new(&id, &target, "/sb");
-            rr.hashin = hashin;
+            rr.hashin = Some(hashin);
             let req = hdriver_support::driver_managed::ManagedRunRequest {
                 request: rr,
                 sandbox_dir: "/sb".into(),
@@ -3792,7 +3756,7 @@ mod tests {
         let ct = StdCancellationToken::new();
         let req = hplugin::driver::ApplyTransitiveRequest {
             request_id: "r".into(),
-            target_def: convert::target_def_from_pb(wire_target()).expect("def"),
+            target_def: convert_stabby::target_def_from_pb(wire_target()).expect("def"),
             sandbox: Default::default(),
         };
         match futures::executor::block_on(host.apply_transitive(req, &ct)) {
@@ -4034,7 +3998,7 @@ mod tests {
         let ct = StdCancellationToken::new();
         let req = hplugin::driver::ApplyTransitiveRequest {
             request_id: "r".into(),
-            target_def: convert::target_def_from_pb(wire_target()).expect("def"),
+            target_def: convert_stabby::target_def_from_pb(wire_target()).expect("def"),
             sandbox: Default::default(),
         };
         match futures::executor::block_on(host.apply_transitive(req, &ct)) {
@@ -4142,10 +4106,10 @@ mod tests {
         // is under it, frame for frame, as its causes, the host diagnostic's
         // place in it its message alone (its location is on the guest's).
         assert_eq!(d.message, "host callback `host.fail` failed");
-        let chain = convert::chain_frames(&err, Some(convert::Typed::Diagnostic));
+        let chain = convert_stabby::chain_frames(&err, Some(convert_stabby::Typed::Diagnostic));
         assert_eq!(
             chain,
-            convert::ChainFrames {
+            convert_stabby::ChainFrames {
                 frames: vec![],
                 causes: vec![
                     "host function `host.fail` called from a plugin".into(),
@@ -5141,7 +5105,7 @@ mod tests {
             name: Some("echo".into()),
             pkg: Some("mypkg".into()),
             root: Some("/ws".into()),
-            positional: vec![convert::value_to_pb(&Value::String(arg.into()))],
+            positional: vec![convert_stabby::value_to_pb(&Value::String(arg.into()))],
             ..Default::default()
         };
         let bytes = invoke(call("declare"));
@@ -5170,7 +5134,8 @@ mod tests {
             .body
         {
             Some(Body::CallFunctionResp(r)) => assert_eq!(
-                convert::value_from_pb(r.value.into_option().expect("a value")).expect("decode"),
+                convert_stabby::value_from_pb(r.value.into_option().expect("a value"))
+                    .expect("decode"),
                 Value::String("mypkg:hi".into())
             ),
             other => panic!("expected a value, got {other:?}"),
@@ -5528,13 +5493,13 @@ mod tests {
             inputs: vec![],
         };
 
-        let mut target = convert::target_def_from_pb(wire_target()).expect("def");
+        let mut target = convert_stabby::target_def_from_pb(wire_target()).expect("def");
         target.entrypoint = Some(Entrypoint::new(true, Workdir::Caller));
         let (tx, rx) = hplugin::driver::signal_channel();
         // Queued before the run exists: it waits in the stream for the driver.
         tx.send(Signal::from_raw(15)).expect("queue");
         let mut rr = RunRequest::new(&id, &target, "/sb");
-        rr.hashin = "h";
+        rr.hashin = Some("h");
         rr.options = RunOptions::default()
             .with_cwd("/caller")
             .with_args(vec!["a b".into()])
@@ -5570,7 +5535,7 @@ mod tests {
         // A failure with no exit carries its artifacts across just the same.
         let (_tx, rx) = hplugin::driver::signal_channel();
         let mut rr = RunRequest::new(&id, &target, "/sb");
-        rr.hashin = "h";
+        rr.hashin = Some("h");
         rr.options = RunOptions::default()
             .with_cwd("/caller")
             .with_args(vec!["no exit".into()])
@@ -5585,9 +5550,9 @@ mod tests {
 
         // N9: the same options for a def that declared no entrypoint are
         // refused at the seam, before the plugin sees anything.
-        let plain = convert::target_def_from_pb(wire_target()).expect("def");
+        let plain = convert_stabby::target_def_from_pb(wire_target()).expect("def");
         let mut rr = RunRequest::new(&id, &plain, "/sb");
-        rr.hashin = "h";
+        rr.hashin = Some("h");
         rr.options = RunOptions::default().with_cwd("/caller");
         let err = match futures::executor::block_on(host.run(mreq(rr), &ct)) {
             Ok(_) => panic!("options for a plain def are refused"),
@@ -5689,7 +5654,7 @@ mod tests {
         let host = StableRemoteManagedDriver::new(dynd, "exitdrv").expect("load");
         let ct = StdCancellationToken::new();
         let id = "r".to_string();
-        let mut target = convert::target_def_from_pb(wire_target()).expect("def");
+        let mut target = convert_stabby::target_def_from_pb(wire_target()).expect("def");
         target.entrypoint = Some(Entrypoint::new(true, Workdir::Caller));
         let (_tx, rx) = hplugin::driver::signal_channel();
         let mut fg = Foreground::new(rx, vec![]);
@@ -5705,7 +5670,7 @@ mod tests {
             hook_seen.fired.notify_one();
         }));
         let mut rr = RunRequest::new(&id, &target, "/sb");
-        rr.hashin = "h";
+        rr.hashin = Some("h");
         rr.options = RunOptions::default()
             .with_cwd("/caller")
             .with_stdio(RunStdio::Inherit(fg));
@@ -5963,7 +5928,7 @@ mod tests {
         let bytes = dynd.meta(pb::DriverMethod::Schema as u32);
         assert_eq!(
             pb::Schema::decode_from_slice(&bytes[..]).expect("decode"),
-            convert::driver_schema_to_pb(&hplugin::driver::DriverSchema::default())
+            convert_stabby::driver_schema_to_pb(&hplugin::driver::DriverSchema::default())
                 .expect("encode")
         );
     }
@@ -6346,7 +6311,7 @@ mod tests {
             req: hdriver_support::driver_managed::ManagedRunRequest<'a, 'io>,
             ct: &(dyn Cancellable + Send + Sync),
         ) -> Result<hdriver_support::driver_managed::ManagedRunResponse> {
-            let which = req.request.hashin.to_string();
+            let which = req.request.hashin.expect("a key").to_owned();
             drop(self.entered.send(which.clone()));
             if which == "b" {
                 tokio::select! {
@@ -6392,7 +6357,7 @@ mod tests {
         which: &'a str,
     ) -> hdriver_support::driver_managed::ManagedRunRequest<'a, 'a> {
         let mut rr = RunRequest::new(id, target, "/sb");
-        rr.hashin = which;
+        rr.hashin = Some(which);
         hdriver_support::driver_managed::ManagedRunRequest {
             request: rr,
             sandbox_dir: "/sb".into(),
@@ -6417,7 +6382,7 @@ mod tests {
     #[test]
     fn cancelling_one_run_leaves_its_sibling_running() {
         let (host, release_b, mut entered) = wait_harness();
-        let target = convert::target_def_from_pb(wire_target()).expect("def");
+        let target = convert_stabby::target_def_from_pb(wire_target()).expect("def");
         let id = "req-1".to_string();
         let (ct_a, ct_b) = (StdCancellationToken::new(), StdCancellationToken::new());
         host_runtime().block_on(async {
@@ -6459,7 +6424,7 @@ mod tests {
     #[test]
     fn a_timeout_crosses_the_seam_as_a_timeout() {
         let (host, _release_b, mut entered) = wait_harness();
-        let target = convert::target_def_from_pb(wire_target()).expect("def");
+        let target = convert_stabby::target_def_from_pb(wire_target()).expect("def");
         let id = "req-1".to_string();
         let (ct_a, ct_b) = (StdCancellationToken::new(), StdCancellationToken::new());
         host_runtime().block_on(async {
@@ -6495,7 +6460,7 @@ mod tests {
     #[test]
     fn a_request_cancel_reaches_every_run() {
         let (host, _release_b, mut entered) = wait_harness();
-        let target = convert::target_def_from_pb(wire_target()).expect("def");
+        let target = convert_stabby::target_def_from_pb(wire_target()).expect("def");
         let id = "req-1".to_string();
         let request = StdCancellationToken::new();
         host_runtime().block_on(async {
@@ -6530,7 +6495,7 @@ mod tests {
     #[test]
     fn a_cancel_racing_the_runs_entry_is_not_lost() {
         let (host, _release_b, _entered) = wait_harness();
-        let target = convert::target_def_from_pb(wire_target()).expect("def");
+        let target = convert_stabby::target_def_from_pb(wire_target()).expect("def");
         let id = "req-1".to_string();
         let rt = host_runtime();
         for i in 0..50 {
@@ -6676,7 +6641,7 @@ mod tests {
     /// `log_capture` crosses the seam exactly as the host set it.
     #[test]
     fn log_capture_crosses_the_seam_as_the_host_set_it() {
-        let target = convert::target_def_from_pb(wire_target()).expect("def");
+        let target = convert_stabby::target_def_from_pb(wire_target()).expect("def");
         let id = "req-1".to_string();
         for set in [true, false] {
             let (host, mut saw) = log_harness(1);
@@ -6776,7 +6741,7 @@ mod tests {
         .expect("load");
         assert!(host.streams_log(), "every cdylib run streams its log");
 
-        let target = convert::target_def_from_pb(wire_target()).expect("def");
+        let target = convert_stabby::target_def_from_pb(wire_target()).expect("def");
         let id = "req-1".to_string();
         let ct = StdCancellationToken::new();
         host_runtime().block_on(async {
@@ -6816,7 +6781,7 @@ mod tests {
     fn the_relay_delivers_every_chunk_before_the_run_returns() {
         const CHUNKS: usize = 2_000;
         let (host, _saw) = log_harness(CHUNKS);
-        let target = convert::target_def_from_pb(wire_target()).expect("def");
+        let target = convert_stabby::target_def_from_pb(wire_target()).expect("def");
         let id = "req-1".to_string();
         let (mut out, mut err) = (SlowSink::default(), SlowSink::default());
         let mut req = wait_run(&id, &target, "a");
@@ -6867,7 +6832,7 @@ mod tests {
         }
         const CHUNKS: usize = 200;
         let (host, _saw) = log_harness(CHUNKS);
-        let target = convert::target_def_from_pb(wire_target()).expect("def");
+        let target = convert_stabby::target_def_from_pb(wire_target()).expect("def");
         let id = "req-1".to_string();
         let (mut out, mut err) = (Vec::<u8>::new(), Broken);
         let mut req = wait_run(&id, &target, "a");
@@ -7174,7 +7139,7 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
             assert!(!self.0, "parse exploded");
             Ok(hplugin::driver::ParseResponse {
-                target_def: convert::target_def_from_pb(wire_target())?,
+                target_def: convert_stabby::target_def_from_pb(wire_target())?,
             })
         }
         async fn apply_transitive(
@@ -7237,7 +7202,7 @@ mod tests {
         let ct = StdCancellationToken::new();
         let req = hplugin::driver::ApplyTransitiveRequest {
             request_id: "r".into(),
-            target_def: convert::target_def_from_pb(wire_target()).expect("def"),
+            target_def: convert_stabby::target_def_from_pb(wire_target()).expect("def"),
             sandbox: Default::default(),
         };
         let resp = futures::executor::block_on(host.apply_transitive(req, &ct))
@@ -7482,7 +7447,12 @@ mod tests {
                 assert_eq!(kind, KIND_OTHER);
                 let msg = format!(
                     "{:#}",
-                    convert::error_from_bytes(error, hplugin::diagnostic::Stage::Run, None, None)
+                    convert_stabby::error_from_bytes(
+                        error,
+                        hplugin::diagnostic::Stage::Run,
+                        None,
+                        None
+                    )
                 );
                 assert!(
                     msg.contains("no thread to spawn") && msg.contains("`store`"),

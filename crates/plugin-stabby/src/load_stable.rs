@@ -13,6 +13,7 @@ use crate::abi::{
     StableProviderDyn,
 };
 use crate::host::HostExecutor;
+use crate::library::Hold;
 use crate::seam::{encode_svec, item_stream};
 use async_trait::async_trait;
 use futures::future::BoxFuture;
@@ -34,9 +35,9 @@ use hplugin::provider::{
     ListPackagesRequest, ListRequest, ListResponse, ProbeRequest, ProbeResponse, Provider,
     StateSchema,
 };
-use plugin_abi::convert::{required, required_msg};
+use plugin_abi::convert_stabby::{required, required_msg};
 use plugin_abi::pb::frame::Body;
-use plugin_abi::{convert, pb};
+use plugin_abi::{convert_stabby, pb};
 use stabby::vec::Vec as SVec;
 use std::sync::Arc;
 
@@ -76,6 +77,11 @@ pub struct LoadedComponents {
     /// Remote cache backend kinds, each with the declaration it reported at
     /// load.
     pub cache_backends: Vec<std::sync::Arc<dyn hplugin::cache_backend::CacheBackendFactory>>,
+    /// Keeps the processes the plugin starts alive, shared with its
+    /// [`hooks`](Self::hooks): the last one dropped ends them. `None` for a
+    /// library that takes no supervisor, and so has no way to report a
+    /// process.
+    pub hold: Option<Arc<Hold>>,
     /// The plugin ABI version the library exports (`heph_plugin_abi_semver`),
     /// accepted by [`check_plugin_abi`]: what a release manifest's
     /// `core.native` `requires` states.
@@ -172,19 +178,15 @@ pub fn check_plugin_abi(path: &std::path::Path, reported: Option<&str>) -> anyho
     ))
 }
 
-/// Hand a plugin the host's supervisor client through its `set_supervisor`
-/// entry point, starting the supervisor first.
+/// Hand a plugin the host's supervisor client, which [`load`] started, through
+/// its `set_supervisor` entry point.
 ///
-/// The host starts its supervisor lazily, before its own first child. A
-/// plugin's children report through this sink only *after* they are spawned,
-/// from code the host does not see, so the host cannot defer the start to them:
-/// it must be running before the plugin holds a sink it could spawn against.
-fn hand_supervisor(set_supervisor: SetSupervisorFn) -> anyhow::Result<()> {
-    use anyhow::Context as _;
-    hproc::process_supervisor::ensure_started()
-        .context("starting the process supervisor for a plugin")?;
-    set_supervisor(crate::host::HostSupervisor::wrap());
-    Ok(())
+/// Returns the hold that keeps what the library starts from here on alive.
+fn hand_supervisor(set_supervisor: SetSupervisorFn) -> Arc<Hold> {
+    // The entry's own address is one in the library's image.
+    let hold = Hold::on(set_supervisor as *const () as usize);
+    set_supervisor(hold.supervisor());
+    Arc::new(hold)
 }
 
 /// An optional entry point. `None`, silently, when the plugin does not export
@@ -270,7 +272,7 @@ pub fn decode_functions(
                 );
             }
             let signature = required_msg(def.signature, "FunctionDef.signature")
-                .and_then(convert::fn_signature_from_pb)
+                .and_then(convert_stabby::fn_signature_from_pb)
                 .with_context(|| format!("the signature of function {plugin}.{name}"))?;
             Ok(PluginFnDef {
                 signature,
@@ -314,7 +316,7 @@ pub fn decode_functions(
 /// fails saying so.
 pub fn load(
     path: &std::path::Path,
-    cfg: &convert::CreateConfig,
+    cfg: &convert_stabby::CreateConfig,
     runtime: tokio::runtime::Handle,
     functions: Arc<FunctionSlot>,
     assets: Option<Arc<dyn hplugin_runtime::assets::HostAssets>>,
@@ -326,7 +328,13 @@ pub fn load(
     let name = cfg.name.as_str();
     // The create config crosses as protobuf bytes so its fields are additive;
     // the options ride it as structured values (no nested encode).
-    let cfg = encode_svec(&convert::create_config_to_pb(cfg));
+    let cfg = encode_svec(&convert_stabby::create_config_to_pb(cfg));
+
+    // The host starts its supervisor lazily, before its own first child. A
+    // library runs code from the moment it is opened, and what that starts is
+    // reported only once it exists, so the start cannot wait for the report.
+    hproc::process_supervisor::ensure_started()
+        .context("starting the process supervisor for a plugin")?;
 
     // SAFETY: loading a plugin dylib runs its initializers; the path is operator-
     // controlled config. The ABI of what we call is checked below via get_stabbied.
@@ -340,6 +348,9 @@ pub fn load(
     let reported_abi = plugin_abi_version(&lib);
     check_plugin_abi(path, reported_abi.as_deref())?;
 
+    // From before `create`, which may start processes: a load that fails after
+    // this ends them by dropping it.
+    let mut hold = None;
     // Scope the symbol borrow so the library can be leaked after the call.
     let comps: PluginComponents = {
         // Install the host log sink and supervisor *before* `create` runs: `create`
@@ -356,7 +367,11 @@ pub fn load(
         // discard instead of forwarding every event. Same older-SDK tolerance; a
         // plugin without it, or a host that set no filter, forwards everything.
         let set_filter = optional_entry::<SetLogFilterFn>(&lib, SET_LOG_FILTER_SYMBOL, path);
-        if let (Some(set_filter), Some(bytes)) = (set_filter, crate::hostlog::plugin_log_filter()) {
+        if let (Some(set_filter), Some(filter)) =
+            (set_filter, hplugin_runtime::logs::plugin_log_filter())
+        {
+            // The new interface's message has the old one's fields and numbers.
+            let bytes = buffa::Message::encode_to_vec(&filter);
             set_filter(stabby::vec::Vec::from(bytes.as_slice()));
         }
         // Hand the plugin the host's supervisor client. The plugin's own copy of
@@ -367,7 +382,7 @@ pub fn load(
         if let Some(set_supervisor) =
             optional_entry::<SetSupervisorFn>(&lib, SET_SUPERVISOR_SYMBOL, path)
         {
-            hand_supervisor(*set_supervisor)?;
+            hold = Some(hand_supervisor(*set_supervisor));
         }
         // Hand the plugin a handle to the host's exec-runner registry. Same
         // reason as the supervisor: this cdylib links its own `execrunner`,
@@ -413,7 +428,7 @@ pub fn load(
     // A create that failed (an error, or a panic the SDK caught) says so in
     // `meta` (since 0.22.0, which every plugin loaded here is): the load
     // fails with it, and the components it handed back are dropped.
-    if let Some(err) = convert::create_error_from_meta(&meta, name)
+    if let Some(err) = convert_stabby::create_error_from_meta(&meta, name)
         .with_context(|| format!("loading plugin {name:?}"))?
     {
         return Err(err.context(format!("plugin {name:?} failed to create")));
@@ -439,7 +454,8 @@ pub fn load(
     let mut host_hooks = Vec::new();
     for nh in hooks {
         let name = nh.name.to_string();
-        host_hooks.push((name.clone(), StableRemoteHook::new(nh.hook, name)));
+        let hook = StableRemoteHook::new(nh.hook, name.clone()).holding(hold.clone());
+        host_hooks.push((name, hook));
     }
     let mut host_runners: Vec<std::sync::Arc<dyn hexecrunner::registry::ExecRunner>> = Vec::new();
     for nr in runners {
@@ -490,6 +506,7 @@ pub fn load(
         credential_decl,
         sources: host_sources,
         cache_backends: host_backends,
+        hold,
         abi: reported_abi.unwrap_or_default(),
     })
 }
@@ -548,7 +565,7 @@ impl<T, D: FnMut(&[u8]) -> anyhow::Result<T>> Iterator for ItemStreamIter<D> {
             Some(Body::StreamEnd(se)) => {
                 self.done = true;
                 se.error.into_option().map(|e| {
-                    Err(convert::error_from_pb_of(
+                    Err(convert_stabby::error_from_pb_of(
                         e,
                         Stage::Spec,
                         Some(self.plugin.as_str()),
@@ -557,7 +574,7 @@ impl<T, D: FnMut(&[u8]) -> anyhow::Result<T>> Iterator for ItemStreamIter<D> {
             }
             Some(Body::Error(e)) => {
                 self.done = true;
-                Some(Err(convert::error_from_pb_of(
+                Some(Err(convert_stabby::error_from_pb_of(
                     *e,
                     Stage::Spec,
                     Some(self.plugin.as_str()),
@@ -596,8 +613,8 @@ fn decode_list_item(
 ) -> anyhow::Result<ListResponse> {
     use anyhow::Context as _;
     let lr = plugin_abi::decode::<pb::ListResponse>(b).context("decoding a listed target")?;
-    let addr = convert::addr_field(lr.addr, "ListResponse.addr")?;
-    let facts = convert::listed_facts_from_pb(lr.facts.into_option(), intern)
+    let addr = convert_stabby::addr_field(lr.addr, "ListResponse.addr")?;
+    let facts = convert_stabby::listed_facts_from_pb(lr.facts.into_option(), intern)
         .with_context(|| format!("the listed facts of {}", addr.format()))?;
     Ok(ListResponse::with_facts(addr, facts))
 }
@@ -671,7 +688,7 @@ fn drain_run(
                     artifacts: r
                         .artifacts
                         .into_iter()
-                        .map(convert::output_artifact_from_pb)
+                        .map(convert_stabby::output_artifact_from_pb)
                         .collect::<anyhow::Result<_>>()?,
                     host_paths,
                 });
@@ -683,7 +700,7 @@ fn drain_run(
             // plugin attached. The plugin shares this process, so their paths
             // are ours.
             Some(pb::run_out_frame::Msg::Failure(f)) => {
-                return Err(convert::run_failure_from_pb_of(*f, plugin));
+                return Err(convert_stabby::run_failure_from_pb_of(*f, plugin));
             }
             // A dropped receiver means the caller stopped reading; keep draining
             // so the run still reaches its result. A plain thread, never a
@@ -790,7 +807,7 @@ impl Provider for StableRemoteProvider {
             let pb_req = pb::ListRequest {
                 request_id: Some(req.request_id),
                 package: Some(req.package.as_str().to_string()),
-                states: req.states.iter().map(convert::state_to_pb).collect(),
+                states: req.states.iter().map(convert_stabby::state_to_pb).collect(),
                 ..Default::default()
             };
             // Server-streaming **with** the executor, so the plugin's `list` can
@@ -857,8 +874,8 @@ impl Provider for StableRemoteProvider {
         Box::pin(async move {
             let pb_req = pb::GetRequest {
                 request_id: Some(req.request_id.clone()),
-                addr: convert::addr_to_pb(&req.addr).into(),
-                states: req.states.iter().map(convert::state_to_pb).collect(),
+                addr: convert_stabby::addr_to_pb(&req.addr).into(),
+                states: req.states.iter().map(convert_stabby::state_to_pb).collect(),
                 ..Default::default()
             };
             let exec: DynExecutor = wrap_executor(&req.executor);
@@ -872,13 +889,13 @@ impl Provider for StableRemoteProvider {
                 Body::GetResp(gr) => Ok(GetResponse {
                     // Checked here, with BUILD evaluation's own check (I11):
                     // an invalid meta fails the `get`, naming the target.
-                    meta: convert::target_meta_from_pb(gr.meta.into_option(), &req.addr)
+                    meta: convert_stabby::target_meta_from_pb(gr.meta.into_option(), &req.addr)
                         .map_err(GetError::Other)?,
                     target_spec: required_msg(gr.target_spec, "GetResponse.target_spec")
-                        .and_then(convert::target_spec_from_pb)
+                        .and_then(convert_stabby::target_spec_from_pb)
                         .map_err(GetError::Other)?,
                 }),
-                Body::GetErr(ge) => Err(convert::get_error_from_pb(
+                Body::GetErr(ge) => Err(convert_stabby::get_error_from_pb(
                     *ge,
                     &req.addr,
                     Some(self.name.as_str()),
@@ -909,9 +926,9 @@ impl Provider for StableRemoteProvider {
             let bytes = await_with_cancel(ct, cancel, fut).await;
             match decode_unary(&bytes)? {
                 Body::ProbeResp(pr) => Ok(ProbeResponse {
-                    states: convert::states_from_pb(pr.states)?,
+                    states: convert_stabby::states_from_pb(pr.states)?,
                 }),
-                Body::Error(e) => Err(convert::error_from_pb_of(
+                Body::Error(e) => Err(convert_stabby::error_from_pb_of(
                     *e,
                     Stage::Spec,
                     Some(self.name.as_str()),
@@ -946,7 +963,7 @@ struct StableRemoteFn {
 #[async_trait]
 impl PluginFn for StableRemoteFn {
     async fn call(&self, ctx: &FnCallContext<'_>, args: FnArgs) -> anyhow::Result<FnOutcome> {
-        let (positional, named) = convert::fn_args_to_pb(&args);
+        let (positional, named) = convert_stabby::fn_args_to_pb(&args);
         let pb_req = pb::CallFunctionRequest {
             name: Some(self.name.clone()),
             pkg: Some(ctx.pkg.to_string()),
@@ -966,8 +983,8 @@ impl PluginFn for StableRemoteFn {
             )
             .await;
         match decode_unary(&bytes)? {
-            Body::CallFunctionResp(r) => convert::fn_outcome_from_pb(*r),
-            Body::Error(e) => Err(convert::error_from_pb_of(
+            Body::CallFunctionResp(r) => convert_stabby::fn_outcome_from_pb(*r),
+            Body::Error(e) => Err(convert_stabby::error_from_pb_of(
                 *e,
                 Stage::Eval,
                 Some(self.plugin.as_str()),
@@ -1038,7 +1055,7 @@ fn decode_state_schema(bytes: &[u8]) -> anyhow::Result<Option<StateSchema>> {
     if bytes.is_empty() {
         return Ok(None);
     }
-    convert::state_schema_from_pb(plugin_abi::decode::<pb::Schema>(bytes)?).map(Some)
+    convert_stabby::state_schema_from_pb(plugin_abi::decode::<pb::Schema>(bytes)?).map(Some)
 }
 
 /// A provider's `AddressArgs` meta answer: a `StringSet`, or empty bytes for
@@ -1057,7 +1074,7 @@ fn decode_address_args(bytes: &[u8]) -> anyhow::Result<Vec<String>> {
 /// spec's bytes cannot rebuild when a declaration moves, and one cannot carry
 /// the location into its run. Field 7 travels only provider to host.
 fn parse_request_to_pb(req: ParseRequest, driver: &str) -> pb::ParseRequest {
-    let spec = convert::target_spec_to_pb_without_source(req.target_spec.as_ref());
+    let spec = convert_stabby::target_spec_to_pb_without_source(req.target_spec.as_ref());
     pb::ParseRequest {
         request_id: Some(req.request_id),
         target_spec: spec.into(),
@@ -1068,7 +1085,7 @@ fn parse_request_to_pb(req: ParseRequest, driver: &str) -> pb::ParseRequest {
 
 /// A driver's `Schema` meta answer.
 fn decode_driver_schema(bytes: &[u8]) -> anyhow::Result<DriverSchema> {
-    convert::driver_schema_from_pb(plugin_abi::decode::<pb::Schema>(bytes)?)
+    convert_stabby::driver_schema_from_pb(plugin_abi::decode::<pb::Schema>(bytes)?)
 }
 
 #[async_trait]
@@ -1097,12 +1114,12 @@ impl ManagedDriver for StableRemoteManagedDriver {
         let bytes = await_with_cancel(ct, cancel, fut).await;
         match decode_unary(&bytes)? {
             Body::ParseResp(pr) => Ok(ParseResponse {
-                target_def: convert::target_def_from_pb(required_msg(
+                target_def: convert_stabby::target_def_from_pb(required_msg(
                     pr.target_def,
                     "ParseResponse.target_def",
                 )?)?,
             }),
-            Body::Error(e) => Err(convert::error_from_pb_of(
+            Body::Error(e) => Err(convert_stabby::error_from_pb_of(
                 *e,
                 Stage::Parse,
                 self.plugin.as_deref(),
@@ -1119,8 +1136,8 @@ impl ManagedDriver for StableRemoteManagedDriver {
         let request_id = req.request_id.clone();
         let pb_req = pb::ApplyTransitiveRequest {
             request_id: Some(req.request_id),
-            target_def: convert::target_def_to_pb(&req.target_def)?.into(),
-            sandbox: convert::sandbox_to_pb(&req.sandbox).into(),
+            target_def: convert_stabby::target_def_to_pb(&req.target_def)?.into(),
+            sandbox: convert_stabby::sandbox_to_pb(&req.sandbox).into(),
             driver: Some(self.name.clone()),
             ..Default::default()
         };
@@ -1132,12 +1149,12 @@ impl ManagedDriver for StableRemoteManagedDriver {
         let bytes = await_with_cancel(ct, cancel, fut).await;
         match decode_unary(&bytes)? {
             Body::ApplyTransitiveResp(r) => Ok(ApplyTransitiveResponse {
-                target_def: convert::target_def_from_pb(required_msg(
+                target_def: convert_stabby::target_def_from_pb(required_msg(
                     r.target_def,
                     "ApplyTransitiveResponse.target_def",
                 )?)?,
             }),
-            Body::Error(e) => Err(convert::error_from_pb_of(
+            Body::Error(e) => Err(convert_stabby::error_from_pb_of(
                 *e,
                 Stage::Link,
                 self.plugin.as_deref(),
@@ -1188,14 +1205,16 @@ impl StableRemoteManagedDriver {
         ct: &(dyn Cancellable + Send + Sync),
     ) -> anyhow::Result<ManagedRunResponse> {
         let request_id = req.request.request_id.clone();
-        // This run's own cancel key. `request_id` still rides the request:
-        // the runner callback keys on it.
+        // This run's own cancel key. The message's `request_id` is the run's
+        // id: a plugin sends it back to ask for a runner, whatever SDK it was
+        // built with, and keys nothing else on it.
         let cancel_key = mint_cancel_key();
-        let deferred = convert::deferred_to_pb(&req.request.deferred)?;
+        let deferred = convert_stabby::deferred_to_pb(&req.request.deferred)?;
         // N9 is enforced here, at the seam: options for a def that declared no
         // entrypoint are refused rather than sent (the engine is the sender and
         // never should; a plugin that predates them would run a build with them).
-        let options = convert::run_options_to_pb(req.request.target, &req.request.options)?;
+        let options =
+            convert_stabby::run_options_to_pb(req.request.target.whole()?, &req.request.options)?;
         // The relay's receiving end, for a run in the caller's terminal: its
         // signals become `RunInFrame.signal` on the request stream.
         // A run on a PTY also has its stops and continues, and the slave's
@@ -1217,36 +1236,43 @@ impl StableRemoteManagedDriver {
             Some((slave, stops, continues)) => (Some(slave), Some(stops), Some(continues)),
             None => (None, None, None),
         };
+        // Collecting into a `Result` would not know how many there are.
+        let mut inputs = Vec::with_capacity(req.inputs.len());
+        for input in &req.inputs {
+            inputs.push(managed_input_to_pb(input)?);
+        }
         let pmrr = pb::ManagedRunRequest {
             options: options.into(),
-            request_id: Some(req.request.request_id.clone()),
-            target: convert::target_def_to_pb(req.request.target)?.into(),
+            request_id: Some(req.request.run_id.to_string()),
+            target: convert_stabby::target_def_to_pb(req.request.target.whole()?)?.into(),
             tree_root_path: Some(req.request.tree_root_path.to_string_lossy().into_owned()),
-            hashin: Some(req.request.hashin.to_string()),
+            // This interface has always said `""` for none, and a plugin refuses
+            // a request without the field.
+            hashin: Some(req.request.hashin.unwrap_or_default().to_owned()),
             sandbox_dir: Some(req.sandbox_dir.to_string_lossy().into_owned()),
             sandbox_ws_dir: Some(req.sandbox_ws_dir.to_string_lossy().into_owned()),
             sandbox_pkg_dir: Some(req.sandbox_pkg_dir.to_string_lossy().into_owned()),
-            inputs: req.inputs.iter().map(managed_input_to_pb).collect(),
+            inputs,
             shell: Some(shell),
             driver: Some(self.name.clone()),
             scratch: req
                 .request
                 .scratch
                 .iter()
-                .map(convert::scratch_mount_to_pb)
+                .map(convert_stabby::scratch_mount_to_pb)
                 .collect(),
             credentials: req
                 .request
                 .credentials
                 .iter()
-                .map(convert::credential_mount_to_pb)
+                .map(convert_stabby::credential_mount_to_pb)
                 .collect(),
             deferred,
             allotment: req
                 .request
                 .allotment
                 .as_ref()
-                .map(convert::allotment_to_pb)
+                .map(convert_stabby::allotment_to_pb)
                 .unwrap_or_default(),
             // `req.request.endpoints` is deliberately not sent (EP5, ED15):
             // the host's managed layer completed every `${endpoint:…}` before
@@ -1464,13 +1490,19 @@ struct HookStreamState {
     tx: Option<std::sync::mpsc::Sender<SVec<u8>>>,
     /// The task driving the plugin's `invoke_client_stream` to its ack.
     join: Option<tokio::task::JoinHandle<()>>,
+    /// Keeps the processes the plugin started alive for as long as the hook has
+    /// work: here until the stream opens, then with the task in `join`, which
+    /// outlives this handle when the engine is dropped without a drain. `None`
+    /// once ended, as nothing reopens the stream.
+    hold: Option<Arc<Hold>>,
 }
 
 /// Host handle to a loaded plugin's hook. Forwards each engine `BuildEvent` across
 /// the seam by client-streaming it into the plugin (`HOOK_METHOD_ON_EVENTS`). The
 /// stream opens lazily on the first event; [`on_close`](Hook::on_close) ends it;
 /// [`drain`](Hook::drain) awaits the plugin's ack so its final flush completes
-/// before the host exits.
+/// before the host exits. The processes the plugin started live until that ack at
+/// least ([`holding`](Self::holding)).
 pub struct StableRemoteHook {
     inner: Arc<DynHook>,
     name: String,
@@ -1492,6 +1524,26 @@ impl StableRemoteHook {
             state: std::sync::Mutex::new(HookStreamState::default()),
             closed: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    /// Has the hook hold its plugin's library until its last event is handled.
+    #[must_use]
+    pub fn holding(self, hold: Option<Arc<Hold>>) -> Self {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).hold = hold;
+        self
+    }
+
+    /// Ends the stream, so that the plugin's pull sees its end and flushes.
+    fn end_stream(&self) {
+        self.closed
+            .store(true, std::sync::atomic::Ordering::Release);
+        let unused = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.tx = None;
+            st.hold.take()
+        };
+        // Outside the lock: it may end the plugin's processes.
+        drop(unused);
     }
 }
 
@@ -1515,6 +1567,11 @@ impl Hook for StableRemoteHook {
         // channel does), so encoding outside it changes nothing observable.
         let frame = event_frame(ev);
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        // Ended while this event was encoded: a stream opened now would have
+        // nothing holding the plugin's processes.
+        if self.closed.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
         if !st.started {
             st.started = true;
             // Open the client-stream once: the host pushes frames into `tx`, the
@@ -1523,7 +1580,10 @@ impl Hook for StableRemoteHook {
             let (tx, rx) = std::sync::mpsc::channel::<SVec<u8>>();
             let stream = host_channel_item_stream(rx);
             let inner = Arc::clone(&self.inner);
+            let hold = st.hold.take();
             let join = tokio::spawn(async move {
+                // First, so dropped last, also when the task is cancelled.
+                let _hold = hold;
                 drop(
                     inner
                         .invoke_client_stream(pb::HookMethod::OnEvents as u32, stream)
@@ -1540,24 +1600,20 @@ impl Hook for StableRemoteHook {
     }
 
     fn on_close(&self) {
-        // Drop the sender so the plugin's pull sees end-of-stream and flushes.
-        self.closed
-            .store(true, std::sync::atomic::Ordering::Release);
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.tx = None;
+        self.end_stream();
     }
 
     fn drain(&self) -> BoxFuture<'_, ()> {
         Box::pin(async move {
             // Ensure the stream is closed, then await the plugin's ack so its final
             // write lands before the host exits.
-            self.closed
-                .store(true, std::sync::atomic::Ordering::Release);
-            let join = {
-                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                st.tx = None;
-                st.join.take()
-            };
+            self.end_stream();
+            let join = self
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .join
+                .take();
             if let Some(j) = join {
                 drop(j.await);
             }
@@ -1565,15 +1621,24 @@ impl Hook for StableRemoteHook {
     }
 }
 
-fn managed_input_to_pb(mi: &ManagedRunInput) -> pb::ManagedRunInput {
+fn managed_input_to_pb(mi: &ManagedRunInput) -> anyhow::Result<pb::ManagedRunInput> {
     let ty = match mi.input.artifact.r#type {
         inputartifact::Type::Dep => pb::InputArtifactType::Dep,
         inputartifact::Type::Support => pb::InputArtifactType::Support,
     };
-    pb::ManagedRunInput {
+    let list_path = mi.list_path.as_ref().map(|list| {
+        list.file().ok_or_else(|| {
+            anyhow::anyhow!(
+                "the input from {} has no list file, which this plugin's interface needs",
+                mi.input.source_addr.format()
+            )
+        })
+    });
+    let list_path = list_path.transpose()?;
+    Ok(pb::ManagedRunInput {
         r#type: Some(ty.into()),
         origin_id: Some(mi.input.origin_id.clone()),
-        source_addr: convert::addr_to_pb(&mi.input.source_addr).into(),
+        source_addr: convert_stabby::addr_to_pb(&mi.input.source_addr).into(),
         filters: mi.input.filters.clone(),
         annotations: mi
             .input
@@ -1582,22 +1647,24 @@ fn managed_input_to_pb(mi: &ManagedRunInput) -> pb::ManagedRunInput {
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect(),
         unpack_root: Some(mi.unpack_root.to_string_lossy().into_owned()),
-        list_path: mi
-            .list_path
-            .as_ref()
-            .map(|p| p.to_string_lossy().into_owned()),
+        list_path: list_path.map(|p| p.to_string_lossy().into_owned()),
         // Absent when the host could not read one (or the artifact has none),
         // rather than failing the run: most drivers never read it, and one that
         // does must refuse a missing hashout anyway.
+        //
+        // Also of an input for which `RunInput::hashout` has none: this
+        // interface's SDK knows an input's files by it. So a plugin loaded
+        // over this one can still make two outputs under one key. It goes
+        // with the interface.
         hashout: mi
             .input
             .artifact
             .content
             .hashout()
             .ok()
-            .and_then(|h| convert::absent_if_empty(&h)),
+            .and_then(|h| convert_stabby::absent_if_empty(&h)),
         ..Default::default()
-    }
+    })
 }
 
 #[cfg(test)]
@@ -1799,7 +1866,7 @@ mod tests {
     #[test]
     fn an_undecodable_schema_is_an_error_not_a_default() {
         let string = || {
-            convert::param_type_to_pb(&hcore::htvalue::signature::ParamType::String)
+            convert_stabby::param_type_to_pb(&hcore::htvalue::signature::ParamType::String)
                 .expect("encode")
                 .into()
         };
@@ -1873,7 +1940,7 @@ mod tests {
     }
 
     fn signature() -> pb::FnSignature {
-        convert::fn_signature_to_pb(&hcore::htvalue::signature::FnSignature {
+        convert_stabby::fn_signature_to_pb(&hcore::htvalue::signature::FnSignature {
             positional: vec![],
             named: vec![],
             variadic: None,
@@ -1956,6 +2023,8 @@ mod tests {
                     origin_id: "image".to_string(),
                     content: Arc::new(Hashed),
                 },
+                // Its own hash crosses whatever this says.
+                hash: hplugin::driver::InputHash::KeyedOnInputs("hashin:1".into()),
                 origin_id: "image".to_string(),
                 source_addr: hmodel::htaddr::parse_addr("//app:img").expect("addr"),
                 filters: vec![],
@@ -1963,8 +2032,9 @@ mod tests {
             },
             list_path: None,
             unpack_root: std::path::PathBuf::from("/unused"),
+            stage: None,
         };
-        let wire = managed_input_to_pb(&mi);
+        let wire = managed_input_to_pb(&mi).expect("an input");
         assert_eq!(wire.hashout.as_deref(), Some("abc123"));
         // No file list (a Support input's shape) crosses as absent, not `""`,
         // which the guest refuses as malformed.
@@ -1992,7 +2062,7 @@ mod tests {
             );
             let spec = Arc::new(spec);
             // The provider-to-host form keeps it: that direction is D3's.
-            assert!(convert::target_spec_to_pb(&spec).source.is_set());
+            assert!(convert_stabby::target_spec_to_pb(&spec).source.is_set());
             parse_request_to_pb(
                 ParseRequest {
                     request_id: "r".to_string(),
@@ -2133,28 +2203,15 @@ mod tests {
     }
 
     /// Env var naming the fake supervisor binary for
-    /// [`hand_supervisor_child_process`]; unset under a normal run.
-    const HAND_SUPERVISOR_CHILD_ENV: &str = "HEPH_TEST_HAND_SUPERVISOR_CHILD";
-
-    /// The supervisor pid the fake `set_supervisor` saw when it was called; 0
-    /// until it is.
-    static SIDECAR_AT_HAND_OFF: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
-
-    /// A plugin's `heph_plugin_set_supervisor`, recording whether the host's
-    /// supervisor was already running when the plugin got its sink.
-    extern "C" fn recording_set_supervisor(sup: crate::abi::DynSupervisor) {
-        let pid = hproc::process_supervisor::sidecar_pid().unwrap_or(-1);
-        SIDECAR_AT_HAND_OFF.store(pid, std::sync::atomic::Ordering::SeqCst);
-        drop(sup);
-    }
+    /// [`supervisor_first_child_process`]; unset under a normal run.
+    const SUPERVISOR_FIRST_CHILD_ENV: &str = "HEPH_TEST_SUPERVISOR_FIRST_CHILD";
 
     /// The child half of the test below: a host process whose supervisor is set
-    /// up but not started (it starts lazily, at the first child), handing a
-    /// plugin its sink. Its own process, because the supervisor is a
-    /// process-global.
+    /// up but not started (it starts lazily, at the first child), loading a
+    /// library. Its own process, because the supervisor is a process-global.
     #[test]
-    fn hand_supervisor_child_process() {
-        let Some(exe) = std::env::var_os(HAND_SUPERVISOR_CHILD_ENV) else {
+    fn supervisor_first_child_process() {
+        let Some(exe) = std::env::var_os(SUPERVISOR_FIRST_CHILD_ENV) else {
             return;
         };
         hproc::process_supervisor::init_with_exe(exe.into()).expect("init");
@@ -2163,21 +2220,33 @@ mod tests {
             None,
             "init must not start the supervisor"
         );
-        hand_supervisor(recording_set_supervisor).expect("hand the plugin its sink");
-        let seen = SIDECAR_AT_HAND_OFF.load(std::sync::atomic::Ordering::SeqCst);
+        // There is no such library, so the open is where the load ends: what is
+        // started by then was started before it.
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        let missing = std::path::Path::new("/nonexistent/plugin");
+        let err = load(
+            missing,
+            &convert_stabby::CreateConfig::new("/", "/", "p", Default::default()),
+            runtime.handle().clone(),
+            FunctionSlot::new(),
+            None,
+        )
+        .err()
+        .expect("there is no such library");
+        assert!(format!("{err:#}").contains("dlopen plugin"), "{err:#}");
         assert!(
-            seen > 0,
-            "the plugin got its supervisor sink before the supervisor was started (saw {seen})"
+            hproc::process_supervisor::sidecar_pid().is_some(),
+            "the library was opened before the supervisor was started"
         );
-        println!("HAND_SUPERVISOR_DONE");
+        println!("SUPERVISOR_FIRST_DONE");
     }
 
-    /// A plugin's children report to the supervisor only after they exist, from
-    /// code the host never sees, so the host must start its lazy supervisor
-    /// before the plugin holds a sink — not at its own first child, which may
-    /// come after the plugin's.
+    /// A library runs code as it is opened, and may start a process from there
+    /// on. The host sees such a process only once it is reported, so its lazy
+    /// supervisor must run before the first library is opened, not at the
+    /// host's own first child, which may come later.
     #[test]
-    fn a_plugin_gets_its_supervisor_sink_only_once_the_supervisor_runs() {
+    fn the_supervisor_runs_before_a_library_is_opened() {
         use std::os::unix::fs::PermissionsExt as _;
         let dir = tempfile::tempdir().expect("tempdir");
         let exe = dir.path().join("fake-supervisor");
@@ -2190,20 +2259,20 @@ mod tests {
         let out = std::process::Command::new(std::env::current_exe().expect("current_exe"))
             .args([
                 "--exact",
-                "load_stable::tests::hand_supervisor_child_process",
+                "load_stable::tests::supervisor_first_child_process",
                 "--nocapture",
                 "--test-threads=1",
             ])
-            .env(HAND_SUPERVISOR_CHILD_ENV, &exe)
+            .env(SUPERVISOR_FIRST_CHILD_ENV, &exe)
             .env_remove("heph_DISABLE_REAPER")
             .stdin(std::process::Stdio::null())
             .output()
-            .expect("run the hand-off child");
+            .expect("run the child");
         let stdout = String::from_utf8_lossy(&out.stdout);
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(
-            out.status.success() && stdout.contains("HAND_SUPERVISOR_DONE"),
-            "hand-off child failed ({}):\nstdout:\n{stdout}\nstderr:\n{stderr}",
+            out.status.success() && stdout.contains("SUPERVISOR_FIRST_DONE"),
+            "the child failed ({}):\nstdout:\n{stdout}\nstderr:\n{stderr}",
             out.status
         );
     }

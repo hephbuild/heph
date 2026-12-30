@@ -314,6 +314,12 @@ pub fn is_glob_addr(addr: &Addr) -> bool {
     addr.package.as_str() == PKG && addr.name == "glob"
 }
 
+/// How to leave a file out of `addr`, in the words of an error, if it is a
+/// glob: its files may not be the reader's to rename.
+pub fn how_to_leave_out(addr: &Addr) -> Option<&'static str> {
+    is_glob_addr(addr).then_some("leave one out: `glob(…, exclude = […])`")
+}
+
 /// Returns `true` if `addr` is any fs-provider target (e.g. `file`/`glob`), i.e.
 /// it lives in the fs provider's package.
 pub fn is_fs_addr(addr: &Addr) -> bool {
@@ -1691,6 +1697,10 @@ impl hplugin::driver::Driver for Driver {
 // ─── Tests ───────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
+#[path = "../../../../tests/root/pattern_table.rs"]
+mod pattern_table;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use hcore::hasync::StdCancellationToken;
@@ -2107,7 +2117,7 @@ mod tests {
     ) -> RunRequest<'a, 'static> {
         let mut req = RunRequest::new(request_id, target, root.clone());
         req.tree_root_path = root;
-        req.hashin = hashin;
+        req.hashin = Some(hashin);
         req
     }
 
@@ -3652,6 +3662,32 @@ mod tests {
 
         let star = compile_glob(&skip, "t", "go.mod/*", &[]).unwrap();
         assert!(walk_glob(&walker, root, &star, &none).unwrap().0.is_empty());
+    }
+
+    /// The promise of `pattern_table`, for `heph.fs.glob`.
+    #[test]
+    fn patterns_keep_their_meaning() {
+        let skip = Arc::new(Ignore::default());
+        let mut wrong = Vec::new();
+        for (pattern, hits, misses) in pattern_table::GLOBS {
+            let compiled = compile_glob(&skip, "t", pattern, &[]).expect(pattern);
+            // Here a `$` in front of the first name with another of these
+            // characters stands for itself: it is part of where the walk starts.
+            if matches!(*pattern, "$.go" | "a$") {
+                assert!(pattern_matches(&compiled, pattern.as_ref()).expect(pattern));
+                continue;
+            }
+            let paths = hits.iter().map(|p| (p, true));
+            for (path, want) in paths.chain(misses.iter().map(|p| (p, false))) {
+                if pattern_matches(&compiled, path.as_ref()).expect(pattern) != want {
+                    wrong.push((pattern, path));
+                }
+            }
+        }
+        for pattern in pattern_table::NO_GLOBS {
+            assert!(compile_glob(&skip, "t", pattern, &[]).is_err(), "{pattern}");
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     /// `pattern_matches` must answer exactly what wax answers for the whole

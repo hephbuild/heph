@@ -6,6 +6,10 @@ edition = "2024"
 [lints]
 workspace = true
 
+[features]
+# See `plugin`'s.
+in-tree = ["hplugin/in-tree"]
+
 [dependencies]
 hcore = { package = "core", path = "../core" }
 hmodel = { package = "model", path = "../model" }
@@ -22,6 +26,7 @@ xxhash-rust = { version = "0.8", features = ["xxh3"] }
 tokio = { version = "1.54.1", features = ["rt", "rt-multi-thread", "macros", "time", "sync"] }
 
 [dev-dependencies]
+hplugin = { package = "plugin", path = "../plugin", features = ["in-tree"] }
 hproc = { package = "proc", path = "../proc", features = ["test-support"] }
 tempfile = "3"
 tokio = { version = "1.54.1", features = ["rt", "rt-multi-thread", "macros"] }

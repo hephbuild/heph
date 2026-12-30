@@ -1,0 +1,151 @@
+edition = "2024";
+
+// The annotations of the plugin protocol: what a `.proto` file of `heph.protocol` can say about its
+// elements beyond their types. `tools/protogen` reads them into one checked model; every rule about
+// them is in its `check` module. None of this package crosses: only the elements it annotates do.
+package heph;
+
+import "google/protobuf/descriptor.proto";
+
+// The two ends of a connection.
+enum Side {
+  SIDE_UNSPECIFIED = 0;
+  HEPH = 1;
+  PLUGIN = 2;
+}
+
+// What has a feature: a side as a whole, or one component that opted in.
+enum Scope {
+  // Read as CONNECTION.
+  SCOPE_UNSPECIFIED = 0;
+  CONNECTION = 1;
+  COMPONENT = 2;
+}
+
+// How an op is sent. An op's kind never changes.
+enum OpKind {
+  OP_KIND_UNSPECIFIED = 0;
+  // Answered at once. Never toward a plugin.
+  CALL = 1;
+  // Answered now or later.
+  START = 2;
+  // A call with no reply; its sender learns nothing about its fate.
+  ONEWAY = 3;
+}
+
+// One feature: what is added together, by one side, with one answer for a peer without it.
+message Feature {
+  string name = 1;
+  uint32 since = 2;
+  Side side = 3;
+  Scope scope = 4;
+  Absent absent = 5;
+  // What a user reads about its absence: "a target cannot set a timeout".
+  string effect = 6;
+  // Needs a C function, a frame of its own, or one process or file system on both sides.
+  bool link = 7;
+}
+
+// What the side that would send or call does where the feature is off.
+message Absent {
+  oneof fallback {
+    Drop drop = 1;
+    Default default = 2;
+    Refuse refuse = 3;
+    Marker marker = 4;
+  }
+
+  message Drop {
+    // What a receiver without the element does, and why that is right. For the reviewer; required
+    // where the element's message sits in a list or a map, or reaches a cache key.
+    string old_meaning = 1;
+  }
+
+  message Default {
+    // The stated reply, as protobuf JSON of the op's reply message. Its bytes are in the digest.
+    string reply = 1;
+  }
+
+  message Refuse {}
+
+  // A convention outside the messages: the feature has no element.
+  message Marker {}
+}
+
+// What a service stands for: one object that ops are sent to.
+message Object {
+  // The name in the digest, and in `(heph.ref)`.
+  string name = 1;
+  Side exported_by = 2;
+  // The feature of the kind of component this object belongs to: "driver" for `driver`, "provider"
+  // for `target_pages`. Empty for what belongs to no component.
+  string kind = 3;
+  // The object is the component itself, given in `create`'s reply.
+  bool component = 4;
+}
+
+// What an rpc stands for.
+message Op {
+  // One sequence over the whole protocol, never reused.
+  uint32 id = 1;
+  OpKind kind = 2;
+  string feature = 3;
+  uint32 since = 4;
+  uint32 until = 5;
+}
+
+// As a request or a reply: the payload is the bytes themselves, with no message around them.
+message Raw {}
+
+// As a request or a reply: the payload is empty.
+message None {}
+
+extend google.protobuf.FileOptions {
+  // Declares features.
+  repeated Feature declare = 50100;
+  // Op ids that stand for nothing and never will.
+  repeated uint32 unused_op = 50101;
+}
+
+extend google.protobuf.MessageOptions {
+  // On a message with a oneof: no arm is legal.
+  bool unset = 50100;
+  // Its handlers read a borrowed view.
+  bool view = 50101;
+  // A record of a file that heph writes and a plugin reads.
+  bool file = 50102;
+  // What the C layer's `cancel` carries. The link sends it and no op does. One message has it.
+  bool cancel = 50103;
+}
+
+extend google.protobuf.FieldOptions {
+  // The feature that adds this field.
+  string feature = 50100;
+  // The reshape that put this field in place of a retired one beside it.
+  uint32 since = 50101;
+  // The reshape that retired this field.
+  uint32 until = 50102;
+  // The field is a position in the payload's references, and this is what the reference names: an
+  // object, or "component" for whichever component object the message is about.
+  string ref = 50103;
+  // The field is the path of a records file, and this is the message of its records.
+  string records = 50104;
+  // The field holds a secret, or may. What a generator writes for logs and debug output says that the
+  // field is there and how long it is, never what is in it; of a map it shows the keys, and of a
+  // message nothing. Not in the digest: nothing about it crosses.
+  bool secret = 50105;
+}
+
+extend google.protobuf.EnumValueOptions {
+  string value_feature = 50100;
+  uint32 value_since = 50101;
+  uint32 value_until = 50102;
+}
+
+extend google.protobuf.ServiceOptions {
+  Object object = 50100;
+}
+
+extend google.protobuf.MethodOptions {
+  Op op = 50100;
+}

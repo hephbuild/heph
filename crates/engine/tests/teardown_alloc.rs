@@ -1,6 +1,6 @@
 //! A run with no credentials pays nothing for refresh ahead (R-I14):
 //! `CredentialTeardown::none` and an arm with no qualifying file allocate
-//! nothing.
+//! nothing. Nor does the walk for references over a spec that has none.
 //!
 //! Its own test binary because it counts allocations through a global
 //! allocator, which would otherwise wrap every test of the engine's lib.
@@ -92,4 +92,90 @@ fn credential_teardown_none_does_not_allocate() {
         "arming a run with no qualifying file must not pay for refresh ahead (R-I14)"
     );
     assert!(!teardown.is_armed());
+}
+
+/// The check for two names of one file runs on every build for each `fs` glob,
+/// which is not cached and has an artifact per file. It stays on this thread
+/// and allocates nothing for a file, only the table of the names that folding
+/// changes, as it grows.
+#[test]
+fn the_case_check_of_a_glob_allocates_nothing_per_file() {
+    use engine::engine::fail_on_clash_for_tests as fail_on_clash;
+    use futures::FutureExt as _;
+    use hplugin::driver::RunResponse;
+    use hplugin::driver::outputartifact::{Content, ContentFile, OutputArtifact, Type};
+
+    let addr = hmodel::htaddr::parse_addr("//a:glob").expect("an address");
+    let allocs = |path: fn(usize) -> String| {
+        let file = |at| OutputArtifact {
+            group: String::new(),
+            name: format!("f{at}"),
+            r#type: Type::Output,
+            content: Content::File(ContentFile {
+                source_path: "/source".to_owned(),
+                out_path: path(at),
+                x: false,
+                passthrough: true,
+            }),
+            hashout: String::new(),
+        };
+        let made = RunResponse {
+            artifacts: (0..10_000).map(file).collect(),
+            ..Default::default()
+        };
+        let mut checked = None;
+        let allocs = allocs_during(|| checked = fail_on_clash(&addr, Ok(made)).now_or_never());
+        let checked = checked.expect("it waits for no other thread");
+        assert_eq!(checked.expect("no clash").artifacts.len(), 10_000);
+        allocs
+    };
+
+    assert_eq!(allocs(|at| format!("src/d{}/f{at}.rs", at / 100)), 0);
+    let few = allocs(|at| match at % 100 {
+        0 => format!("src/d{}/BUILD", at / 100),
+        _ => format!("src/d{}/f{at}.rs", at / 100),
+    });
+    let every = allocs(|at| format!("Src/D{}/File{at}.java", at / 100));
+    assert!(few < 20 && every < 40, "{few} and {every}");
+}
+
+/// The walk for references runs for every target of every build. Over a spec
+/// with no `${` in it, it neither copies the spec nor allocates.
+#[test]
+fn walk_without_reference_allocates_nothing() {
+    use engine::engine::{deferred, references};
+    use hcore::htvalue::Value;
+    use hplugin::driver::sandbox::{Dep, Env, EnvValue, Sandbox};
+    use hplugin::provider::TargetSpec;
+
+    let list = |n: usize| Value::List((0..n).map(|i| Value::String(format!("a{i}"))).collect());
+    let mut transitive = Sandbox::default();
+    transitive.push_dep(Dep::default());
+    transitive.env.insert(
+        "V".to_owned(),
+        Env {
+            value: EnvValue::Literal("$V".to_owned()),
+            hash: true,
+            append: false,
+            append_prefix: String::new(),
+        },
+    );
+    let spec = Arc::new(TargetSpec {
+        config: [
+            ("deps".to_owned(), list(200)),
+            (
+                "env".to_owned(),
+                Value::Map([("X".to_owned(), Value::String("$HOME".to_owned()))].into()),
+            ),
+        ]
+        .into(),
+        transitive,
+        ..TargetSpec::default()
+    });
+    let allocs = allocs_during(|| {
+        let split = deferred::split_spec(&spec).expect("nothing to refuse");
+        assert!(Arc::ptr_eq(&split, &spec));
+        references::check_transitive(&spec.transitive, true).expect("nothing to refuse");
+    });
+    assert_eq!(allocs, 0);
 }

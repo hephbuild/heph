@@ -52,20 +52,32 @@ fn git_branch(root: &Path) -> Option<String> {
 /// nest the store an extra level and make two branches collide the moment one is a
 /// prefix path of another. Same sanitizer shape as the env-var one: keep what is
 /// unambiguous, fold the rest to `_`.
+///
+/// It is also one part of a remote key, so a change to a name that this gave
+/// makes that branch's scratch directories and snapshots unreachable.
 pub fn sanitize_scope(scope: &str) -> String {
+    /// The most bytes of a file's name, and of one part of a cache's key.
+    const MAX: usize = 255;
     if scope.is_empty() {
         return "_".to_string();
     }
-    scope
+    // `..` leaves the slot's directory, and `.` is that directory.
+    let not_a_name = matches!(scope, "." | "..");
+    let mut name: String = scope
         .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' {
-                c
-            } else {
-                '_'
-            }
+        .map(|c| match c {
+            '.' if not_a_name => '_',
+            c if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') => c,
+            _ => '_',
         })
-        .collect()
+        .collect();
+    // ASCII, so every index is a character's.
+    if name.len() > MAX {
+        let hash = format!("--{:016x}", xxhash_rust::xxh3::xxh3_64(scope.as_bytes()));
+        name.truncate(MAX - hash.len());
+        name.push_str(&hash);
+    }
+    name
 }
 
 /// `c` is `None` when the config file has no `scratch:` section at all — the
@@ -441,8 +453,64 @@ mod tests {
         // The empty scope is the default and still needs a name of its own.
         assert_eq!(sanitize_scope(""), "_");
         // No traversal can come out of a branch name.
-        assert!(!sanitize_scope("../../etc").contains('/'));
-        assert!(!sanitize_scope("..").contains('.') || sanitize_scope("..") == "..");
+        assert_eq!(sanitize_scope("../../etc"), ".._.._etc");
+    }
+
+    /// Anything else here is a branch whose scratch directories and remote
+    /// snapshots are gone after an upgrade.
+    #[test]
+    fn sanitize_scope_keeps_the_names_it_gave() {
+        let longest = "b".repeat(255);
+        for (scope, name) in [
+            ("main", "main"),
+            ("release/1.x", "release_1.x"),
+            ("user@host=a,b", "user_host_a_b"),
+            (".hidden", ".hidden"),
+            ("..a", "..a"),
+            ("...", "..."),
+            ("a--0123456789abcdef", "a--0123456789abcdef"),
+            ("fé/ü", "f___"),
+            (&longest, &longest),
+        ] {
+            assert_eq!(sanitize_scope(scope), name);
+        }
+    }
+
+    /// `..` as a path component is the slot's parent, so the lineage was
+    /// written outside of its slot.
+    #[test]
+    fn sanitize_scope_never_names_a_directory_above() {
+        for (scope, name) in [(".", "_"), ("..", "__")] {
+            assert_eq!(sanitize_scope(scope), name);
+        }
+        let home = Path::new("/home");
+        let slot = crate::engine::scratch_store::slot_dir(home, "slot");
+        let lineage = crate::engine::scratch_store::lineage_dir(home, "slot", "..");
+        assert_eq!(lineage, slot.join("__"));
+    }
+
+    /// No file system here takes a longer name, and no cache backend a longer
+    /// part of a key.
+    #[test]
+    fn sanitize_scope_cuts_a_long_scope_and_keeps_it_apart() {
+        let long = "é/".repeat(200);
+        let names = [
+            sanitize_scope(&long),
+            // The same up to the cut, and the same once sanitized.
+            sanitize_scope(&format!("{long}x")),
+            sanitize_scope(&"é_".repeat(200)),
+        ];
+        for name in &names {
+            assert_eq!(name.len(), 255, "{name}");
+            assert!(name.starts_with("____"), "{name}");
+        }
+        assert_ne!(names[0], names[1]);
+        assert_ne!(names[0], names[2]);
+        // On disk and in a remote cache: another value is another lineage.
+        let pinned = sanitize_scope(&"b".repeat(256));
+        assert_eq!(pinned, format!("{}--3574c2b72deb8059", "b".repeat(237)));
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir(dir.path().join(&names[0])).expect("a name a file may have");
     }
 
     #[test]

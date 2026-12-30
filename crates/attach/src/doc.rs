@@ -23,6 +23,7 @@ pub struct Doc {
 
 /// What normalizing a doc changed. heph reports it and keeps the doc (D21).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub enum DocWarning {
     /// The title started with a Markdown heading marker, which was stripped.
     HeadingStripped,

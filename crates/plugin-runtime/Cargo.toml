@@ -12,15 +12,79 @@ hconfig = { package = "config", path = "../config" }
 hwalk = { package = "walk", path = "../walk" }
 # What keeps a plugin's assets for its host, and the rules of its tree (`host`).
 hplugin-store = { package = "plugin-store", path = "../plugin-store" }
-hdriver-support = { package = "driver-support", path = "../driver-support" }
+hcore = { package = "core", path = "../core" }
+# The scrubber every plugin log line goes through.
+hdriver-support = { package = "driver-support", path = "../driver-support", features = ["in-tree"] }
 hplugin = { package = "plugin", path = "../plugin" }
+# The supervisor a plugin's processes are reported to (`processes`).
+hproc = { package = "proc", path = "../proc" }
+# `pb::LogFilter`, the shape the host's log filter is handed to a plugin in.
+plugin-abi = { path = "../plugin-abi", features = ["in-tree"] }
+buffa = { workspace = true }
 anyhow = "1.0.104"
+# heph's traits of a driver, a function, a presenter and a cache backend are written with it.
+async-trait = "0.1.92"
 futures = "0.3.34"
+# A secret as JSON writes it, which a plugin's log line may hold (`logs`).
 serde_json = "1.0"
+# Re-emit a loaded plugin's forwarded tracing events on the host subscriber.
+tracing = "0.1"
+# Builds a callsite per plugin target at runtime (`logs`): tracing-core's
+# documented API for it, which tracing only re-exports as hidden.
+tracing-core = "0.1"
 # What a plugin's runner is to heph.
 hexecrunner = { package = "execrunner", path = "../execrunner" }
+# The checksums of a plugin's assets.
+hex = "0.4"
 hmodel = { package = "model", path = "../model" }
-tokio = { version = "1.54", features = ["rt"] }
+plugin-link-native = { path = "../plugin-link-native" }
+tokio = { version = "1.54", features = ["rt-multi-thread", "io-util", "macros", "sync", "time"] }
+
+[features]
+plugin-protocol = []
+# `load::linked`, for tests: a plugin that is linked in, over the interface that a
+# library's crosses.
+test-support = ["plugin-abi/test-support"]
 
 [dev-dependencies]
+# So that `cargo test -p plugin-runtime` has `load::linked`.
+plugin-runtime = { path = ".", features = ["test-support"] }
+# The tests' driver, and what it notes in its defs.
+async-trait = "0.1.92"
+serde_json = "1.0"
+# Finds the cycle of a provider that needs itself, and has a remote cache.
+hengine = { package = "engine", path = "../engine", features = ["test-support"] }
+# Declares the targets that the tests' driver is asked about by an engine.
+hbuiltins = { package = "builtins", path = "../builtins" }
+# Lay out an input for the plugin in each way that heph has, a mount among them.
+hdriver-bridge = { package = "driver-bridge", path = "../driver-bridge" }
+# Without its default: `lint` checks that a workspace without its defaults has no FUSE. The whole
+# workspace's build has it, from `heph`.
+hsandboxfuse = { package = "sandboxfuse", path = "../sandboxfuse", default-features = false }
+hmodel = { package = "model", path = "../model" }
+# Also the target that has a credential of the plugin's.
+hplugin-exec = { package = "plugin-exec", path = "../plugin-exec" }
+libc = "0.2"
+# Tells the tests' plugin what to say of itself.
+libloading = "0.9"
+# The tests' plugin logs through it too, as its dependencies would.
+log = "0.4"
+# Evaluates a BUILD file that names a presenter of the plugin's.
+hplugin-buildfile = { package = "plugin-buildfile", path = "../plugin-buildfile" }
+# The tests' plugin is written with it.
+plugin-sdk = { path = "../plugin-sdk" }
+# What an older heph compares versions with.
+semver = "1"
+# Reads the settings of the plugin's presenter.
+serde = { version = "1", features = ["derive"] }
+serde_yaml = "0.9"
 tempfile = "3"
+tokio = { version = "1.54", features = ["rt-multi-thread", "io-util", "net", "time", "macros"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# The plugin that `tests/library.rs` loads. Cargo builds it with the tests of the
+# whole crate, and not with `--test library` or `--example`.
+[[example]]
+name = "host_fixture"
+path = "fixture/plugin.rs"
+crate-type = ["cdylib"]

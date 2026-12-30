@@ -2,6 +2,7 @@ use std::sync::{Arc, Weak};
 use std::thread::available_parallelism;
 
 use anyhow::Context;
+use hcore::shutdown::CommandOver;
 use tokio::runtime::{Builder, Runtime};
 use tokio::sync::mpsc;
 
@@ -42,31 +43,71 @@ pub fn build_runtime() -> std::io::Result<Runtime> {
 /// Every command entry point funnels through here so the blocking-pool sizing
 /// in `build_runtime` applies uniformly (the plain `#[tokio::main]` attribute
 /// can't express `max_blocking_threads`). Builds the tuned runtime, drives
-/// `fut` to completion, drains the hooks of every engine the command built
-/// ([`HookDrain`]), and lets the runtime drop normally at end of scope.
+/// `fut` to completion, waits for the end of every engine the command built
+/// ([`EngineEnds`]), drains their hooks ([`HookDrain`]), and lets the runtime
+/// drop normally at end of scope.
 ///
-/// Critical teardown — FUSE unmount, SQLite flush, sandbox rmdir (all in
-/// `Engine::drop`), plus the sandbox-cleanup queue the renderer waits on — has
-/// already run *inside* `fut`: the last `Arc<Engine>` lives in the app task, so
-/// its drop completes before `fut` resolves. The runtime drop only joins idle
-/// worker/blocking threads after that.
+/// The SQLite flush, the sandbox rmdir (both in `Engine::drop`) and the
+/// sandbox-cleanup queue the renderer waits on have already run *inside*
+/// `fut`: the last `Arc<Engine>` lives in the app task, so its drop completes
+/// before `fut` resolves. What may take seconds — a runner's shutdown, the end
+/// of a plugin's processes, the FUSE unmount — is only started there and waited
+/// for here, once the TUI has given the terminal back. The runtime drop only
+/// joins idle worker/blocking threads after that.
+///
+/// The first Ctrl-C (or a TERM or HUP that heph caught) ends that wait. The
+/// command is over, so it cancels nothing, and heph exits as it was about to.
 pub fn block_on<F: Future>(fut: F) -> anyhow::Result<F::Output> {
-    block_on_draining(fut, &HOOKS)
+    block_on_draining(fut, &HOOKS, &ENDS, &COMMAND_OVER)
 }
 
-/// [`block_on`] over a given [`HookDrain`], so a test can use its own.
-fn block_on_draining<F: Future>(fut: F, hooks: &HookDrain) -> anyhow::Result<F::Output> {
+/// [`block_on`] over a given [`HookDrain`], [`EngineEnds`] and [`CommandOver`],
+/// so a test can use its own.
+fn block_on_draining<F: Future>(
+    fut: F,
+    hooks: &HookDrain,
+    ends: &EngineEnds,
+    over: &CommandOver,
+) -> anyhow::Result<F::Output> {
     let runtime = build_runtime().context("build tokio runtime")?;
+    // After the runtime, so dropped before it.
+    let ends = ends.open();
     let out = runtime.block_on(fut);
+    over.set();
     // On this runtime, not after it: a cdylib hook's delivery task was
-    // spawned here, and dropping the runtime would cancel it.
-    runtime.block_on(hooks.drain(HOOK_DRAIN_BUDGET));
+    // spawned here, and dropping the runtime would cancel it. Not after the
+    // ends: one over the new plugin interface is told to finish only here.
+    let mut last = Box::pin(async {
+        tokio::join!(ends.wait(END_NOTICE_AFTER), hooks.drain(HOOK_DRAIN_BUDGET))
+    });
+    let cut = runtime.block_on(async {
+        tokio::select! {
+            biased;
+            _ = &mut last => false,
+            () = over.pressed() => true,
+        }
+    });
     // Only a runtime asked to record it has one (`HEPH_POLL_DELAY_TRACE=1`).
     if let Some(delay) = PollDelay::sample(&runtime.metrics()) {
         tracing::info!(%delay, "Poll delay: how long ready tasks waited for a worker");
     }
+    if cut {
+        WAIT_CUT.store(true, std::sync::atomic::Ordering::Release);
+        // Dropped, they would wait for the same plugins again.
+        let _never_dropped = std::mem::ManuallyDrop::new(last);
+        runtime.shutdown_background();
+    }
     Ok(out)
 }
+
+/// Set once this process's command has returned, and told of each stop that is
+/// accepted after that: it ends the wait for what the command left
+/// ([`block_on`]).
+static COMMAND_OVER: CommandOver = CommandOver::new();
+
+/// Whether a stop ended that wait: heph then waits for nothing more
+/// ([`end_at_a_signal`]).
+static WAIT_CUT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The hooks of every engine [`new_engine`] built in this process.
 static HOOKS: HookDrain = HookDrain::new();
@@ -123,6 +164,92 @@ impl HookDrain {
                 hooks = ?hooks.iter().map(|h| h.name()).collect::<Vec<_>>(),
                 "a hook did not finish its final write in time; exiting without it"
             );
+        }
+    }
+}
+
+/// The ends of the engines [`new_engine`] built for the running command.
+static ENDS: EngineEnds = EngineEnds::new();
+
+/// How long a command waits for its engines' ends before it says so.
+const END_NOTICE_AFTER: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// The engines whose end a command waits for once its app has returned.
+///
+/// An engine is dropped while the TUI is still up, and its end can take 10
+/// seconds when a plugin's runner does not shut down: waited for there, heph
+/// would look frozen, and nothing could say why. While an engine's
+/// [`EngineEnding`](engine::EngineEnding) is kept here, its drop only starts
+/// the end, and [`block_on`] waits for it after the terminal was given back.
+///
+/// `None` while no command runs: nobody would wait, so nothing is kept and an
+/// engine ends in its drop.
+struct EngineEnds(std::sync::Mutex<Option<Vec<engine::EngineEnding>>>);
+
+impl EngineEnds {
+    const fn new() -> Self {
+        Self(std::sync::Mutex::new(None))
+    }
+
+    fn kept(&self) -> std::sync::MutexGuard<'_, Option<Vec<engine::EngineEnding>>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Leaves `engine`'s end to the running command, if there is one.
+    fn add(&self, engine: &engine::Engine) {
+        if let Some(kept) = self.kept().as_mut() {
+            kept.push(engine.ending());
+        }
+    }
+
+    /// Keeps the ends of the engines added from here on.
+    fn open(&self) -> OpenEnds<'_> {
+        // Never replaced: an ending let go unclosed is waited for by nobody.
+        self.kept().get_or_insert_default();
+        OpenEnds(self)
+    }
+}
+
+/// An [`EngineEnds`] that a command will wait for.
+struct OpenEnds<'a>(&'a EngineEnds);
+
+impl OpenEnds<'_> {
+    /// Waits for every added engine to end, all at once, so that however many
+    /// there are, they take one engine's limit. Says what it waits for when
+    /// that takes longer than `notice_after`.
+    async fn wait(&self, notice_after: std::time::Duration) {
+        let Some(ends) = self.0.kept().take() else {
+            return;
+        };
+        let mut all = std::pin::pin!(futures::future::join_all(
+            ends.iter().map(engine::EngineEnding::close)
+        ));
+        if tokio::time::timeout(notice_after, &mut all).await.is_ok() {
+            return;
+        }
+        let mut runners: Vec<_> = ends.iter().flat_map(|e| e.shutting_down()).collect();
+        runners.sort_unstable();
+        runners.dedup();
+        if runners.is_empty() {
+            tracing::info!(
+                "waiting for the plugins' processes to end and the sandbox mount to be removed; press Ctrl-C to exit now"
+            );
+        } else {
+            tracing::info!(runners = %runners.join(", "), "waiting for exec runners to shut down; press Ctrl-C to exit now");
+        }
+        all.await;
+    }
+}
+
+impl Drop for OpenEnds<'_> {
+    /// Nothing is left to do after [`Self::wait`]. When the command panicked
+    /// instead, its engines still end before heph does.
+    fn drop(&mut self) {
+        let ends = self.0.kept().take();
+        for end in ends.into_iter().flatten() {
+            end.close_blocking();
         }
     }
 }
@@ -653,7 +780,8 @@ fn new_engine_with(
 }
 
 /// [`new_engine`]'s engine without its per-process wiring: no hook added to
-/// the exit drain, no SIGINT producer, no shutdown handler. For a process
+/// the exit drain, its end left to its drop, no SIGINT producer, no shutdown
+/// handler. For a process
 /// that builds an engine again and again and wires itself once, with
 /// [`cancel_on_ctrl_c`]: the BUILD-file LSP, which builds a new engine when a
 /// local plugin changes, and would otherwise leave two never-ending tasks
@@ -681,9 +809,9 @@ pub fn new_rebuildable_engine(
 pub fn cancel_on_ctrl_c(
     current: impl Fn() -> Option<Arc<engine::Engine>> + Send + 'static,
 ) -> ShutdownTrigger {
-    let (trigger, rx) = ShutdownTrigger::recording(&CANCEL_REQUESTED);
+    let (trigger, rx) = ShutdownTrigger::recording(&CANCEL_REQUESTED, &COMMAND_OVER);
     spawn_sigint_producer(trigger.clone());
-    spawn_shutdown_handler_with(current, rx);
+    spawn_shutdown_handler_with(current, rx, &COMMAND_OVER);
     trigger
 }
 
@@ -697,12 +825,13 @@ fn new_engine_at(
 ) -> anyhow::Result<(Arc<engine::Engine>, ShutdownTrigger)> {
     let engine = build_unwired_engine_at(root, global, bad_env, session, shadowed, missing)?;
 
-    // Drained when the command ends, whichever command it is.
+    // Waited for when the command ends, whichever command it is.
     HOOKS.add(engine.hooks());
+    ENDS.add(&engine);
 
-    let (trigger, rx) = ShutdownTrigger::recording(&CANCEL_REQUESTED);
+    let (trigger, rx) = ShutdownTrigger::recording(&CANCEL_REQUESTED, &COMMAND_OVER);
     spawn_sigint_producer(trigger.clone());
-    spawn_shutdown_handler(Arc::downgrade(&engine), rx);
+    spawn_shutdown_handler(Arc::downgrade(&engine), rx, &COMMAND_OVER);
     Ok((engine, trigger))
 }
 
@@ -1002,14 +1131,19 @@ fn relay_one(
 /// cancellation to every in-flight request, letting drivers kill+reap their
 /// children and the TUI restore the terminal before unwinding naturally.
 /// Second press hard-exits with code 130 — the process supervisor sidecar
-/// reaps any remaining tracked process groups.
+/// reaps any remaining tracked process groups. A press once the command is
+/// over is neither: it ends the last wait of [`block_on`].
 ///
 /// Engine is held as a `Weak` so the spawned task can't keep the engine
 /// alive past the command's natural lifetime. Must be called from inside a
 /// tokio runtime; `bootstrap::new_engine` is only invoked from command entry
 /// points already running on a `bootstrap::block_on` runtime.
-fn spawn_shutdown_handler(engine: Weak<engine::Engine>, rx: mpsc::UnboundedReceiver<()>) {
-    spawn_shutdown_handler_with(move || engine.upgrade(), rx);
+fn spawn_shutdown_handler(
+    engine: Weak<engine::Engine>,
+    rx: mpsc::UnboundedReceiver<()>,
+    over: &'static CommandOver,
+) {
+    spawn_shutdown_handler_with(move || engine.upgrade(), rx, over);
 }
 
 /// [`spawn_shutdown_handler`] cancelling whichever engine `engine` returns
@@ -1017,10 +1151,17 @@ fn spawn_shutdown_handler(engine: Weak<engine::Engine>, rx: mpsc::UnboundedRecei
 fn spawn_shutdown_handler_with(
     engine: impl Fn() -> Option<Arc<engine::Engine>> + Send + 'static,
     mut rx: mpsc::UnboundedReceiver<()>,
+    over: &'static CommandOver,
 ) {
     tokio::spawn(async move {
         let mut presses = 0usize;
         while rx.recv().await.is_some() {
+            // Nothing is left to cancel: the press ends the wait for what the
+            // command left, however many came before it.
+            if over.is_set() {
+                over.press();
+                continue;
+            }
             // Gated at trigger time, not here: a press accepted before an
             // entrypoint was handed the terminal happened before its tool
             // existed, so it is heph's — a cancel, which the spawn's own
@@ -1049,7 +1190,7 @@ fn spawn_shutdown_handler_with(
                 }
             } else {
                 tracing::error!("second ctrl-c, aborting");
-                hard_abort(|code| std::process::exit(code));
+                hard_abort(|code| exit_now(code));
             }
         }
     });
@@ -1162,7 +1303,7 @@ impl SignalRelay {
 
 /// The second-Ctrl-C abort sequence, with the actual exit call taken as a
 /// parameter so tests can observe the ordering without killing the test
-/// process. `std::process::exit` runs no destructors — a raw-mode terminal
+/// process. [`exit_now`] runs no destructors — a raw-mode terminal
 /// left as-is would stay raw (and its cursor hidden) after heph exits — so
 /// the restore must happen here, before `exit`, rather than relying on a
 /// `Drop` impl the exit call would skip.
@@ -1174,6 +1315,56 @@ impl SignalRelay {
 fn hard_abort(exit: impl FnOnce(i32)) {
     hcore::shutdown::restore_terminal();
     exit(130);
+}
+
+/// Ends the process with `code`, at once.
+///
+/// `std::process::exit` would run the exit handlers first, and there each
+/// plugin library waits up to 10 seconds for what its author's `Drop`s still
+/// do. heph needs none of them: the kernel frees its locks, and the supervisor
+/// kills its children once the socket to it closes.
+fn exit_now(code: i32) -> ! {
+    // SAFETY: takes no pointer, and may be called from any thread and from a
+    // signal handler.
+    unsafe { libc::_exit(code) }
+}
+
+/// From here on SIGINT, SIGTERM and SIGHUP end heph at once, with `code`, and
+/// heph says so if its exit takes longer than a second.
+///
+/// `main` calls this last. What is left are the exit handlers, which can wait
+/// for a plugin that hangs (see [`exit_now`]). The command's runtime is gone by
+/// then, but tokio's signal handlers stay, so a signal it caught would do
+/// nothing at all, however often it is sent. One is enough: there is nothing
+/// left to cancel. `code` is the one heph is about to exit with, which a signal
+/// this late does not change.
+///
+/// A signal that nothing caught keeps its default action, and one that is
+/// ignored (`nohup`) stays ignored.
+///
+/// When a stop already ended [`block_on`]'s wait, heph ends here.
+pub fn end_at_a_signal(code: u8) {
+    if WAIT_CUT.load(std::sync::atomic::Ordering::Acquire) {
+        // A reader that is gone changes nothing about the exit.
+        let _flushed = std::io::Write::flush(&mut std::io::stdout());
+        exit_now(code.into());
+    }
+    static CODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    extern "C" fn end(_signal: libc::c_int) {
+        exit_now(CODE.load(std::sync::atomic::Ordering::Acquire).into());
+    }
+    CODE.store(code, std::sync::atomic::Ordering::Release);
+    for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+        // SAFETY: a zeroed `sigaction` is a valid out-parameter.
+        let mut now: libc::sigaction = unsafe { std::mem::zeroed() };
+        // SAFETY: reads the action into a live struct, and sets none.
+        let read = unsafe { libc::sigaction(signal, std::ptr::null(), &mut now) } == 0;
+        if read && ![libc::SIG_DFL, libc::SIG_IGN].contains(&now.sa_sigaction) {
+            // SAFETY: `end` does only what a signal handler may.
+            unsafe { libc::signal(signal, end as *const () as libc::sighandler_t) };
+        }
+    }
+    hcore::shutdown::say_if_exit_waits();
 }
 
 #[cfg(test)]
@@ -1282,35 +1473,333 @@ mod tests {
                 *h.task.lock().expect("lock") = Some(task);
             },
             &hooks,
+            &EngineEnds::new(),
+            &CommandOver::new(),
         )
         .expect("runtime");
         assert!(hook.written.load(std::sync::atomic::Ordering::SeqCst));
 
         // Drained once: a second command in the same process does not wait on
         // the first one's hooks again.
-        block_on_draining(async {}, &hooks).expect("runtime");
+        let (ends, over) = (EngineEnds::new(), CommandOver::new());
+        block_on_draining(async {}, &hooks, &ends, &over).expect("runtime");
         assert_eq!(hook.drains.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// A hook whose final write never lands.
+    struct Hung;
+
+    impl engine::hook::Hook for Hung {
+        fn name(&self) -> String {
+            "hung".to_string()
+        }
+        fn on_event(&self, _: &hcore::events::BuildEvent) {}
+        fn on_close(&self) {}
+        fn drain(&self) -> futures::future::BoxFuture<'_, ()> {
+            Box::pin(futures::future::pending())
+        }
     }
 
     #[test]
     fn a_hook_that_never_finishes_does_not_hold_the_exit() {
-        struct Hung;
-        impl engine::hook::Hook for Hung {
-            fn name(&self) -> String {
-                "hung".to_string()
-            }
-            fn on_event(&self, _: &hcore::events::BuildEvent) {}
-            fn on_close(&self) {}
-            fn drain(&self) -> futures::future::BoxFuture<'_, ()> {
-                Box::pin(futures::future::pending())
-            }
-        }
         let hooks = HookDrain::new();
         hooks.add([Arc::new(Hung) as Arc<dyn engine::hook::Hook>]);
         let runtime = build_runtime().expect("runtime");
         let started = std::time::Instant::now();
         runtime.block_on(hooks.drain(std::time::Duration::from_millis(100)));
         assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    /// An exec runner whose shutdown is `on_shutdown`.
+    struct Runner<F> {
+        name: &'static str,
+        on_shutdown: F,
+    }
+
+    #[async_trait::async_trait]
+    impl<F: Fn() + Send + Sync> hexecrunner::registry::ExecRunner for Runner<F> {
+        fn name(&self) -> &str {
+            self.name
+        }
+        async fn prepare(
+            &self,
+            _ctx: &hexecrunner::registry::RunnerCtx<'_>,
+            rewrite: hexecrunner::SpecRewrite,
+        ) -> anyhow::Result<hexecrunner::SpecRewrite> {
+            Ok(rewrite)
+        }
+        fn shutdown(&self) {
+            (self.on_shutdown)();
+        }
+    }
+
+    /// An engine with one plugin, and the directory it writes into.
+    fn engine_with(parts: engine::PluginParts) -> (Arc<engine::Engine>, hcore::fsutil::TempDir) {
+        let _rt = test_rt();
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
+        let mut e =
+            engine::Engine::new(engine::Config::for_tests(dir.path())).expect("test engine");
+        e.register_plugin("p", |_| Ok(parts)).expect("register");
+        (Arc::new(e), dir)
+    }
+
+    fn engine_with_runner(
+        name: &'static str,
+        on_shutdown: impl Fn() + Send + Sync + 'static,
+    ) -> (Arc<engine::Engine>, hcore::fsutil::TempDir) {
+        engine_with(engine::PluginParts {
+            runners: vec![Arc::new(Runner { name, on_shutdown })],
+            ..Default::default()
+        })
+    }
+
+    /// Returns once the returned sender is dropped.
+    fn gate() -> (std::sync::mpsc::Sender<()>, impl Fn() + Send + Sync) {
+        let (open, shut) = std::sync::mpsc::channel::<()>();
+        let shut = std::sync::Mutex::new(shut);
+        (open, move || {
+            let _opened = shut.lock().expect("lock").recv();
+        })
+    }
+
+    /// More than what these tests do takes, less than the 10 seconds an engine
+    /// gives its runners: a wait in the wrong place is over by then.
+    const BEFORE_THE_LIMIT: std::time::Duration = std::time::Duration::from_secs(8);
+
+    /// The app returns — with it, the TUI has given the terminal back — while
+    /// a runner is still shutting down; the command waits for it after that,
+    /// and its result stays what the app returned. Also when something still
+    /// holds the engine.
+    #[test]
+    fn a_command_waits_for_its_engines_after_the_app_returned() {
+        use crate::commands::progress_app::run_with_progress;
+        use crate::tui::LogSink;
+
+        for (fails, held_elsewhere) in [(false, false), (true, false), (false, true)] {
+            let (seen, order) = std::sync::mpsc::channel();
+            let (open, shut) = gate();
+            let (engine, _dir) = engine_with_runner("p", {
+                let seen = seen.clone();
+                move || {
+                    shut();
+                    // Time for a command that waits for nothing to return.
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                    seen.send("shut down").expect("send");
+                }
+            });
+            let _held = held_elsewhere.then(|| Arc::clone(&engine));
+            let ends = EngineEnds::new();
+            let out = block_on_draining(
+                async {
+                    ends.add(&engine);
+                    let session = Arc::new(SessionSlot::new());
+                    let sink = LogSink::new_direct_with(Arc::clone(&session));
+                    let (trigger, _rx) = ShutdownTrigger::new();
+                    let started = std::time::Instant::now();
+                    let body = move |_ctx| async move {
+                        drop(engine);
+                        anyhow::ensure!(!fails, "the app's own error");
+                        Ok(())
+                    };
+                    let out =
+                        run_with_progress("t", sink, &session, true, false, trigger, body).await;
+                    assert!(started.elapsed() < BEFORE_THE_LIMIT, "the app waited");
+                    seen.send("app returned").expect("send");
+                    drop(open);
+                    out
+                },
+                &HookDrain::new(),
+                &ends,
+                &CommandOver::new(),
+            )
+            .expect("runtime");
+            assert_eq!(
+                order.try_iter().collect::<Vec<_>>(),
+                ["app returned", "shut down"],
+                "fails: {fails}, held elsewhere: {held_elsewhere}"
+            );
+            assert_eq!(
+                out.err().map(|e| e.to_string()),
+                fails.then(|| "the app's own error".to_owned())
+            );
+        }
+    }
+
+    /// All engines are waited for at once: each of these two shuts down only
+    /// together with the other, so in turn, the first would take its whole
+    /// limit. The test keeps both, so nothing but the wait ends them.
+    #[test]
+    fn the_engines_of_a_command_end_at_once() {
+        let both = Arc::new(std::sync::Barrier::new(2));
+        let (seen, ended) = std::sync::mpsc::channel();
+        let engines = [(); 2].map(|()| {
+            let (both, seen) = (Arc::clone(&both), seen.clone());
+            engine_with_runner("p", move || {
+                both.wait();
+                seen.send(()).expect("send");
+            })
+        });
+        let ends = EngineEnds::new();
+        let started = std::time::Instant::now();
+        block_on_draining(
+            async { engines.iter().for_each(|(e, _dir)| ends.add(e)) },
+            &HookDrain::new(),
+            &ends,
+            &CommandOver::new(),
+        )
+        .expect("runtime");
+        assert!(started.elapsed() < BEFORE_THE_LIMIT);
+        assert_eq!(ended.try_iter().count(), 2);
+    }
+
+    /// This runner shuts down only once the hook is drained, so in turn it would
+    /// take its whole limit, and the hook's final write would wait for that.
+    #[test]
+    fn a_hook_is_drained_while_a_runner_shuts_down() {
+        let (hooks, hook) = (HookDrain::new(), Arc::new(SlowFlush::default()));
+        hooks.add([Arc::clone(&hook) as Arc<dyn engine::hook::Hook>]);
+        let (engine, _dir) = engine_with_runner("p", move || {
+            while hook.drains.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        });
+        let (ends, over) = (EngineEnds::new(), CommandOver::new());
+        let started = std::time::Instant::now();
+        block_on_draining(async { ends.add(&engine) }, &hooks, &ends, &over).expect("runtime");
+        assert!(started.elapsed() < BEFORE_THE_LIMIT);
+    }
+
+    /// A command that panics leaves no engine behind that has not ended.
+    #[test]
+    fn the_engines_of_a_command_that_panics_still_end() {
+        let (seen, ended) = std::sync::mpsc::channel();
+        let (engine, _dir) = engine_with_runner("p", move || {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            seen.send(()).expect("send");
+        });
+        let ends = EngineEnds::new();
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            block_on_draining(
+                async {
+                    ends.add(&engine);
+                    drop(engine);
+                    panic!("the command's own panic");
+                },
+                &HookDrain::new(),
+                &ends,
+                &CommandOver::new(),
+            )
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(ended.try_iter().count(), 1);
+    }
+
+    /// No command runs, so nobody would wait: the engine ends in its drop.
+    #[test]
+    fn an_engine_built_outside_a_command_ends_in_its_drop() {
+        let (seen, ended) = std::sync::mpsc::channel();
+        let (engine, _dir) = engine_with_runner("p", move || {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            seen.send(()).expect("send");
+        });
+        let (ends, over) = (EngineEnds::new(), CommandOver::new());
+        // One that is over is none that runs.
+        block_on_draining(async {}, &HookDrain::new(), &ends, &over).expect("runtime");
+        ends.add(&engine);
+        drop(engine);
+        assert_eq!(ended.try_iter().count(), 1);
+    }
+
+    /// What `wait` logs when it says what it waits for right away, and `until`
+    /// is dropped once it has said something.
+    fn end_notice(ends: &EngineEnds, until: std::sync::mpsc::Sender<()>) -> String {
+        struct Written {
+            log: Vec<u8>,
+            until: Option<std::sync::mpsc::Sender<()>>,
+        }
+        #[derive(Clone)]
+        struct Log(Arc<std::sync::Mutex<Written>>);
+        impl Log {
+            fn written(&self) -> std::sync::MutexGuard<'_, Written> {
+                self.0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+            }
+        }
+        impl std::io::Write for Log {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                let mut written = self.written();
+                written.log.extend_from_slice(buf);
+                written.until = None;
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let log = Log(Arc::new(std::sync::Mutex::new(Written {
+            log: Vec::new(),
+            until: Some(until),
+        })));
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer({
+                let log = log.clone();
+                move || log.clone()
+            })
+            .with_ansi(false)
+            .without_time()
+            .with_target(false)
+            .finish();
+        let runtime = build_runtime().expect("runtime");
+        hcore::blocking::with_default(&tracing::Dispatch::new(subscriber), || {
+            runtime.block_on(ends.open().wait(std::time::Duration::ZERO));
+        });
+        let written = log.written().log.clone();
+        String::from_utf8(written).expect("utf-8")
+    }
+
+    /// One line, and it names what is waited for: the runners, each once, or
+    /// that none is left and it is the rest that takes the time.
+    #[test]
+    fn a_command_says_what_it_waits_for() {
+        let (open, shut) = gate();
+        let shut = Arc::new(shut);
+        let engines = ["slow", "slower", "slow"].map(|name| {
+            let shut = Arc::clone(&shut);
+            engine_with_runner(name, move || shut())
+        });
+        let (quick, _dir) = engine_with_runner("quick", || {});
+        let ends = EngineEnds::new();
+        let _open = ends.open();
+        engines.iter().for_each(|(e, _dir)| ends.add(e));
+        ends.add(&quick);
+        // So that it has returned when the line is written.
+        quick.ending().close_blocking();
+        assert_eq!(
+            end_notice(&ends, open),
+            " INFO waiting for exec runners to shut down; press Ctrl-C to exit now runners=slow, slower\n"
+        );
+
+        /// Stands for a plugin's process that takes long to end.
+        struct Held<F: Fn() + Send + Sync>(F);
+        impl<F: Fn() + Send + Sync> Drop for Held<F> {
+            fn drop(&mut self) {
+                (self.0)();
+            }
+        }
+        let (open, shut) = gate();
+        let (engine, _dir) = engine_with(engine::PluginParts {
+            holds: vec![Arc::new(Held(shut))],
+            ..Default::default()
+        });
+        let ends = EngineEnds::new();
+        let _open = ends.open();
+        ends.add(&engine);
+        assert_eq!(
+            end_notice(&ends, open),
+            " INFO waiting for the plugins' processes to end and the sandbox mount to be removed; press Ctrl-C to exit now\n"
+        );
     }
 
     /// `--keep-failed-sandboxes` reaches the engine's config through the one
@@ -1524,6 +2013,47 @@ plugins:
         assert!(e.providers_by_name.contains_key("fs"));
     }
 
+    /// The names reserved for heph are those that its builtins claimed when
+    /// plugins were first built for good, and stay those.
+    #[test]
+    fn builtins_claim_the_fixed_names_and_no_other() {
+        use hplugin::credential::{HEPH_FILE_NAMES, HEPH_KINDS};
+        // Names that a builtin has taken since. A new one goes here.
+        const YIELDING: &[(&str, &str)] = &[];
+
+        const FIXED: &str = "nothing may be added to the reserved names: a plugin that is built \
+                             already may have the name, and heph would refuse it";
+        assert_eq!(HEPH_FILE_NAMES, ["netrc"], "{FIXED}");
+        let kinds = ["basic", "bearer", "files", "id_token"];
+        assert_eq!(HEPH_KINDS, kinds, "{FIXED}");
+
+        let yaml = "plugins: [{builtin: buildfile}, {builtin: exec}, {builtin: bash}]";
+        let (_dir, e) = build_engine_from_yaml(yaml).expect("engine");
+        let mut claims: Vec<(&str, &str)> = e.presenter_reservations().own_claims().collect();
+        let plugins = e.plugins();
+        for backend in plugins.iter().flat_map(|plugin| &plugin.cache_backends) {
+            claims.extend(backend.schemes.iter().map(|s| ("scheme", s.as_str())));
+            let hosts = backend.https_hosts.iter();
+            claims.extend(hosts.map(|host| ("https host", host.suffix.as_str())));
+        }
+        let fixed = |claim: &(&str, &str)| match *claim {
+            ("file name", name) => HEPH_FILE_NAMES.contains(&name),
+            ("material kind", name) => HEPH_KINDS.contains(&name),
+            _ => false,
+        };
+        claims.retain(|claim| !YIELDING.contains(claim));
+        for claim @ (what, name) in &claims {
+            assert!(
+                fixed(claim),
+                "the {what} `{name}` is new among the builtins' names. It gives way to a loaded \
+                 plugin that claims it too, so what needs it has to do without it then. Put it in \
+                 `YIELDING` here; {FIXED}"
+            );
+        }
+        // None is reserved that no builtin had.
+        assert_eq!(claims.len(), HEPH_FILE_NAMES.len() + HEPH_KINDS.len());
+    }
+
     /// The builtin rows of the spec's name map: every provider and driver a
     /// fully configured binary registers (before any cdylib), by the name a
     /// BUILD file or `provider_state` uses. A rename that is not in the map
@@ -1625,6 +2155,8 @@ fs:
     /// machine, but skip the SIGINT producer — tests drive the trigger
     /// directly to keep the path hermetic (no real signals).
     fn build_engine_with_trigger() -> (tempfile::TempDir, Arc<engine::Engine>, ShutdownTrigger) {
+        // Of a command that never returns: nothing sets it.
+        static OVER: CommandOver = CommandOver::new();
         let dir = tempfile::tempdir().expect("tempdir");
         let root = dir.path().to_path_buf();
         let engine = Arc::new(
@@ -1635,7 +2167,7 @@ fs:
             .expect("engine"),
         );
         let (trigger, rx) = ShutdownTrigger::new();
-        spawn_shutdown_handler(Arc::downgrade(&engine), rx);
+        spawn_shutdown_handler(Arc::downgrade(&engine), rx, &OVER);
         (dir, engine, trigger)
     }
 
@@ -1725,6 +2257,165 @@ fs:
         assert_eq!(exit_code, Some(130), "must exit with code 130");
 
         hcore::shutdown::clear_terminal_restore();
+    }
+
+    /// Set in the re-executed copies of this test binary whose exit hangs, to
+    /// what they do.
+    const HUNG_EXIT_CHILD: &str = "HEPH_BOOTSTRAP_HUNG_EXIT_CHILD";
+
+    /// What a copy says once its exit hangs.
+    const HANGS: &str = "the exit hangs";
+
+    /// The last thing a copy prints, with no line break after it.
+    const PRINTED: &str = "the end of the output";
+
+    /// A copy of this test binary that runs [`hung_exit_child`] alone.
+    struct HungExit(std::process::Child);
+
+    impl HungExit {
+        fn start(what: &str) -> Self {
+            let exe = std::env::current_exe().expect("this test binary");
+            let child = std::process::Command::new(exe)
+                .args(["--exact", "commands::bootstrap::tests::hung_exit_child"])
+                .args(["--nocapture", "--test-threads=1"])
+                .env(HUNG_EXIT_CHILD, what)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .expect("start the copy");
+            Self(child)
+        }
+
+        /// Returns once the copy, whose log is on its stdout, says `what`, with
+        /// what it says after that.
+        fn wait_until_it_says(&mut self, what: &str) -> impl std::io::Read + use<> {
+            use std::io::{BufRead as _, Read as _};
+            let out = self.0.stdout.take().expect("piped");
+            let mut out = std::io::BufReader::new(out);
+            let said = out
+                .by_ref()
+                .lines()
+                .map_while(Result::ok)
+                .any(|line| line.contains(what));
+            assert!(said, "the copy ended before it said {what:?}");
+            out
+        }
+
+        fn signal(&self, sig: libc::c_int) {
+            let pid = libc::pid_t::try_from(self.0.id()).expect("a pid");
+            // SAFETY: a child of this test that nobody has waited for.
+            assert_eq!(unsafe { libc::kill(pid, sig) }, 0);
+        }
+
+        /// The code it ends with, or `None` if it still runs after a while or
+        /// a signal killed it.
+        fn code(mut self) -> Option<i32> {
+            let started = std::time::Instant::now();
+            while started.elapsed() < std::time::Duration::from_secs(10) {
+                if let Some(status) = self.0.try_wait().expect("wait") {
+                    return status.code();
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            self.0.kill().expect("kill the copy");
+            self.0.wait().expect("reap the copy");
+            None
+        }
+    }
+
+    /// Not a test of its own: what the copies do.
+    #[test]
+    fn hung_exit_child() {
+        extern "C" fn hang() {
+            let said = format!("\n{HANGS}\n");
+            // SAFETY: a live buffer of that length; a short write fails the test.
+            unsafe { libc::write(libc::STDOUT_FILENO, said.as_ptr().cast(), said.len()) };
+            loop {
+                // Not `park`: the thread's locals can be gone by now.
+                std::thread::sleep(std::time::Duration::from_secs(60));
+            }
+        }
+        let Some(what) = std::env::var_os(HUNG_EXIT_CHILD) else {
+            return;
+        };
+        tracing_subscriber::fmt().init();
+        // SAFETY: a function of this binary, which stays loaded.
+        assert_eq!(unsafe { libc::atexit(hang) }, 0);
+        let presses_twice = what == "presses twice";
+        let (hooks, ends) = (HookDrain::new(), EngineEnds::new());
+        // Neither ends within the time the test gives the copy.
+        let (_never, shut) = gate();
+        let engine = (what == "waits").then(|| engine_with_runner("stuck", shut));
+        if engine.is_some() {
+            hooks.add([Arc::new(Hung) as Arc<dyn engine::hook::Hook>]);
+        }
+        block_on_draining(
+            async {
+                let (trigger, rx) = ShutdownTrigger::recording(&CANCEL_REQUESTED, &COMMAND_OVER);
+                spawn_shutdown_handler_with(|| None, rx, &COMMAND_OVER);
+                if presses_twice {
+                    trigger.trigger();
+                    trigger.trigger();
+                    std::future::pending::<()>().await;
+                }
+                spawn_sigint_producer(trigger.clone());
+                cancel_on_term_and_hup(&trigger);
+                if let Some((engine, _dir)) = &engine {
+                    ends.add(engine);
+                }
+            },
+            &hooks,
+            &ends,
+            &COMMAND_OVER,
+        )
+        .expect("runtime");
+        // As `main` ends a command that failed, without a line break to flush
+        // what it printed.
+        let code = if cancel_requested() { 130 } else { 7 };
+        print!("{PRINTED}");
+        end_at_a_signal(code);
+        std::process::exit(code.into());
+    }
+
+    /// Once the command is over, one Ctrl-C ends the wait for its engines and
+    /// hooks, and the exit handlers with it. It cancels nothing, so heph exits
+    /// as it was about to, not with 130, and what it printed is all there.
+    #[test]
+    fn one_press_ends_the_wait_for_what_the_command_left() {
+        for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+            let mut heph = HungExit::start("waits");
+            let mut said = heph.wait_until_it_says("press Ctrl-C to exit now");
+            heph.signal(sig);
+            assert_eq!(heph.code(), Some(7), "signal {sig}");
+            let mut rest = String::new();
+            std::io::Read::read_to_string(&mut said, &mut rest).expect("the copy's stdout");
+            assert!(rest.ends_with(PRINTED), "signal {sig}: {rest}");
+        }
+    }
+
+    /// `exit` runs the exit handlers, and a plugin's may hang there: the second
+    /// Ctrl-C has to end heph all the same.
+    #[test]
+    fn a_second_press_ends_heph_though_an_exit_handler_hangs() {
+        assert_eq!(HungExit::start("presses twice").code(), Some(130));
+    }
+
+    /// Once the command is over, nothing reads the signals that heph caught for
+    /// it. One of them ends the wait for a hung exit handler, and heph exits as
+    /// it was about to. Before that, heph says that this is what Ctrl-C does.
+    #[test]
+    fn a_signal_ends_heph_while_an_exit_handler_hangs() {
+        let notice = "press Ctrl-C to exit now";
+        for (sig, once) in [
+            (libc::SIGINT, notice),
+            (libc::SIGTERM, HANGS),
+            (libc::SIGHUP, HANGS),
+        ] {
+            let mut heph = HungExit::start("ends");
+            heph.wait_until_it_says(once);
+            heph.signal(sig);
+            assert_eq!(heph.code(), Some(7), "signal {sig}");
+        }
     }
 
     /// A non-interactive run never registers a restore closure — `hard_abort`

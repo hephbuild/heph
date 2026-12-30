@@ -170,6 +170,7 @@ fn parse_git_request(stdin: &str) -> anyhow::Result<GitRequest<'_>> {
     Ok(out)
 }
 
+#[async_trait::async_trait]
 impl CredentialPresenter for Git {
     fn name(&self) -> &str {
         "git"
@@ -198,7 +199,7 @@ impl CredentialPresenter for Git {
     /// A helper with no host matches no fetch; no field renders a template.
     /// Each host is claimed: two credentials of one consumer presenting one
     /// host are refused, naming both, since git asks one helper per host.
-    fn check(&self, req: &CheckRequest) -> anyhow::Result<Vec<Claim>> {
+    async fn check(&self, req: &CheckRequest) -> anyhow::Result<Vec<Claim>> {
         let cfg: GitConfig = decode_config(COMPONENT, &req.config)?;
         no_deferred(COMPONENT, &req.config, &[])?;
         if cfg.hosts.is_empty() {
@@ -223,7 +224,7 @@ impl CredentialPresenter for Git {
 
     /// One section per host, naming this credential's helper; the
     /// `GIT_CONFIG_*` set itself is the merge's.
-    fn present(&self, req: &PresentRequest) -> anyhow::Result<Rendered> {
+    async fn present(&self, req: &PresentRequest) -> anyhow::Result<Rendered> {
         let cfg: GitConfig = decode_config(COMPONENT, &req.config)?;
         let call = helper_call(req, "git")?;
         let helper_value = format!("!{}", shell_join(&call.command, &call.args));
@@ -253,7 +254,7 @@ impl CredentialPresenter for Git {
     ///
     /// A host two credentials present is refused, naming both: git asks one
     /// helper per host, so one identity would silently lose.
-    fn merge(&self, req: &MergeRequest) -> anyhow::Result<Merged> {
+    async fn merge(&self, req: &MergeRequest) -> anyhow::Result<Merged> {
         let mut by_host: BTreeMap<&str, (&str, &str, &str)> = BTreeMap::new();
         for part in &req.parts {
             for s in &part.sections {
@@ -298,7 +299,7 @@ impl CredentialPresenter for Git {
     /// `password_expiry_utc` is a Unix timestamp git honours by re-asking once
     /// it passes — which is what makes this presenter survive an expiry
     /// mid-fetch.
-    fn respond(&self, req: &RespondRequest) -> anyhow::Result<Vec<u8>> {
+    async fn respond(&self, req: &RespondRequest) -> anyhow::Result<Vec<u8>> {
         if is_write(req) {
             return Ok(Vec::new());
         }

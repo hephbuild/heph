@@ -19,7 +19,7 @@ use crate::abi::{DynRunner, StableRunnerDyn};
 use crate::seam::panic_text;
 use hexecrunner::SpecRewrite;
 use hexecrunner::client::{ClientEndpoint, ClientRoute};
-use hexecrunner::registry::{ExecRunner, RunnerCtx};
+use hexecrunner::registry::{ExecRunner, HostRoute, RunnerCtx};
 use hexecrunner::wire::{RouteRequest, RunnerReply, RunnerRequest, decode_route};
 use stabby::vec::Vec as SVec;
 
@@ -57,23 +57,11 @@ impl PluginRunner {
 }
 
 #[async_trait::async_trait]
-impl ExecRunner for PluginRunner {
-    fn name(&self) -> &str {
-        &self.name
-    }
-
-    fn supplies_environment(&self) -> bool {
-        self.supplies_environment
-    }
-
-    fn pins_presented_files(&self) -> bool {
-        self.pins_presented_files
-    }
-
+impl HostRoute for PluginRunner {
     /// Asked across the seam on every call: the answer is per run, from
     /// where the plugin's runner puts the target. An answer that cannot be
     /// read is no route. The run's cancel stops the question as it stops
-    /// [`prepare`](Self::prepare): by dropping the plugin's future, and the
+    /// [`ExecRunner::prepare`]: by dropping the plugin's future, and the
     /// answer is then no route, which the engine reads as the stop.
     async fn route_to_client(&self, ctx: &RunnerCtx<'_>, endpoint: &ClientEndpoint) -> ClientRoute {
         let req = RouteRequest {
@@ -102,6 +90,25 @@ impl ExecRunner for PluginRunner {
                 self.name
             ))
         })
+    }
+}
+
+#[async_trait::async_trait]
+impl ExecRunner for PluginRunner {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn supplies_environment(&self) -> bool {
+        self.supplies_environment
+    }
+
+    fn pins_presented_files(&self) -> bool {
+        self.pins_presented_files
+    }
+
+    fn host_route(&self) -> Option<&dyn HostRoute> {
+        Some(self)
     }
 
     async fn prepare(
@@ -137,7 +144,7 @@ impl ExecRunner for PluginRunner {
             // The plugin's wire error, decoded as any is: its typed error as
             // itself and its own chain rebuilt frame for frame, so a failure
             // reads the same whether the runner is builtin or exported.
-            RunnerReply::Err(error) => Err(plugin_abi::convert::error_from_bytes(
+            RunnerReply::Err(error) => Err(plugin_abi::convert_stabby::error_from_bytes(
                 &error,
                 hplugin::diagnostic::Stage::Run,
                 None,
@@ -170,7 +177,7 @@ mod tests {
     use crate::vtable::dynify;
     use hexecrunner::SpecRewrite;
     use hexecrunner::client::{ClientEndpoint, ClientRoute};
-    use hexecrunner::registry::{ExecRunner, RunnerCtx};
+    use hexecrunner::registry::{ExecRunner, HostRoute, RunnerCtx};
     use hexecrunner::wire::{RouteRequest, RunnerReply, encode_route};
     use stabby::future::DynFutureUnsync as DynFuture;
     use stabby::vec::Vec as SVec;
@@ -269,6 +276,8 @@ mod tests {
             addr: "//tools:runner",
             fingerprint: "f",
             config: &config,
+            visible_dirs: &[],
+            request_id: None,
             ctoken: &ctoken,
             tty: false,
         };
@@ -339,6 +348,8 @@ mod tests {
             addr: "//tools:runner",
             fingerprint: "f",
             config: &config,
+            visible_dirs: &[],
+            request_id: None,
             ctoken: &ctoken,
             tty: false,
         };
@@ -373,6 +384,8 @@ mod tests {
             addr: "//tools:runner",
             fingerprint: "f",
             config: &config,
+            visible_dirs: &[],
+            request_id: None,
             ctoken: &ctoken,
             tty: false,
         };
@@ -394,12 +407,14 @@ mod tests {
                 .map(|f| f.error().to_string())
                 .collect()
         };
-        let err = prepare(RunnerReply::Err(plugin_abi::convert::error_bytes(&sent)))
-            .expect_err("the runner failed");
+        let err = prepare(RunnerReply::Err(plugin_abi::convert_stabby::error_bytes(
+            &sent,
+        )))
+        .expect_err("the runner failed");
         assert_eq!(texts(&err), ["outer", "a: b", "", "io: refused"]);
 
         let cancelled = anyhow::Error::new(hplugin::error::CancelledError).context("pulling x");
-        let err = prepare(RunnerReply::Err(plugin_abi::convert::error_bytes(
+        let err = prepare(RunnerReply::Err(plugin_abi::convert_stabby::error_bytes(
             &cancelled,
         )))
         .expect_err("the runner was cancelled");
@@ -417,7 +432,10 @@ mod tests {
     #[test]
     fn an_error_reply_with_no_frame_is_an_unspecified_error() {
         let err = prepare(RunnerReply::Err(vec![])).expect_err("an Err is a failure");
-        assert_eq!(err.to_string(), plugin_abi::convert::UNSPECIFIED_ERROR);
+        assert_eq!(
+            err.to_string(),
+            plugin_abi::convert_stabby::UNSPECIFIED_ERROR
+        );
 
         prepare(RunnerReply::Err(vec![0xff])).expect_err("garbage is a failure");
     }
@@ -476,6 +494,8 @@ mod tests {
             addr: "//tools:runner",
             fingerprint: "f",
             config: &config,
+            visible_dirs: &[],
+            request_id: None,
             ctoken: &ctoken,
             tty: false,
         };
@@ -508,6 +528,8 @@ mod tests {
             addr: "//tools:runner",
             fingerprint: "f",
             config: &config,
+            visible_dirs: &[],
+            request_id: None,
             ctoken: &ctoken,
             tty: false,
         };

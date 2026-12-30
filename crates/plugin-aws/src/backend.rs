@@ -26,15 +26,16 @@
 //!   **400**, read from its `<Code>` ([`S3_AUTH_ERROR_CODES`]).
 
 use cache_objstore::{
-    AuthError, MaterialCredential, NoCredential, ObjStoreBackend, SchemeEnv, Signing,
-    StatusConnector, build_with_opts, ensure_rustls_provider_installed, env_prefixes, retry_config,
+    AuthError, Endpoint, MaterialCredential, NoCredential, ObjStoreBackend, SchemeEnv, Signing,
+    StatusConnector, bucket_uri, build_with_opts, ensure_rustls_provider_installed, env_prefixes,
+    object_prefix, parse_uri, retry_config,
 };
 use hplugin::cache_backend::{
     BackendContext, BackendDecl, CacheBackendFactory, HostRewrite, HttpsHost, OpenRequest, Opened,
 };
 use hplugin::credential::Material;
 use object_store::aws::{AmazonS3Builder, AmazonS3ConfigKey, AwsCredential};
-use object_store::{ObjectStore, ObjectStoreScheme, path::Path as ObjPath};
+use object_store::{ObjectStore, RetryConfig, path::Path as ObjPath};
 use std::sync::Arc;
 use url::Url;
 
@@ -181,12 +182,21 @@ pub fn build(
     req: &OpenRequest,
     credential: Option<Arc<dyn BackendContext>>,
 ) -> anyhow::Result<ObjStoreBackend> {
+    build_retrying(req, credential, retry_config())
+}
+
+/// [`build`], its requests retried as `retry` says.
+fn build_retrying(
+    req: &OpenRequest,
+    credential: Option<Arc<dyn BackendContext>>,
+    retry: RetryConfig,
+) -> anyhow::Result<ObjStoreBackend> {
     use anyhow::Context as _;
 
-    let uri = req.uri.as_str();
     req.take_only_options(OPTIONS)?;
-    let url = Url::parse(uri).with_context(|| format!("parse remote cache uri {uri}"))?;
+    let url = parse_uri(&req.uri)?;
     let prefix = reject_non_s3(&url)?;
+    let bucket = bucket_uri(&url);
     let prefixes = env_prefixes(req, S3_ENV_PREFIX);
     // Each builder's `ConfigKey::from_str` accepts only its own known aliases,
     // so unrelated variables are skipped — unless they carry heph's prefix,
@@ -202,8 +212,8 @@ pub fn build(
     let opts =
         SchemeEnv::split_signing::<AmazonS3ConfigKey>(&prefixes, req.env.iter().cloned(), signing)?
             .opts(url.scheme());
-    let mut builder = build_with_opts!(AmazonS3Builder, uri, opts)
-        .with_retry(retry_config())
+    let mut builder = build_with_opts!(AmazonS3Builder, bucket, opts)
+        .with_retry(retry)
         .with_http_connector(<StatusConnector>::default());
     // Applied *after* the env fold so an endpoint/region written in
     // `.hephconfig` wins over an ambient `AWS_ENDPOINT_URL` / `AWS_REGION` —
@@ -215,6 +225,15 @@ pub fn build(
             // object_store refuses plaintext HTTP unless asked; spelling out
             // `http://` in the config is the ask.
             builder = builder.with_allow_http(true);
+        }
+    }
+    // Wherever each came from: the store's errors quote it.
+    let mut endpoints = Vec::new();
+    for key in [AmazonS3ConfigKey::Endpoint, AmazonS3ConfigKey::S3Endpoint] {
+        if let Some(value) = builder.get_config_value(&key) {
+            let endpoint = Endpoint::parse(&value)?;
+            builder = builder.with_config(key, endpoint.url());
+            endpoints.push(endpoint);
         }
     }
     if let Some(region) = req.option(REGION) {
@@ -234,8 +253,8 @@ pub fn build(
     };
     let store = builder
         .build()
-        .with_context(|| format!("build S3 store for {uri}"))?;
-    Ok(assemble(Box::new(store), prefix, req.concurrency))
+        .with_context(|| format!("build S3 store for {bucket}"))?;
+    Ok(assemble(Box::new(store), prefix, req.concurrency).hiding(endpoints))
 }
 
 /// The kit's backend over `store`, S3's disguised credential refusals
@@ -255,12 +274,12 @@ pub fn assemble(
 /// refused rather than built into a store that points somewhere the config
 /// does not say.
 fn reject_non_s3(url: &Url) -> anyhow::Result<ObjPath> {
-    match ObjectStoreScheme::parse(url) {
-        Ok((ObjectStoreScheme::AmazonS3, path)) if S3_SCHEMES.contains(&url.scheme()) => Ok(path),
-        _ => anyhow::bail!(
-            "the aws cache backend serves s3://bucket and s3a://bucket caches, not {url}"
-        ),
-    }
+    anyhow::ensure!(
+        S3_SCHEMES.contains(&url.scheme()) && url.host_str().is_some(),
+        "the aws cache backend serves s3://bucket and s3a://bucket caches, not {}",
+        bucket_uri(url)
+    );
+    object_prefix(url)
 }
 
 /// Mark a store error that is an S3 credential rejection in disguise (see

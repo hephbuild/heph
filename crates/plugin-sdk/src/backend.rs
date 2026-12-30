@@ -49,7 +49,7 @@ pub(crate) fn failure_reply(err: &anyhow::Error) -> SVec<u8> {
         FailureKind::Skip => KIND_SKIP,
         FailureKind::Other => KIND_OTHER,
     };
-    backend_wire::err(kind, &plugin_abi::convert::error_bytes(err))
+    backend_wire::err(kind, &plugin_abi::convert_stabby::error_bytes(err))
 }
 
 /// `out` as a seam reply: its JSON, or its failure.
@@ -172,7 +172,7 @@ fn host_answer<T: DeserializeOwned>(bytes: &[u8], what: &str) -> anyhow::Result<
         Some(Reply::Ok(json)) => serde_json::from_slice(json)
             .map_err(|e| anyhow::anyhow!("decoding the host's answer to {what}: {e}")),
         Some(Reply::Err { kind, error }) => {
-            let err = plugin_abi::convert::error_from_bytes(
+            let err = plugin_abi::convert_stabby::error_from_bytes(
                 error,
                 hplugin::diagnostic::Stage::Run,
                 None,
@@ -318,7 +318,8 @@ impl StableCacheBackend for GuestBackend {
             };
             reply(opened.await)
         };
-        let call = crate::serve::spawn_backend_call(body, self.factory.name().to_owned(), "open");
+        let call =
+            crate::old_serve::spawn_backend_call(body, self.factory.name().to_owned(), "open");
         let fut = async move {
             // Moved whole: a field capture would leave its drop outside.
             let mut reserved = reserved;
@@ -340,7 +341,7 @@ impl StableCacheBackend for GuestBackend {
                 Err(e) => failure_reply(&e),
             }
         };
-        let fut = crate::serve::spawn_backend_call(body, name, "invoke");
+        let fut = crate::old_serve::spawn_backend_call(body, name, "invoke");
         dynify(stabby::boxed::Box::new(fut))
     }
 }
@@ -473,7 +474,7 @@ mod tests {
             ctx: Arc<dyn BackendContext>,
             req: OpenRequest,
         ) -> anyhow::Result<Opened> {
-            anyhow::ensure!(req.uri != "mem://refused", "no such bucket");
+            anyhow::ensure!(!req.uri.contains("refused"), "no such bucket");
             if req.uri == "mem://pend" {
                 return self.pend.forever().await;
             }
@@ -735,7 +736,7 @@ mod tests {
                 .flat_map(|b| (0..4).map(move |_| b.read_small("thread")));
             futures::future::try_join_all(calls).await.unwrap()
         });
-        assert_eq!(crate::serve::backend_runtimes_built(), 1);
+        assert_eq!(crate::backend_runtime::backend_runtimes_built(), 1);
         let threads: std::collections::BTreeSet<String> = threads
             .into_iter()
             .map(|t| String::from_utf8(t.expect("the backend answers")).unwrap())
@@ -747,7 +748,7 @@ mod tests {
             "{threads:?}"
         );
         assert!(
-            threads.len() <= crate::serve::BACKEND_WORKERS,
+            threads.len() <= crate::backend_runtime::BACKEND_WORKERS,
             "{} caches ran on {} threads: {threads:?}",
             N,
             threads.len()
@@ -809,6 +810,24 @@ mod tests {
         });
     }
 
+    /// The error of a cache that does not open says the scheme of its address,
+    /// and neither the password nor the signature it was configured with.
+    #[test]
+    fn a_failed_open_hides_the_addresss_secrets() {
+        let host = loaded(MemFactory::default());
+        rt().block_on(async {
+            let refused = OpenRequest {
+                uri: "mem://user:s3cr3t-pw@refused/pre?sig=s3cr3t-sig".to_owned(),
+                ..open_request()
+            };
+            let (_, text) = kind_and_text(&host.open(ctx("t"), refused).await.unwrap_err());
+            assert!(text.contains("opening a `mem://` cache"), "{text}");
+            assert!(!text.contains("user") && !text.contains("/pre"), "{text}");
+            assert!(text.contains("no such bucket"), "{text}");
+            assert!(!text.contains("s3cr3t"), "{text}");
+        });
+    }
+
     #[test]
     fn a_backend_panic_is_the_calls_error() {
         let host = loaded(MemFactory::default());
@@ -854,7 +873,7 @@ mod tests {
         match backend_wire::decode(reply) {
             Some(Reply::Err { error, .. }) => format!(
                 "{:#}",
-                plugin_abi::convert::error_from_bytes(
+                plugin_abi::convert_stabby::error_from_bytes(
                     error,
                     hplugin::diagnostic::Stage::Run,
                     None,

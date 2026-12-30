@@ -256,6 +256,96 @@ where
     }
 }
 
+/// Wakes the thread a [`block_on`] parked.
+///
+/// The flag is this call's own. A thread's unpark token is not: an inner
+/// [`block_on`] on the same thread may take the one meant for an outer call,
+/// which then still sees its flag.
+struct Unpark {
+    thread: std::thread::Thread,
+    woken: std::sync::atomic::AtomicBool,
+}
+
+impl Unpark {
+    /// One for this thread, not woken yet.
+    fn here() -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            thread: std::thread::current(),
+            woken: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+
+    /// Whether it was woken since this was last asked.
+    fn take_wake(&self) -> bool {
+        self.woken.swap(false, std::sync::atomic::Ordering::Acquire)
+    }
+}
+
+impl std::task::Wake for Unpark {
+    fn wake(self: std::sync::Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &std::sync::Arc<Self>) {
+        self.woken.store(true, std::sync::atomic::Ordering::Release);
+        self.thread.unpark();
+    }
+}
+
+/// Drive `fut` to its end on this thread, parking it between polls.
+///
+/// For synchronous code that must wait on a future where it stands: under a
+/// lock it cannot give up, or behind a synchronous plugin entry point. The
+/// thread is held for as long as the future takes, so call it from a blocking
+/// thread. Unlike a runtime's own `block_on` it starts nothing and panics
+/// nowhere: it works with no runtime, inside one, and nested. The future
+/// sees whatever runtime this thread has entered, whose workers drive its
+/// timers and IO.
+pub fn block_on<F: Future>(fut: F) -> F::Output {
+    let mut fut = std::pin::pin!(fut);
+    let unpark = Unpark::here();
+    let waker = std::task::Waker::from(std::sync::Arc::clone(&unpark));
+    let mut cx = std::task::Context::from_waker(&waker);
+    loop {
+        if let std::task::Poll::Ready(out) = fut.as_mut().poll(&mut cx) {
+            return out;
+        }
+        while !unpark.take_wake() {
+            std::thread::park();
+        }
+    }
+}
+
+/// [`block_on`], but only until `deadline`: `None` when `fut` is still
+/// pending then, and it is dropped before this returns.
+///
+/// The clock is this thread's own, so it needs no runtime. `fut` is polled
+/// at least once, and no poll is cut short: an answer counts however late
+/// the poll that gives it ends.
+pub fn block_on_until<F: Future>(fut: F, deadline: std::time::Instant) -> Option<F::Output> {
+    let mut fut = std::pin::pin!(fut);
+    let unpark = Unpark::here();
+    let waker = std::task::Waker::from(std::sync::Arc::clone(&unpark));
+    let mut cx = std::task::Context::from_waker(&waker);
+    loop {
+        if let std::task::Poll::Ready(out) = fut.as_mut().poll(&mut cx) {
+            return Some(out);
+        }
+        // The deadline first: a future that wakes itself at every poll
+        // would never let it pass.
+        loop {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                return None;
+            }
+            if unpark.take_wake() {
+                break;
+            }
+            std::thread::park_timeout(left);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -316,6 +406,85 @@ mod tests {
             *self.open.lock().expect("gate lock") = true;
             self.cond.notify_all();
         }
+    }
+
+    /// Woken from another thread, with no runtime anywhere.
+    #[test]
+    fn block_on_parks_until_another_thread_wakes_it() {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let sender = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(20));
+            tx.send(7).expect("still waiting");
+        });
+        assert_eq!(block_on(rx).expect("sent"), 7);
+        sender.join().expect("sender");
+    }
+
+    /// An answer that comes in time is returned, with no runtime anywhere;
+    /// so is one the first poll gives, past the deadline or not. A future
+    /// that never answers is dropped, also one that wakes itself at every
+    /// poll.
+    #[test]
+    fn block_on_until_gives_up_at_its_deadline() {
+        let soon = || std::time::Instant::now() + Duration::from_millis(20);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let sender = thread::spawn(move || tx.send(7).expect("still waiting"));
+        let far = std::time::Instant::now() + Duration::from_secs(60);
+        assert_eq!(block_on_until(rx, far), Some(Ok(7)));
+        sender.join().expect("sender");
+        assert_eq!(
+            block_on_until(async { 8 }, std::time::Instant::now()),
+            Some(8)
+        );
+
+        let held = Arc::new(());
+        let never = |held: Arc<()>| async move {
+            let _held = held;
+            std::future::pending::<()>().await;
+        };
+        assert_eq!(block_on_until(never(Arc::clone(&held)), soon()), None);
+        assert_eq!(Arc::strong_count(&held), 1, "the future is dropped");
+        let spins = std::future::poll_fn(|cx| {
+            cx.waker().wake_by_ref();
+            std::task::Poll::<()>::Pending
+        });
+        assert_eq!(block_on_until(spins, soon()), None);
+    }
+
+    /// The outer future is woken while the inner call is parked on the same
+    /// thread: the inner one may take the unpark, and the outer still wakes.
+    #[test]
+    fn a_nested_block_on_does_not_take_the_outer_ones_wake() {
+        let (outer_tx, mut outer_rx) = tokio::sync::oneshot::channel::<u32>();
+        let (inner_tx, inner_rx) = tokio::sync::oneshot::channel::<u32>();
+        let sender = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(20));
+            outer_tx.send(1).expect("the outer waits");
+            thread::sleep(Duration::from_millis(20));
+            inner_tx.send(2).expect("the inner waits");
+        });
+        let mut inner_rx = Some(inner_rx);
+        let got = block_on(std::future::poll_fn(move |cx| {
+            let polled = std::pin::Pin::new(&mut outer_rx).poll(cx);
+            if let Some(inner) = inner_rx.take() {
+                assert!(polled.is_pending(), "the outer registered before the wake");
+                assert_eq!(block_on(inner).expect("inner"), 2);
+            }
+            polled
+        }));
+        assert_eq!(got.expect("outer"), 1);
+        sender.join().expect("sender");
+    }
+
+    /// Inside a runtime's own `block_on`, where tokio's would panic, with the
+    /// future's timer driven by the runtime's workers.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn block_on_works_inside_a_runtime() {
+        let waited = block_on(async {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            3
+        });
+        assert_eq!(waited, 3);
     }
 
     #[tokio::test]

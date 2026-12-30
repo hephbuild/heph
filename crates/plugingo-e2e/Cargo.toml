@@ -19,7 +19,7 @@ hexecrunner = { package = "execrunner", path = "../execrunner" }
 async-trait = "0.1"
 hcore = { package = "core", path = "../core" }
 hmodel = { package = "model", path = "../model" }
-hplugin = { package = "plugin", path = "../plugin" }
+hplugin = { package = "plugin", path = "../plugin", features = ["in-tree"] }
 # `net`, `io-util`, `time`: the delve session speaks its JSON-RPC over TCP.
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "sync", "net", "io-util", "time"] }
 serde_json = "1.0"
@@ -31,3 +31,15 @@ futures = "0.3"
 object = { version = "0.41", default-features = false, features = ["read_core", "elf", "macho", "std"] }
 # Locates the host C compiler the race e2e stages as `//@heph/bin:cc`.
 which = "8.0.6"
+# Both sides of the plugin interface, for `tests/seams.rs`: the go plugin behind
+# it as a loaded cdylib's is, in this process.
+hplugin-sdk = { package = "plugin-sdk", path = "../plugin-sdk", features = [
+    "stabby",
+] }
+hplugin-stabby = { package = "plugin-stabby", path = "../plugin-stabby", features = [
+    "host",
+] }
+hplugin-abi = { package = "plugin-abi", path = "../plugin-abi", features = [
+    "convert",
+] }
+buffa = { workspace = true }

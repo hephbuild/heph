@@ -113,7 +113,7 @@ impl Iterator for TarWalker {
             if !entry_type.is_file() {
                 continue;
             }
-            let mode = match entry.header().mode() {
+            let mode = match super::tar_index::entry_mode(entry.header()) {
                 Ok(m) => m,
                 Err(e) => return Some(Err(e.into())),
             };
@@ -149,6 +149,43 @@ impl Iterator for TarWalker {
             }));
         }
     }
+}
+
+/// Packs `entries` (a [`Content::walk`](super::Content::walk)) as a tar archive
+/// into `w`, which it gives back once the archive has ended. Each entry's bytes
+/// are streamed straight into the archive, never collected.
+pub fn pack_entries<W: Write>(
+    entries: impl Iterator<Item = anyhow::Result<WalkEntry>>,
+    w: W,
+) -> anyhow::Result<W> {
+    let mut builder = tar::Builder::new(w);
+    for entry in entries {
+        let WalkEntry { path, kind } = entry?;
+        match kind {
+            WalkEntryKind::File { data, x, size } => {
+                let mut header = tar::Header::new_gnu();
+                header.set_size(size);
+                header.set_mode(if x { 0o755 } else { 0o644 });
+                header.set_entry_type(tar::EntryType::Regular);
+                header.set_cksum();
+                builder
+                    .append_data(&mut header, &path, data)
+                    .with_context(|| format!("pack entry {}", path.display()))?;
+            }
+            WalkEntryKind::Symlink { target } => {
+                let mut header = tar::Header::new_gnu();
+                header.set_size(0);
+                header.set_entry_type(tar::EntryType::Symlink);
+                // Not read by heph; an older one, or a plugin, may insist on it.
+                header.set_mode(0o777);
+                header.set_cksum();
+                builder
+                    .append_link(&mut header, &path, &target)
+                    .with_context(|| format!("pack symlink {}", path.display()))?;
+            }
+        }
+    }
+    builder.into_inner().context("finish the tar archive")
 }
 
 enum PackEntry {
@@ -308,7 +345,7 @@ impl TarPacker {
             }
         }
 
-        check_links(&members)?;
+        check_links(&members, false)?;
         builder.finish()?;
         Ok(())
     }
@@ -316,7 +353,7 @@ impl TarPacker {
 
 /// What a member of a packed archive is, as far as [`check_links`] cares.
 #[derive(Debug)]
-enum MemberKind {
+pub(super) enum MemberKind {
     File,
     Dir,
     /// A symlink, and its target as written.
@@ -330,9 +367,11 @@ enum MemberKind {
 const LINK_RULE: &str = "A symlink in an artifact must be relative and resolve to a file or \
                          directory packed in the same artifact (the same output group).";
 
-/// How many links one resolution may cross before it is called a loop; the
-/// value Linux uses for `SYMLOOP_MAX`.
-const MAX_LINK_HOPS: u32 = 40;
+/// How many links one resolution may cross, the link itself included, before
+/// it is called a loop: as many as macOS follows to open a file (Linux follows
+/// 40). So what is packed on one can be opened on the other. The `archive`
+/// crate's unpacker refuses by the same number.
+pub const MAX_LINK_HOPS: u32 = 32;
 
 /// The path of a member of an appended tar. Refused when it is not UTF-8
 /// (two such names could alias in [`check_links`]) or would unpack outside
@@ -381,7 +420,10 @@ fn appended_member_path<R: Read>(
 ///
 /// Free when the archive has no links: the member list is only indexed once
 /// one is found.
-fn check_links(members: &[(String, MemberKind)]) -> anyhow::Result<()> {
+///
+/// With `slashes`, a target that ends in `/` or `/.` has to be a directory, as
+/// it has to for whoever opens it. heph packs such a link to a file.
+pub(super) fn check_links(members: &[(String, MemberKind)], slashes: bool) -> anyhow::Result<()> {
     use std::collections::{HashMap, HashSet};
 
     if !members
@@ -477,6 +519,13 @@ fn check_links(members: &[(String, MemberKind)]) -> anyhow::Result<()> {
             files.contains(resolved.as_str()) || dirs.contains(resolved.as_str()),
             "symlink {path} -> {} resolves to {resolved}, which is not in the artifact; \
              declare it in `out` too, or fix the link. {LINK_RULE}",
+            target.display(),
+        );
+        let text = target.as_os_str().as_encoded_bytes();
+        let as_dir = text.ends_with(b"/") || text.ends_with(b"/.");
+        anyhow::ensure!(
+            !(slashes && as_dir) || dirs.contains(resolved.as_str()),
+            "symlink {path} -> {} resolves to {resolved}, which is no directory",
             target.display(),
         );
     }
@@ -579,7 +628,8 @@ fn resolve_link<'a>(
 
     let mut cur = parent_key(link).unwrap_or("").to_owned();
     let mut pending: Vec<Component<'a>> = target.components().rev().collect();
-    let mut hops = 0u32;
+    // `link` is the first.
+    let mut hops = 1u32;
     while let Some(c) = pending.pop() {
         let name = match c {
             Component::CurDir => continue,
@@ -1115,7 +1165,7 @@ mod tests {
     #[test]
     fn link_hops_boundary() {
         let chain = |crossed: usize| -> Vec<(String, String)> {
-            let mut links: Vec<(String, String)> = (0..crossed)
+            let mut links: Vec<(String, String)> = (1..crossed)
                 .map(|i| (format!("l{i}"), format!("l{}", i + 1)))
                 .collect();
             links.push((format!("l{crossed}"), "a.txt".to_owned()));
@@ -1129,8 +1179,8 @@ mod tests {
             pack_tree(&["a.txt"], &links)
         };
         let max = MAX_LINK_HOPS as usize;
-        pack(&chain(max)).expect("40 hops is not a loop");
-        let err = pack(&chain(max + 1)).expect_err("41 hops is a loop");
+        pack(&chain(max)).expect("32 hops is not a loop");
+        let err = pack(&chain(max + 1)).expect_err("33 hops is a loop");
         assert!(format!("{err:#}").contains("loops"), "{err:#}");
     }
 

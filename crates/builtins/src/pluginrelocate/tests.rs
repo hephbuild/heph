@@ -117,6 +117,7 @@ fn input(addr: &str, r#type: inputartifact::Type, content: &Arc<Artifact>) -> Ru
             origin_id: "relocate:dep".to_owned(),
             content: Arc::clone(content) as Arc<dyn Content>,
         },
+        hash: Default::default(),
         origin_id: "relocate:dep".to_owned(),
         source_addr: parse_addr(addr).expect("addr"),
         filters: vec![],
@@ -128,7 +129,7 @@ async fn run(def: &TargetDef, inputs: Vec<RunInput>) -> anyhow::Result<RunRespon
     let request_id = "test".to_string();
     let mut req = RunRequest::new(&request_id, def, PathBuf::new());
     req.inputs = inputs;
-    req.hashin = "hashin";
+    req.hashin = Some("hashin");
     Driver.run(req, &StdCancellationToken::new()).await
 }
 
@@ -478,10 +479,23 @@ async fn a_dep_without_a_hashout_is_refused() {
 }
 
 /// Paths that differ only by case or Unicode normalization are one path on
-/// macOS and two on Linux. A relocate makes no such pair, on any platform, of
-/// files or of directories; one the dep already has is left as it is.
+/// macOS and two on Linux, where a relocate may make such a pair, or pass on one
+/// that the dep has.
 #[tokio::test]
-async fn a_case_clash_the_dep_does_not_have_is_refused() {
+#[cfg_attr(target_os = "macos", ignore = "a Mac refuses such names")]
+async fn a_case_clash_is_two_files_on_linux() {
+    let clash = [("a/x", "etc/README"), ("b/x", "etc/readme")];
+    let moved = relocate(&[("rename", dict(&clash))], &["a/x", "b/x"]).await;
+    assert_eq!(moved.expect("two files"), ["etc/README", "etc/readme"]);
+    let moved = relocate(&[("strip_prefix", s("p"))], &["p/Lib/x", "p/lib/x"]).await;
+    assert_eq!(moved.expect("two files"), ["Lib/x", "lib/x"]);
+}
+
+/// On a Mac a relocate has no such pair, of files or of directories, one the dep
+/// already has included.
+#[tokio::test]
+#[cfg_attr(target_os = "linux", ignore = "Linux takes such names")]
+async fn a_case_clash_is_refused_on_a_mac() {
     let clash = [("a/x", "etc/README"), ("b/x", "etc/readme")];
     for (renames, files) in [
         (&clash[..], &["a/x", "b/x"][..]),
@@ -495,22 +509,40 @@ async fn a_case_clash_the_dep_does_not_have_is_refused() {
         let err = relocate(&[("rename", dict(renames))], files)
             .await
             .expect_err("refused");
-        for part in ["only by case or Unicode normalization", files[0], "//a:t"] {
+        for part in ["on a Mac they are one file", files[0], files[1], "//a:t"] {
             assert!(err.contains(part), "{renames:?}: {part} is not in: {err}");
         }
     }
 
-    for files in [&["p/README", "p/readme"][..], &["p/Lib/x", "p/lib/y"]] {
-        relocate(&[("strip_prefix", s("p"))], files)
+    for (files, says) in [
+        (
+            ["p/README", "p/readme"],
+            "'p/README' of //a:t lands on 'README' and 'p/readme' of //a:t on 'readme': the \
+             output holds README and readme,",
+        ),
+        (
+            ["p/Lib/x", "p/lib/y"],
+            "'p/Lib/x' of //a:t lands on 'Lib/x' and 'p/lib/y' of //a:t on 'lib/y': the output \
+             holds Lib and lib,",
+        ),
+    ] {
+        let moved = relocate(&[("strip_prefix", s("p"))], &files).await;
+        let err = moved.expect_err("the dep has the two already");
+        let says = format!(
+            "{says} which are one name after Unicode normalization and case folding: on a Mac they \
+             are one file, so heph refuses them there. On Linux they are two files, and this works. \
+             To build it on a Mac too, rename one, or, if they are not yours to rename, leave one \
+             out with `exclude`, or give it another name with `rename`"
+        );
+        assert!(err.ends_with(&says), "{err}");
+        // Not when one of them is left out.
+        relocate(&[("exclude", list(&[files[1]]))], &files)
             .await
-            .expect("the dep has the two already");
+            .expect("one is left");
     }
-    // Names that only fold alike in a locale are two names everywhere.
-    let files = &["a/x", "b/x"];
-    let two_names = dict(&[("a/x", "\u{df}"), ("b/x", "ss")]);
-    relocate(&[("rename", two_names)], files)
+    relocate(&[("prefix", s("P"))], &["A/x", "A/y"])
         .await
-        .expect("placed");
+        .expect("two files everywhere");
 }
 
 /// R4, over all the files of the dep: of one artifact, of two members of a

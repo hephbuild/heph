@@ -116,6 +116,10 @@ impl Driver for ManagedDriverBridge {
         self.os.driver.arms_run_clock()
     }
 
+    fn forwards_transitive(&self) -> bool {
+        self.os.driver.forwards_transitive()
+    }
+
     fn streams_log(&self) -> bool {
         self.os.driver.streams_log()
     }
@@ -396,13 +400,13 @@ mod pick_tests {
 }
 
 #[cfg(test)]
-mod streams_log_tests {
+mod forwards_tests {
     use super::*;
     use hdriver_support::driver_managed::{ManagedRunRequest, ManagedRunResponse};
     use shell_fallback_tests::NoShellDriver;
 
-    /// A managed driver that does not stream its log; everything else is
-    /// `NoShellDriver`'s.
+    /// A managed driver that does not stream its log, and forwards its deps'
+    /// `transitive`; everything else is `NoShellDriver`'s.
     struct Silent;
 
     #[async_trait]
@@ -437,6 +441,9 @@ mod streams_log_tests {
         fn streams_log(&self) -> bool {
             false
         }
+        fn forwards_transitive(&self) -> bool {
+            true
+        }
     }
 
     fn bridge(driver: Box<dyn ManagedDriver>) -> ManagedDriverBridge {
@@ -453,5 +460,12 @@ mod streams_log_tests {
     fn the_bridge_forwards_streams_log() {
         assert!(!bridge(Box::new(Silent)).streams_log());
         assert!(bridge(Box::new(NoShellDriver)).streams_log());
+    }
+
+    /// The same of `forwards_transitive`.
+    #[test]
+    fn the_bridge_forwards_forwards_transitive() {
+        assert!(bridge(Box::new(Silent)).forwards_transitive());
+        assert!(!bridge(Box::new(NoShellDriver)).forwards_transitive());
     }
 }

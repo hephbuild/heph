@@ -31,12 +31,12 @@ impl std::fmt::Debug for HostSink {
 
 /// Turn an ABI reply into a `Result`: no bytes is success, and any others are
 /// the host's encoded wire `Error`
-/// ([`error_from_bytes`](plugin_abi::convert::error_from_bytes)).
+/// ([`error_from_bytes`](plugin_abi::convert_stabby::error_from_bytes)).
 fn decode(reply: SVec<u8>) -> anyhow::Result<()> {
     if reply.is_empty() {
         return Ok(());
     }
-    Err(plugin_abi::convert::error_from_bytes(
+    Err(plugin_abi::convert_stabby::error_from_bytes(
         &reply,
         hplugin::diagnostic::Stage::Run,
         None,
@@ -93,9 +93,9 @@ mod tests {
         fn reply(&self) -> SVec<u8> {
             match self.error {
                 None => SVec::new(),
-                Some(error) => {
-                    SVec::from(plugin_abi::convert::callback_error_bytes(&error()).as_slice())
-                }
+                Some(error) => SVec::from(
+                    plugin_abi::convert_stabby::callback_error_bytes(&error()).as_slice(),
+                ),
             }
         }
     }

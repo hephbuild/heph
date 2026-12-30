@@ -15,6 +15,10 @@ heph = { path = "../.." }
 # process-wide variable; the field exists only under `test-support`.
 hengine = { package = "engine", path = "../engine", features = ["test-support"] }
 hcore = { package = "core", path = "../core" }
+hplugin = { package = "plugin", path = "../plugin", features = ["in-tree"] }
 anyhow = "1"
+# `output_facts` names a file's content by its digest.
+hex = "0.4"
+sha2 = "0.11"
 # `Workspace::run_drained` polls the request's background work.
 tokio = { version = "1.54.1", features = ["time"] }

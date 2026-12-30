@@ -54,7 +54,12 @@ struct OciPushSpec {
     /// input, so the value cannot change without the key changing too.
     ///
     /// The hashout is heph's content hash of the archive, not the registry
-    /// digest. Naming the image through a `group` gives the group's hashout.
+    /// digest. Naming the image through a `group` gives the hashout of the
+    /// group's image.
+    ///
+    /// `${image_hashout}` needs an image with `"key_on": "output"` in its
+    /// `cache`, the default of most drivers. With `"inputs"`, heph goes by what
+    /// the image is built from and not by its content, and the push fails.
     #[spec(required, rename = "ref")]
     dest: Deferred<String>,
 
@@ -180,11 +185,6 @@ fn render_ref(
         return Ok(resolved.to_string());
     }
     let hashout = hashout()?;
-    anyhow::ensure!(
-        !hashout.is_empty(),
-        "the host sent no hashout for the image, so there is nothing to substitute for \
-         `${{{IMAGE_HASHOUT}}}`: it could not read one, or it predates plugin ABI 0.12"
-    );
     hcore::template::render(resolved, |_| Ok(hashout.clone()))
 }
 
@@ -357,8 +357,17 @@ fn image_hashout(req: &ManagedRunRequest<'_, '_>) -> anyhow::Result<String> {
         }
     }
     let image = image.context("the image dep handed over no file")?;
-    let hashout = image.artifact.content.hashout();
-    hashout.context("read the image's hashout")
+    let image_addr = &image.source_addr;
+    image.hashout()?.with_context(|| {
+        format!(
+            "`ref` of {} uses `${{{IMAGE_HASHOUT}}}`, the hash of the content of the image \
+             {image_addr}. heph can't give it: {image_addr} has `\"key_on\": \"inputs\"` in its \
+             `cache` (written there, or its driver's default), so heph goes by what the image is \
+             built from and would not notice other content. Set `\"key_on\": \"output\"` in the \
+             `cache` of {image_addr}, or write `ref` without `${{{IMAGE_HASHOUT}}}`.",
+            req.request.target.addr
+        )
+    })
 }
 
 /// Whether anything of `input`'s artifact passes its filters.
@@ -376,6 +385,7 @@ mod tests {
     use hcore::hasync::StdCancellationToken;
     use hcore::htvalue::Value;
     use hmodel::htaddr::parse_addr;
+    use hplugin::driver::InputHash;
     use hplugin::driver::targetdef::path::Content;
     use hplugin::provider::TargetSpec;
     use std::collections::HashMap;
@@ -600,13 +610,74 @@ mod tests {
         );
     }
 
+    /// Pushes with `ref` an image that is no image, whose content has the hash
+    /// `hashout` and of which the driver is told `hash`: how that ends.
+    async fn push_told(r#ref: &str, hashout: &str, hash: InputHash) -> String {
+        use super::super::testfake::{Sandbox, run_request};
+        let sandbox = Sandbox::new("app");
+        let config = cfg(&[
+            ("image", Value::String(":img".to_string())),
+            ("ref", Value::String(r#ref.to_string())),
+        ]);
+        let def = parse("//app:push", config).await.target_def;
+        let archive = sandbox.dir.path().join("img.tar");
+        std::fs::write(&archive, "no image").expect("write");
+        let id = "r".to_string();
+        let mut req = run_request(&id, "h", &def, &sandbox, &[(IMAGE_ORIGIN, vec![archive])]);
+        let input = &mut req.inputs[0].input;
+        input.source_addr = parse_addr("//app:img").expect("addr");
+        input.hash = hash;
+        input.artifact.content = Arc::new(hplugin::driver::outputartifact::OutputArtifact {
+            group: String::new(),
+            name: String::new(),
+            r#type: hplugin::driver::outputartifact::Type::Output,
+            content: hplugin::driver::outputartifact::Content::Raw(
+                hplugin::driver::outputartifact::ContentRaw {
+                    data: vec![],
+                    path: "app/img.tar".to_string(),
+                    x: false,
+                },
+            ),
+            hashout: hashout.to_string(),
+        });
+        let pushed = Driver::new().run(req, &StdCancellationToken::new()).await;
+        format!("{:#}", pushed.err().expect("it is no image"))
+    }
+
+    /// The key of the push holds no hash of such an image's content, so a tag
+    /// made of it would be another one under the same key: refused before the
+    /// image is even read, in-process and as a plugin is told of it.
+    #[tokio::test]
+    async fn an_image_keyed_on_its_inputs_has_no_hashout_to_push_with() {
+        let message = "substitute oci_push `ref`: `ref` of //app:push uses `${image_hashout}`, \
+            the hash of the content of the image //app:img. heph can't give it: //app:img has \
+            `\"key_on\": \"inputs\"` in its `cache` (written there, or its driver's default), so \
+            heph goes by what the image is built from and would not notice other content. Set \
+            `\"key_on\": \"output\"` in the `cache` of //app:img, or write `ref` without \
+            `${image_hashout}`.";
+        for hash in [
+            InputHash::KeyedOnInputs("hashin:1".into()),
+            InputHash::NotSent,
+        ] {
+            let used = push_told("reg.io/app:v1-${image_hashout}", "abc", hash.clone()).await;
+            assert_eq!(used, message);
+            // One that doesn't use it gets as far as the image.
+            let literal = push_told("reg.io/app:1", "abc", hash).await;
+            assert!(literal.starts_with("read the image to push"), "{literal}");
+        }
+        let known = push_told("reg.io/app:${image_hashout}", "abc", InputHash::OfContent).await;
+        assert!(known.starts_with("read the image to push"), "{known}");
+    }
+
     /// `app:v1-${image_hashout}` with an empty hashout is `app:v1-`, a valid tag:
     /// a push to the wrong place rather than an error.
-    #[test]
-    fn render_ref_refuses_an_empty_hashout() {
-        let raw = "reg.io/app:v1-${image_hashout}";
-        let err = render_ref(raw, raw, hashout("")).expect_err("empty");
-        assert!(format!("{err:#}").contains("no hashout"), "{err:#}");
+    #[tokio::test]
+    async fn a_push_refuses_an_empty_hashout() {
+        let unknown = push_told("reg.io/app:v1-${image_hashout}", "", InputHash::OfContent);
+        assert_eq!(
+            unknown.await,
+            "substitute oci_push `ref`: the hash of the content of //app:img is not known"
+        );
     }
 
     /// An `image` that hands over several artifacts, one of them holding the

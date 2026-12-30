@@ -41,7 +41,12 @@ fn without_unset(mut config: HashMap<String, Value>) -> HashMap<String, Value> {
             Value::String(s) => s.is_empty(),
             Value::List(l) => l.is_empty(),
             Value::Map(m) => m.is_empty(),
-            Value::Bool(_) | Value::Int(_) | Value::Uint(_) | Value::Float(_) => false,
+            // A template holds a reference, so it is never empty.
+            Value::Bool(_)
+            | Value::Int(_)
+            | Value::Uint(_)
+            | Value::Float(_)
+            | Value::Template(_) => false,
         };
         !(empty && (option == "resources" || MOVED_OPTIONS.contains(&option.as_str())))
     });

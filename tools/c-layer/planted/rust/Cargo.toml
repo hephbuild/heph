@@ -1,0 +1,9 @@
+# Errors the Rust passes of `../../run.sh` must catch before they count. A
+# workspace of its own, so that no build or test of heph ever takes it in.
+[package]
+name = "planted"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]

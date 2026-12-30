@@ -11,6 +11,9 @@ use anyhow::Context as _;
 use super::{ComponentKind, HostedSource, PluginHost, RequiresShapeError};
 use crate::engine::engine::{PluginInit, PluginParts};
 
+#[cfg(feature = "plugin-protocol")]
+mod protocol_load;
+
 /// The engine's `core.native` host. Stateless: everything a load needs is in
 /// the [`PluginInit`] it is handed.
 #[derive(Debug, Default)]
@@ -94,6 +97,10 @@ impl PluginHost for NativeHost {
                 entry.path.as_str()
             )
         })?;
+        #[cfg(feature = "plugin-protocol")]
+        if let Some(parts) = protocol_load::load(init, &library, &source)? {
+            return Ok(parts);
+        }
         Ok(load_library(init, &library, source.options, Some(source.assets))?.0)
     }
 }
@@ -117,10 +124,11 @@ fn load_library(
         credential_decl,
         sources,
         cache_backends,
+        hold,
         abi,
     } = hplugin_stabby::load_stable::load(
         library,
-        &hplugin_abi::convert::CreateConfig::new(
+        &hplugin_abi::convert_stabby::CreateConfig::new(
             init.root.clone(),
             init.home.to_path_buf(),
             init.name.clone(),
@@ -147,6 +155,7 @@ fn load_library(
         // Each behind the host wrapper; dispatched by scheme exactly as a
         // builtin's.
         cache_backends,
+        holds: hold.into_iter().map(|h| h as Arc<_>).collect(),
         ..Default::default()
     };
     for (_local, drv) in drivers {

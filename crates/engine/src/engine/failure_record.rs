@@ -27,8 +27,8 @@ use hplugin::diagnostic::{
     Diagnostic, Stage, StageFrame, diagnostic_causes_bounded, find_diagnostic, member_cause,
 };
 use hplugin::error::{
-    Culprit, FailureLog, FrozenCheckError, MissingDep, ProcessFailed, RemoteProcessFailed,
-    RevisionChangedError, TargetFailure, is_after_exit_frame,
+    Culprit, Exit, FailureLog, FrozenCheckError, MissingDep, ProcessFailed, RemoteProcessFailed,
+    RevisionChangedError, RunExit, TargetFailure, is_after_exit_frame,
 };
 use std::borrow::Cow;
 use std::fmt;
@@ -537,14 +537,25 @@ fn client_unreachable_data(refused: &ClientUnreachable) -> ClientUnreachableData
     }
 }
 
-/// How `e`'s process ended, when `e` is a process that failed: its exit
-/// (local or remote) and its timeout. Both `None` for any other failure.
-/// What makes a record [`FailedIn::Exec`].
-fn exec_facts(e: &anyhow::Error) -> (Option<ExitData>, Option<hcore::events::TimedOutData>) {
+/// The exit of `e`'s process, local or remote, and the local failure, whose
+/// words are all there is where it knows no exit. What the run itself said
+/// ([`RunExit`]) goes before both.
+pub(crate) fn exit_of(e: &anyhow::Error) -> (Option<Exit>, Option<&ProcessFailed>) {
+    if let Some(RunExit(said)) = downcast_chain_ref(e) {
+        return (*said, None);
+    }
     let local = downcast_chain_ref::<ProcessFailed>(e);
     let exit = local
         .and_then(|p| p.exit)
         .or_else(|| downcast_chain_ref::<RemoteProcessFailed>(e).map(|r| r.exit));
+    (exit, local)
+}
+
+/// How `e`'s process ended, when `e` is a process that failed: its exit
+/// (local or remote) and its timeout. Both `None` for any other failure.
+/// What makes a record [`FailedIn::Exec`].
+fn exec_facts(e: &anyhow::Error) -> (Option<ExitData>, Option<hcore::events::TimedOutData>) {
+    let (exit, local) = exit_of(e);
     let exit = match (exit, local) {
         (Some(x), _) => Some(ExitData {
             code: match x {
@@ -773,6 +784,8 @@ fn scrubbed(mut rec: FailureRecord, clean: &impl Fn(&str) -> String) -> FailureR
         // Addresses, file names, typed outcomes and times (R-D12): the
         // timer's events carry no material.
         credential_refresh: _,
+        // Nothing sets it yet.
+        plugin_feature_absent: _,
         left_behind,
         diagnostic,
         causes,
@@ -1626,6 +1639,30 @@ mod tests {
         let exit = rec.exit.expect("exit");
         assert_eq!((exit.code, exit.signal), (None, Some(9)));
         assert_eq!(exit.status, Exit::Signal(9).to_string());
+        assert_eq!(rec.failed_in, FailedIn::Exec);
+    }
+
+    /// An exit in the chain is that of another program where the run said so:
+    /// it is told in the message, and is no exit of the target's.
+    #[test]
+    fn a_record_has_the_exit_that_the_run_said() {
+        let of_git = || {
+            let failed = ProcessFailed::new("exit status: 3", Some(Exit::Code(3)));
+            anyhow::Error::new(failed).context("asking git")
+        };
+        let e = hplugin::error::with_run_exit(of_git(), None).context(FailureSlot::default());
+        let rec = of(&e);
+        assert_eq!(rec.exit, None);
+        assert_ne!(rec.failed_in, FailedIn::Exec);
+        assert_eq!(
+            rec.diagnostic.message,
+            "asking git: process exited with status 3"
+        );
+
+        let said = Diagnostic::new(Stage::Run, "go vet found 2 issues");
+        let e = hplugin::error::with_run_exit(said.into(), Some(Exit::Code(4)));
+        let rec = of(&e.context(FailureSlot::default()));
+        assert_eq!(rec.exit.and_then(|x| x.code), Some(4));
         assert_eq!(rec.failed_in, FailedIn::Exec);
     }
 

@@ -387,6 +387,8 @@ fn main() -> ExitCode {
         hexecrunner::foreground::reraise(sig);
     }
 
+    // The exit handlers run after `main`, and a plugin's may hang.
+    commands::bootstrap::end_at_a_signal(code);
     result
 }
 

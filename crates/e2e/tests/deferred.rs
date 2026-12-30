@@ -1110,7 +1110,12 @@ async fn a_reference_in_an_env_name_is_rejected() -> anyhow::Result<()> {
             &format!("a reference in a `{field}` name must be rejected"),
         );
         let msg = format!("{err:#}");
-        assert!(msg.contains("deferred value reference"), "{field}: {msg}");
+        assert!(
+            msg.contains(&format!(
+                "//app:a: `{field}` has a reference in a key, `${{read://infra:v}}`"
+            )),
+            "{field}: {msg}"
+        );
     }
     Ok(())
 }

@@ -23,6 +23,7 @@
 //! a file under an aggregated directory is not declared by its `main.rs`.
 
 mod build_fmt_cli;
+mod c_layer_gate;
 mod cache_tier_gate;
 mod ci_failure_output;
 mod ci_gate;
@@ -41,6 +42,7 @@ mod family_cli;
 mod feature_unification;
 mod gc_cli;
 mod gen_script;
+mod hello_gate;
 mod incomplete_cli;
 mod inspect_file_cli;
 mod install_release_plugins;
@@ -53,9 +55,14 @@ mod load_stable_gate;
 mod log_cmd;
 mod lsp_lifecycle;
 mod missing_target_cli;
+mod number_free_core_gate;
 mod origin_id_gate;
+mod pattern_table;
+mod patterns;
 mod plugin_agnostic_gate;
 mod plugin_host_gate;
+mod plugin_library_gate;
+mod plugin_log_table_gate;
 mod pluginmanifest_contract;
 mod prepare_cli;
 mod resources_gate;

@@ -1379,12 +1379,15 @@ async fn an_id_token_without_exp_is_a_snapshot_and_says_so() -> anyhow::Result<(
         .await?;
     let def = hbuiltins::plugincredential::parse_declaration(&spec)?;
     let source = def.sources.get(held.source_index).expect("the source");
-    let plan = ws.engine.predict_refresh(
-        &addr,
-        def.presentation_for(source)?,
-        &held.material,
-        held.acquired_at,
-    )?;
+    let plan = ws
+        .engine
+        .predict_refresh(
+            &addr,
+            def.presentation_for(source)?,
+            &held.material,
+            held.acquired_at,
+        )
+        .await?;
     assert_eq!(
         (plan.mode, plan.reason),
         (

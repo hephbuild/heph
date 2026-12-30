@@ -1,0 +1,20 @@
+[package]
+name = "protogen"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lints]
+workspace = true
+
+# No crate of heph: `gen` builds this one to write code that they are made of, so a fresh clone, or a
+# tree whose generated code does not compile, could never get it. `tests/generated.rs` holds that.
+[dependencies]
+anyhow = "1.0.104"
+buffa = { workspace = true }
+# Released together with `buffa`, whose pin says why it is exact. `json` reads a feature's default reply.
+buffa-descriptor = { version = "=0.9.2", features = ["json", "reflect"] }
+# What `protoc-gen-buffa` runs, as a library: the binary has no option for sorted maps.
+buffa-codegen = "=0.9.2"
+sha2 = "0.11"
+tempfile = "3"

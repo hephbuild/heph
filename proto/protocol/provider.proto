@@ -1,0 +1,218 @@
+edition = "2024";
+
+// A provider: which targets there are, and what they are. heph asks it package by package.
+//
+// In every request here, `request_id` names the request of heph's that the call serves: equal ids,
+// one request. It is opaque. Absent: the call serves none.
+package heph.protocol;
+
+import "protocol/common.proto";
+import "protocol/options.proto";
+import "protocol/spec.proto";
+
+service Provider {
+  option (heph.object) = {
+    name: "provider"
+    exported_by: PLUGIN
+    kind: "provider"
+    component: true
+  };
+
+  // The targets of one package, first page. Like `list_packages` and `get`, heph calls it only as often
+  // as it needs to: not again, or not at all, for what it knows already.
+  rpc List(ListRequest) returns (ListReply) {
+    option (heph.op) = {
+      id: 3
+      kind: START
+      feature: "provider"
+    };
+  }
+  // The packages that have targets, first page. heph may not ask when it knows them already.
+  rpc ListPackages(ListPackagesRequest) returns (ListPackagesReply) {
+    option (heph.op) = {
+      id: 5
+      kind: START
+      feature: "provider"
+    };
+  }
+  // What one target is. heph may not ask when it knows the answer already, so nothing else may depend
+  // on this call having been made.
+  rpc Get(GetRequest) returns (GetReply) {
+    option (heph.op) = {
+      id: 7
+      kind: START
+      feature: "provider"
+    };
+  }
+  // The states that one package declares.
+  rpc Probe(ProviderProbeRequest) returns (ProviderProbeReply) {
+    option (heph.op) = {
+      id: 8
+      kind: START
+      feature: "provider"
+    };
+  }
+}
+
+// The rest of a `provider.list`. heph asks for one page at a time and for none after the last one or
+// a failure. It may release the object at any time, and then wants no more.
+service TargetPages {
+  option (heph.object) = {
+    name: "target_pages"
+    exported_by: PLUGIN
+    kind: "provider"
+  };
+
+  rpc Next(TargetPagesNextRequest) returns (TargetPagesNextReply) {
+    option (heph.op) = {
+      id: 4
+      kind: START
+      feature: "provider"
+    };
+  }
+}
+
+// The rest of a `provider.list_packages`, as `target_pages` is of `provider.list`.
+service PackagePages {
+  option (heph.object) = {
+    name: "package_pages"
+    exported_by: PLUGIN
+    kind: "provider"
+  };
+
+  rpc Next(PackagePagesNextRequest) returns (PackagePagesNextReply) {
+    option (heph.op) = {
+      id: 6
+      kind: START
+      feature: "provider"
+    };
+  }
+}
+
+// What a provider says about itself in `create`'s reply.
+message ProviderDecl {
+  // The arguments of a `provider_state(…)` for this provider, for the editor. heph does not check a
+  // state against it. Absent: the provider does not say.
+  Schema state_schema = 1;
+  // The address args that tell this provider's own targets apart (`v` in `//p:lib@v=linux`). heph
+  // refuses an address of one of its targets with any other arg, unless the target has it as a param
+  // or in `TargetMeta.listed_args`.
+  repeated string address_args = 2;
+}
+
+message ListRequest {
+  // To ask heph back while listing. `executor.query` fails on this one: list runs inside a query.
+  uint32 executor = 1 [(heph.ref) = "executor"];
+  string request_id = 2;
+  // The package to list: its own targets only, not those below it.
+  string package = 3;
+  // The states of this package, then of each package above it, up to the root. Those of every
+  // provider: `State.provider` says whose.
+  repeated State states = 4;
+}
+
+// The targets come in an order that is the same each time: it reaches the defs of targets that
+// depend on a query. A page has 1024 at most, and may have none.
+message ListReply {
+  repeated ListedTarget targets = 1;
+  // Where the next page is. Absent: this was the only one. `ListRequest.executor` may be used until
+  // heph releases this object.
+  uint32 pages = 2 [(heph.ref) = "target_pages"];
+}
+
+message TargetPagesNextRequest {}
+
+message TargetPagesNextReply {
+  // As in `ListReply`, whose order goes on here.
+  repeated ListedTarget targets = 1;
+  // Whether the list ends with this page.
+  bool last = 2;
+}
+
+message ListedTarget {
+  Addr addr = 1;
+  // Absent: nothing is known, as when every fact is absent.
+  ListedFacts facts = 2;
+}
+
+// What the provider can say of a target without a `provider.get`. A fact that is there has to be
+// exactly what `provider.get`, and the driver's def, will say for the states of this request: heph
+// leaves a target out of a query on its word, and only `heph validate` checks it. A provider that
+// does not know leaves the fact out, and heph asks.
+message ListedFacts {
+  // The spec's labels, all of them. Absent: not known.
+  StringSet labels = 1;
+  // The spec's driver. Never empty. Absent, or longer than 256 bytes: not known.
+  string driver = 2;
+  // Whether an output of the def is written back into the source tree. Absent: not known.
+  bool has_codegen = 3;
+  // Paths or patterns that together match every file the target's `attach` can match, made as
+  // `AttachEntry.files`. The empty set: it has no `attach`. Absent: not known.
+  StringSet attach_hint = 4;
+  // Whether it has a param without a default. Absent: not known.
+  bool family = 5;
+}
+
+// A list of its own, where an empty one is not an absent one.
+message StringSet {
+  // In any order.
+  repeated string values = 1;
+}
+
+message ListPackagesRequest {
+  string request_id = 1;
+  // Only packages that are this one or below it. Empty: all.
+  string prefix = 2;
+}
+
+// In any order: heph sorts them. A page has 1024 at most, and may have none.
+message ListPackagesReply {
+  repeated string packages = 1;
+  // Where the next page is. Absent: this was the only one.
+  uint32 pages = 2 [(heph.ref) = "package_pages"];
+}
+
+message PackagePagesNextRequest {}
+
+message PackagePagesNextReply {
+  repeated string packages = 1;
+  // Whether the list ends with this page.
+  bool last = 2;
+}
+
+message GetRequest {
+  // To ask heph back. For this call only.
+  uint32 executor = 1 [(heph.ref) = "executor"];
+  string request_id = 2;
+  Addr addr = 3;
+  // As `ListRequest.states`, for the address's package.
+  repeated State states = 4;
+}
+
+message GetReply {
+  // This provider has no such target, and heph asks the next one. A target that is there but cannot
+  // be read is an `Error`.
+  message NotFound {}
+
+  oneof outcome {
+    FoundTarget found = 1;
+    NotFound not_found = 2;
+  }
+}
+
+message FoundTarget {
+  TargetSpec spec = 1;
+  // Absent: the target declares none of it.
+  TargetMeta meta = 2;
+}
+
+message ProviderProbeRequest {
+  string request_id = 1;
+  string package = 2;
+}
+
+message ProviderProbeReply {
+  // What the package itself declares, for whichever provider, in the order it declares it. Empty
+  // also where there is no such package.
+  repeated State states = 1;
+}

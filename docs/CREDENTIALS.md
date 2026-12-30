@@ -870,6 +870,26 @@ new file is written beside the old one and renamed over it, so a reader sees
 the old bytes or the new ones, never a partial file. The rewrite reaches
 nothing hashed: not the def, not `hashin`, not a stored artifact.
 
+**A slow presenter.** A rewrite asks its presenters for the new files while it
+holds no lock on the run's files, and takes that lock only to write them. So
+a presenter that waits holds up neither the rewrite of another credential of
+the run nor the end of the run:
+- all the presenters of one rewrite together have 30 seconds. Past them the
+  rewrite fails as `render_failed` and the old files stay;
+- a run that ends drops the call and writes nothing more;
+- a rewrite that newer material of the same credential overtook writes
+  nothing;
+- a document several credentials share (a netrc, a cloud CLI's config) is
+  merged again when another credential's part of it changed meanwhile, up to
+  16 times. Past them the rewrite fails as `write_failed`, and is tried again
+  after the floor.
+
+One limit stays. A presenter that waits holds one slot of the process's pool
+for blocking work for up to those 30 seconds. The pool has twice as many slots
+as the machine has cores and every run shares it, so many slow presenters at
+once can still delay other runs. A second refresh of the same credential in
+the same run waits for the first one's rewrite too.
+
 A source that names credentials of its own is the heavier path. Like the
 simple one it re-runs the resolution the run's first fetch kept, and reads
 no declaration: a refresh never switches a running target to a declaration
@@ -1348,6 +1368,28 @@ source's config: `CredentialSource::yields(config, kinds)` at parse, and
 `SourceContext::kinds()` while probing and acquiring. None of it reaches the
 source's resolution key, and a kind no configured plugin declares is refused
 by name.
+
+**A call may wait.** Inside heph every call to a source or a presenter is
+asynchronous, except reading its name and its declaration and asking a source
+for its `SignIn` handle. For each of them:
+
+- a cancelled run stops waiting, and the call is dropped with the wait, which
+  stops a command it started through the host. The run starts no other call. A
+  source's acquire that other runs wait on too is dropped only when the last
+  of them has stopped waiting;
+- a panic fails that call alone: the error names the component
+  (``credential source `acme.sso` panicked``) and repeats nothing of the
+  panic's text. A probe's is a skip, as any error of a probe is;
+- a source's sign-in (`SignIn::decl`) is asked once per component and config,
+  however many runs and declarations need it. Only an answer is kept: after
+  an error, or a cancel of the run that asked, the next one asks again.
+
+Only three kinds of call have a deadline. A probe and the question `heph auth
+status` puts to a source that signs in itself have 30 seconds. An acquire has
+the source's own `timeout` and 10 seconds more, or five minutes for a source
+that runs no command. The presenters asked to rewrite a run's files ahead of
+their expiry (see "A slow presenter") have 30 seconds for the whole rewrite.
+Any other call is waited for until it answers or the run is cancelled.
 
 **Presenters.** Each wire format belongs to the plugin that owns the format:
 
@@ -2221,6 +2263,20 @@ caches:
 `credential` is the absolute address of an `auth.credential` target; a
 malformed address fails config load, like a bad `uri`. A profile can set or
 change it like any other cache field.
+
+Don't write a login into the `uri`: `https://user:password@host/…` signs no
+request. heph leaves the user part, the query and the fragment out of
+whatever it prints about a cache (errors, logs, `heph tool cache
+measure-latency`), but not the path, so a token in the path is shown. Use a
+credential.
+
+The same goes for the user part and the fragment of a cloud cache's endpoint
+(`endpoint:`, `HEPH_S3_ENDPOINT`, `HEPH_GCS_BASE_URL`, `HEPH_AZURE_ENDPOINT`):
+neither is sent. Its query is sent, as it was written, with each request that
+has no query of its own: reads, probes and small writes, but no listing and no
+part of a large upload. So a SAS in `HEPH_AZURE_ENDPOINT` signs reads. heph
+shows the query as `…` in errors, also where the store's answer quotes it.
+<!-- tested: crates/plugin-azure/src/tests.rs::an_endpoints_query_is_sent_as_written, crates/plugin-azure/src/tests.rs::no_error_holds_the_query_of_an_endpoint -->
 
 **A cloud cache is signed by its credential or not at all.** A cache on a
 plugin's scheme (`gs://`, `s3://`, the Azure schemes) with no `credential:`
@@ -3107,7 +3163,7 @@ restores reproducibility, not access control.
 
 | Command | Does |
 |---|---|
-| `heph auth status [matcher] [--all]` | one row per declared **root** credential, or per credential with `--all`. A credential is *derived* when any of its sources names another credential: `credentials = [...]` on the source, or a target source naming a credential or a producer target whose dependency closure uses one (any source, not only the one a run would choose, because which source applies is decided per host). The rest are roots. Judged from the declarations: nothing is acquired and no producer is built; a producer whose closure cannot be resolved counts as a root, so a credential is never hidden because it could not be judged. A credential named by its address (`heph auth status //auth:child`) is listed, derived or not. Without `--all`, a line under the table counts the derived credentials left out and names those that are not `ok`: ``3 derived credentials not shown (1 not ok: //auth:child); `--all` lists them``. Exits non-zero unless every row is `ok`, the rows left out included. Runs no source and builds no producer: `ok` means the chosen source's probe passed (its tool is installed, its variable set), and the row says what else is known. `held, expires <at>` when the credential store holds material from that source a run would still be handed (for a source naming other credentials, looked up under the key folding in theirs, each computed from its declaration, as `explain` does); `not checked: the key depends on <addr>, which status does not acquire` when the store holds material for the credential but not under that key, or the key cannot be computed (a parent whose chosen source is a target, a target source); `not checked` otherwise, with one line under the table saying so: a session behind the source that has ended (a CLI whose login lapsed) still reads `ok`, and `heph auth login <addr>` runs the source and signs in again if it has. A credential presented through a plugin the workspace does not configure is `unavailable` whatever its sources say, with the plugin to add. `--json` is an array, one `{addr, state, source, derived, expires_at, material, parents, login, needs_plugin, reason, sign_in}` per listed credential, with the same filter (the line counting the credentials left out goes to stderr); `derived` is always present, `true` on a derived credential (`expires_at`, `material`, `parents`, `login`, `needs_plugin`, `reason` and `sign_in` absent when they do not apply); `material`, on `ok` only, is `held`, `depends_on_parent` or `not_checked`, as the row says (a newer heph may add a value); `parents`, on `depends_on_parent` only, the addresses the key depends on, in declaration order; the exit code is the same, and a walk that left packages unevaluated leaves the array without its `]`. `reason`, on `needs_sign_in`: why the source does not apply, as its probe said. `sign_in`, for a source that signs in itself and whose state is signed in: `{subject, selections, unchosen, session, token_expires, session_expires, refreshable, state, shared_with}`, as the state says now. `subject`, `selections` and `unchosen` are this credential's own: `selections` is `[{id, value, from}]`, each choice answered (declared, else its stored answer, `from` being where that answer came from: one of `declared`, `env`, `stored`, `only`, `prompt`), and `unchosen` the ids of its choices not answered (absent when none). The rest is the state's, shared by every credential naming the same session: `session` what it is; `token_expires` (RFC 3339) its access token's expiry, absent when the source cannot tell; `session_expires` (RFC 3339) when the session ends, absent when the source cannot tell (never the access token's expiry); `refreshable` whether the source's tool can renew the token on use; `state` the state's directory; `shared_with` the other credentials in this listing using the same state, absent when none. `shared_with` is listing-scoped: a narrowed selection, or another checkout, may hold more credentials on the same state, and logging out any of them signs them all out. To group rows that share a sign-in, an agent groups them by `sign_in.state`, the state's identity, not by `shared_with`. |
+| `heph auth status [matcher] [--all]` | one row per declared **root** credential, or per credential with `--all`. A credential is *derived* when any of its sources names another credential: `credentials = [...]` on the source, or a target source naming a credential or a producer target whose dependency closure uses one (any source, not only the one a run would choose, because which source applies is decided per host). The rest are roots. Judged from the declarations: nothing is acquired and no producer is built; a producer whose closure cannot be resolved counts as a root, so a credential is never hidden because it could not be judged. A credential named by its address (`heph auth status //auth:child`) is listed, derived or not. Without `--all`, a line under the table counts the derived credentials left out and names those that are not `ok`: ``3 derived credentials not shown (1 not ok: //auth:child); `--all` lists them``. Exits non-zero unless every row is `ok`, the rows left out included. Runs no source and builds no producer: `ok` means the chosen source's probe passed (its tool is installed, its variable set), and the row says what else is known. `held, expires <at>` when the credential store holds material from that source a run would still be handed (for a source naming other credentials, looked up under the key folding in theirs, each computed from its declaration, as `explain` does); `not checked: the key depends on <addr>, which status does not acquire` when the store holds material for the credential but not under that key, or the key cannot be computed (a parent whose chosen source is a target, a target source); `not checked` otherwise, with one line under the table saying so: a session behind the source that has ended (a CLI whose login lapsed) still reads `ok`, and `heph auth login <addr>` runs the source and signs in again if it has. A credential presented through a plugin the workspace does not configure is `unavailable` whatever its sources say, with the plugin to add. `--json` is an array, one `{addr, state, source, derived, expires_at, material, parents, login, needs_plugin, reason, sign_in}` per listed credential, with the same filter (the line counting the credentials left out goes to stderr); `derived` is always present, `true` on a derived credential (`expires_at`, `material`, `parents`, `login`, `needs_plugin`, `reason` and `sign_in` absent when they do not apply); `material`, on `ok` only, is `held`, `depends_on_parent` or `not_checked`, as the row says (a newer heph may add a value); `parents`, on `depends_on_parent` only, the addresses the key depends on, in declaration order; the exit code is the same, and a walk that left packages unevaluated leaves the array without its `]`. `reason`, on `needs_sign_in`: why the source does not apply, as its probe said. `sign_in`, for a source that signs in itself and whose state is signed in: `{subject, selections, unchosen, session, token_expires, session_expires, refreshable, state, shared_with}`, as the state says now. `subject`, `selections` and `unchosen` are this credential's own: `selections` is `[{id, value, from}]`, each choice answered (declared, else its stored answer, `from` being where that answer came from: one of `declared`, `env`, `stored`, `only`, `prompt`, or `other` when a plugin names an origin this heph has no word for), and `unchosen` the ids of its choices not answered (absent when none). The rest is the state's, shared by every credential naming the same session: `session` what it is; `token_expires` (RFC 3339) its access token's expiry, absent when the source cannot tell; `session_expires` (RFC 3339) when the session ends, absent when the source cannot tell (never the access token's expiry); `refreshable` whether the source's tool can renew the token on use; `state` the state's directory; `shared_with` the other credentials in this listing using the same state, absent when none. `shared_with` is listing-scoped: a narrowed selection, or another checkout, may hold more credentials on the same state, and logging out any of them signs them all out. To group rows that share a sign-in, an agent groups them by `sign_in.state`, the state's identity, not by `shared_with`. |
 | `heph auth explain <addr>` | the whole chain walk: every source, why each was skipped, which won, and under each source the kind check's two sides (`yields …`, `presented by …, which accepts …`). An `exec` source with neither `tools` nor a runner is shown as `exec(<program>) from host PATH`; the `--json` `source` stays the label `status` prints. Refused with the plugin to add when a presentation's plugin is not configured. `--json` is `{addr, sources, caches, refresh, expiry}`: one entry per source in chain order, each with `yields` (the kind, or null), `yields_fields`, `yields_at_acquire` and `presenters` (`[{presenter, accepts, accepts_any}]`), one per remote cache naming the credential (see "Remote caches"), and the refresh-ahead prediction from material already held (absent when nothing holds it; see "Predicting it" under "Refresh ahead"); it exits 0 when nothing applies. |
 | `heph auth login [addr \| --all] [--force \| --rechoose]` | with no address, checks the **root** credentials (as `status` judges them) and signs in to the stale ones; derived credentials are not checked, since signing in to a root usually repairs what is derived from it, and a line says how many were left out (``2 derived credentials not checked; `--all` signs in to them too``). `--all` checks every credential, roots first, so a derived credential is judged after its parents were signed in to. A credential named by its address is signed in to, derived or not; `--all` with an address is a usage error. For each credential checked, runs the login commands of the sources the probe found stale, and of the chosen source when acquiring from it fails or hands back material a run would not be handed (already expired, or inside its skew margin: the run's `CredentialLapsed`, see "Where it enters a run") — a probe only checks that the tool is there, so an expired session behind an installed tool is caught by the acquire, and a CLI that exits 0 with its cached token, expired, by the check. Credentials are taken one at a time, each probed and acquired after the previous one signed in, so credentials sharing one session (an SSO session behind several accounts) sign in once. A sign-in several credentials share runs once per invocation: same argv, same `runner`, same source `env`. A source that signs in itself is signed in through the engine (see "Sources that sign in themselves"), once per state under `--force`, and prints its report. `--force` runs the chosen source's login regardless and forgets the credential's cached material. `--rechoose` (with an address) makes a source's choices again without a new sign-in. Never requires a terminal. `--json` is an array, one `{addr, source, outcome, ran, sign_in, choice_unavailable}` per sign-in in the order they ran: `outcome` is `ran` (the source's commands ran; `ran` lists each argv), `signed_in` (`sign_in` as in `status`), `applies` (re-checked under its lock, another sign-in had landed) or `choice_unavailable` (`choice_unavailable` is `{addr, subject, id, options, var, hint}`: the choice, its options, and the variable that answers it); `[]` when nothing needed signing in to. With the document on stdout, every line for a human and a sign-in command's own stdout go to stderr. Exits 0 when every sign-in succeeded, 1 on a failure or a choice heph could not ask (the list is still closed when every credential was tried), and 130 when cancelled (Ctrl-C at a prompt included). An address that is not a credential is refused, naming the credentials it reaches (see below). |
 | `heph auth logout <addr>... \| --all` | with credentials named: forgets each one's material in both tiers, and what was derived under it, then signs out of the state of each of its sources that signs in itself (each state under its lock; per user, so every checkout; a state shared by several credentials signs them all out, and is removed once). Every other credential and state is left alone. With `--all`: clears the disk tier, then signs out of every source that signs in itself. A bare `logout` is a usage error (exit 2) naming `--all`, and so is naming credentials and `--all` together. An address that is not a credential is refused before anything is forgotten. `--json` is `{cleared, state, credentials}`: the store's directory (emptied with `--all`; with credentials named, the directory their entries were removed from, not an emptied store) and the root of the sign-in states, always present; `credentials`, empty with `--all`, one `{addr, forgotten, derived, signed_out}` per credential named, in order: `forgotten` the number of store entries removed, `derived` one `{addr, forgotten}` per credential derived under it whose entries went with it, `signed_out` one `{source, state, outcome}` per source that signs in itself, `outcome` `signed_out` or `not_signed_in`. |
@@ -3349,7 +3405,11 @@ seam. `PluginComponents` gained `presenters` and `sources`, so
 frozen `invoke(method, bytes)`: the request is the `hplugin::credential` type
 as JSON and the reply an envelope of the JSON answer or a `plugin.v1.Error`
 (`plugin_stabby::credential_wire`), so a later method is a new id, not a layout
-change. A presenter is synchronous and its declaration is read once, at load.
+change. In this plugin interface a call that is asynchronous inside heph is
+still answered in place when it goes to a presenter, or asks a source what it
+yields or how it signs in: the plugin returns the answer from the call itself,
+so a cancel is seen only once it has returned. A presenter's declaration is
+read once, at load.
 A source's probe and acquire get a context the host answers (the workspace
 root, an environment lookup, a program lookup, a command run through the
 host's exec runner), so a cdylib source neither spawns a process nor reads the

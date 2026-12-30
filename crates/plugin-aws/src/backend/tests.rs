@@ -5,6 +5,7 @@ use cache_objstore::{REQUEST_TIMEOUT, SigningSetting, is_auth_chain};
 use hplugin::cache_backend::{BackendFailure, CacheBackend, FailureKind};
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
@@ -649,15 +650,25 @@ async fn counting_http_server(
     status: &'static str,
     body: &'static str,
 ) -> (String, Arc<AtomicUsize>) {
+    let (at, served, _) = recording_http_server(status, body).await;
+    (at, served)
+}
+
+/// [`counting_http_server`], plus the head of each request.
+async fn recording_http_server(
+    status: &'static str,
+    body: &'static str,
+) -> (String, Arc<AtomicUsize>, Arc<Mutex<Vec<String>>>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind");
     let addr = listener.local_addr().expect("local addr");
     let served = Arc::new(AtomicUsize::new(0));
-    let counter = Arc::clone(&served);
+    let heads = Arc::new(Mutex::new(Vec::new()));
+    let (counter, seen) = (Arc::clone(&served), Arc::clone(&heads));
     tokio::spawn(async move {
         while let Ok((mut sock, _)) = listener.accept().await {
-            let counter = Arc::clone(&counter);
+            let (counter, seen) = (Arc::clone(&counter), Arc::clone(&seen));
             tokio::spawn(async move {
                 // Read up to the end of the request head; no request here
                 // carries a body.
@@ -670,6 +681,9 @@ async fn counting_http_server(
                     }
                 }
                 counter.fetch_add(1, Ordering::Relaxed);
+                seen.lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&head).into_owned());
                 let resp = format!(
                     "HTTP/1.1 {status}\r\ncontent-type: application/xml\r\n\
                      content-length: {}\r\nconnection: close\r\n\r\n{body}",
@@ -679,7 +693,7 @@ async fn counting_http_server(
             });
         }
     });
-    (format!("http://{addr}"), served)
+    (format!("http://{addr}"), served, heads)
 }
 
 /// An S3 backend pointed at `endpoint` with static credentials, behind this
@@ -1334,5 +1348,209 @@ async fn a_credentialed_cache_signs_with_exactly_its_credential() {
         for other in ["AMBIENTKEYID", "ENVKEYID", "PROFILEKEYID"] {
             assert!(!auth.contains(other), "{other} signed: {auth}");
         }
+    }
+}
+
+// --- What an error says of the cache's URI ---------------------------------
+
+/// Nothing marked `SECRET` is in `e`, however it is written.
+#[track_caller]
+fn tells_no_secret(e: &anyhow::Error, says: &str) {
+    for text in [format!("{e:#}"), format!("{e:?}")] {
+        assert!(!text.to_ascii_uppercase().contains("SECRET"), "{text}");
+        assert!(text.contains(says), "no `{says}`: {text}");
+    }
+}
+
+/// A cache's URI may hold a password: an error names its scheme and bucket.
+#[test]
+fn no_error_of_an_open_holds_the_uris_user_password_or_query() {
+    const URI: &str = "s3://SECRETu:SECRETp@some-bucket/prefix?key=SECRETq";
+    for (uri, vars, says) in [
+        // Not a URI: none of it is known to be the bucket.
+        (
+            "s3://SECRETu:SECRETp@b:port/p?key=SECRETq",
+            None,
+            "invalid port",
+        ),
+        ("s3://SECRETu:SECRETp@", None, "empty host"),
+        ("//SECRETu:SECRETp@b/p", None, "relative URL"),
+        // No bucket, or not one of this backend's.
+        ("SECRETu:SECRETp@b/p", None, "no bucket"),
+        ("s3:SECRETu:SECRETp@b/p", None, "no bucket"),
+        ("s3:///p?key=SECRETq", None, "no bucket"),
+        ("gs://SECRETu:SECRETp@b/p?key=SECRETq", None, "gs://b"),
+        // A password that starts with a slash is read as the path.
+        ("s3://id:/SECRET//p@b/p", None, "the path of s3://id "),
+        (URI, Some(("HEPH_S3_NOPE", "v")), "HEPH_S3_NOPE"),
+        (
+            URI,
+            Some(("HEPH_S3_ACCESS_KEY_ID", "v")),
+            "HEPH_S3_ACCESS_KEY_ID",
+        ),
+        // The client library's own.
+        (
+            URI,
+            Some(("HEPH_S3_CONDITIONAL_PUT", "v")),
+            "s3://some-bucket",
+        ),
+    ] {
+        let req = OpenRequest {
+            uri: uri.to_owned(),
+            ..request(vars.as_slice())
+        };
+        let e = build(&req, None).err().expect("refused");
+        tells_no_secret(&e, says);
+    }
+}
+
+/// The same once the cache is open: the store holds none of it to tell.
+#[tokio::test]
+async fn no_error_of_a_request_holds_the_uris_user_password_or_query() {
+    let endpoint = canned_http_server("403 Forbidden", s3_error_body!("AccessDenied")).await;
+    let req = OpenRequest {
+        uri: "s3://SECRETu:SECRETp@some-bucket/prefix?key=SECRETq".to_owned(),
+        options: opts(Some(&endpoint), None),
+        ..request(&[])
+    };
+    let backend = build(&req, None).expect("open");
+    assert_eq!(backend.prefix().as_ref(), "prefix");
+    let store = format!("{:?}", backend.store());
+    assert!(store.contains("some-bucket") && !store.contains("SECRET"));
+    let read = backend.read_small("k").await.expect_err("403");
+    let write = backend.write_small("k", b"v").await.expect_err("403");
+    let list = backend.list_names("k").await.expect_err("403");
+    for e in [read, write, list] {
+        tells_no_secret(&e, "some-bucket");
+    }
+}
+
+/// An endpoint may hold a login too, from the config or the environment:
+/// object_store quotes each request's URL in its errors.
+#[tokio::test]
+async fn no_error_holds_the_login_of_an_endpoint() {
+    let at = canned_http_server("403 Forbidden", s3_error_body!("AccessDenied")).await;
+    let login = at.replace("http://", "http://SECRETu:SECRETp@");
+    let vars = |name| [(name, login.as_str()), ("HEPH_S3_ALLOW_HTTP", "true")];
+    for req in [
+        OpenRequest {
+            options: opts(Some(&login), None),
+            ..request(&[])
+        },
+        request(&vars("HEPH_S3_ENDPOINT")),
+        request(&vars("HEPH_S3_AWS_ENDPOINT_URL_S3")),
+    ] {
+        let backend = build(&req, None).expect("open");
+        let store = format!("{:?}", backend.store());
+        let read = backend.read_small("k").await.expect_err("403");
+        let write = backend.write_small("k", b"v").await.expect_err("403");
+        let list = backend.list_names("k").await.expect_err("403");
+        for e in [read, write, list] {
+            tells_no_secret(&e, &at);
+        }
+        assert!(!store.contains("SECRET"), "the store's debug output");
+    }
+
+    // One no request can be sent to is refused, and not quoted either.
+    for (endpoint, says) in [
+        ("http://SECRETu:SECRETp@h:port", "port"),
+        ("SECRETu:SECRETp@h", "host"),
+    ] {
+        let req = OpenRequest {
+            options: opts(Some(endpoint), None),
+            ..request(&[])
+        };
+        tells_no_secret(&build(&req, None).err().expect("refused"), says);
+    }
+}
+
+/// The first line and the `Authorization` of each request `backend` sends to
+/// read, write, probe and list.
+async fn requests_of(backend: &ObjStoreBackend, heads: &Mutex<Vec<String>>) -> Vec<String> {
+    let _refused = backend.read_small("k").await.expect_err("refused");
+    let _refused = backend.write_small("k", b"v").await.expect_err("refused");
+    let _refused = backend.exists("k").await.expect_err("refused");
+    let _refused = backend.list_names("k").await.expect_err("refused");
+    let told = |head: &String| {
+        head.lines()
+            .filter(|l| l.contains(" HTTP/1.1") || l.to_ascii_lowercase().starts_with("auth"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    heads.lock().unwrap().iter().map(told).collect()
+}
+
+/// An endpoint's query reaches the store as it always has: ahead of the
+/// object's path, since the client library appends that to the endpoint's
+/// text. A listing has a query of its own, which replaces it. A user part and
+/// a fragment reach nobody.
+#[tokio::test]
+async fn an_endpoints_query_is_sent_as_written() {
+    let (at, _, heads) =
+        recording_http_server("403 Forbidden", s3_error_body!("AccessDenied")).await;
+    let endpoint = format!(
+        "{}/?token=SECRETsig&to=",
+        at.replace("//", "//SECRETu:SECRETp@")
+    );
+    let req = OpenRequest {
+        options: opts(Some(&endpoint), None),
+        ..request(&[])
+    };
+    let sent = requests_of(&build(&req, None).expect("open"), &heads).await;
+    assert_eq!(
+        sent,
+        [
+            "GET /?token=SECRETsig&to=/some-bucket/prefix/k HTTP/1.1",
+            "PUT /?token=SECRETsig&to=/some-bucket/prefix/k HTTP/1.1",
+            "HEAD /?token=SECRETsig&to=/some-bucket/prefix/k HTTP/1.1",
+            "GET /?list-type=2&prefix=prefix%2Fk%2F HTTP/1.1",
+        ]
+    );
+}
+
+/// The query is sent, and object_store quotes each request's URL, so it is
+/// hidden in the errors of a store that refuses, fails or is not there, and
+/// in the store's debug output. What it stood in stays, and so does the kind.
+#[tokio::test]
+async fn no_error_holds_the_query_of_an_endpoint() {
+    let quoted = "<Error><Code>AccessDenied</Code><Url>/?token=SECRETsig</Url></Error>";
+    for (status, says) in [
+        ("403 Forbidden", "403"),
+        ("500 Internal Server Error", "500"),
+        ("gone", "error sending request"),
+    ] {
+        let at = match status {
+            "gone" => "http://127.0.0.1:1".to_owned(),
+            _ => canned_http_server(status, quoted).await,
+        };
+        let endpoint = format!("{at}/?token=SECRETsig&to=");
+        let vars = [
+            ("HEPH_S3_ENDPOINT", endpoint.as_str()),
+            ("HEPH_S3_ALLOW_HTTP", "true"),
+        ];
+        let once = RetryConfig {
+            max_retries: 0,
+            ..Default::default()
+        };
+        let backend = build_retrying(&request(&vars), None, once).expect("open");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("blob");
+        std::fs::write(&file, b"v").expect("blob");
+        for e in [
+            backend.read_small("k").await.expect_err(status),
+            backend.get_to_file("k", &file).await.expect_err(status),
+            backend.write_small("k", b"v").await.expect_err(status),
+            backend.put_from_file("k", &file).await.expect_err(status),
+            backend.exists("k").await.expect_err(status),
+            backend.list_names("k").await.expect_err(status),
+        ] {
+            tells_no_secret(&e, says);
+            tells_no_secret(&e, &at);
+        }
+        let read = backend.read_small("k").await.expect_err(status);
+        assert_eq!(is_auth(&read), status.starts_with("403"), "{read:#}");
+        tells_no_secret(&read, "/?…/some-bucket/prefix/k");
+        let store = format!("{:?}", backend.store());
+        assert!(!store.contains("SECRET"), "the store's debug output");
     }
 }

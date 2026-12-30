@@ -1,3 +1,5 @@
+//! What a manifest may say and how it is read, and what is refused.
+
 use std::path::{Component, Path, PathBuf};
 
 use serde_json::json;

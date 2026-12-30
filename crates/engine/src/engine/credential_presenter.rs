@@ -7,20 +7,23 @@
 //! registration (D20), and only then writes: files at `0600` into the
 //! credential's presentation directory (or the declaration's `subdir`), helper
 //! shims into the host-owned `bin` directory beside them. Every call into a
-//! presenter runs behind [`guarded`], so a panicking presenter fails one
-//! presentation, naming itself, rather than the process.
+//! presenter runs behind [`guarded_async`] ([`guarded`] for its declaration),
+//! so a panicking presenter fails one presentation, naming itself, rather
+//! than the process.
 //!
 //! Nothing here names a presenter, a wire format or a vendor: the registry is
 //! keyed by component (`<plugin>.<local>`, like drivers), and which presenters
 //! a presentation calls is the declaration's business.
 
 use crate::engine::credential_store::write_private_file;
+use crate::engine::plugin_claims::{Claimant, Origin, ReservedClaim};
 use anyhow::Context as _;
 use hcore::htvalue::signature::ParamType;
 use hplugin::credential::{
     AcceptedField, CheckRequest, Claim, CredentialPresenter, IdTokenProvider, Material,
     MergeRequest, Merged, PluginCredentialDecl, PresentRequest, PresenterDecl, Rendered,
     Reservations, RespondRequest, check_declaration, check_merged, check_presented, guarded,
+    guarded_async,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -53,6 +56,8 @@ impl std::fmt::Debug for RegisteredPresenter {
 pub struct UnknownPresenter {
     /// The component asked for, `<plugin>.<local>`.
     pub component: String,
+    /// Why its plugin is loaded without its presenters, if it is.
+    pub left_out: Option<String>,
 }
 
 impl std::fmt::Display for UnknownPresenter {
@@ -61,7 +66,11 @@ impl std::fmt::Display for UnknownPresenter {
             f,
             "no registered plugin provides the credential presenter `{}`",
             self.component
-        )
+        )?;
+        match &self.left_out {
+            Some(why) => write!(f, ": {why}"),
+            None => Ok(()),
+        }
     }
 }
 
@@ -181,23 +190,27 @@ impl RegisteredPresenter {
 
     /// The material fields one presentation with `config` reads (I14):
     /// guarded `requires`.
-    pub fn requires(&self, config: &serde_json::Value) -> anyhow::Result<Vec<AcceptedField>> {
-        guarded(&self.component, || self.presenter.requires(config))
+    pub async fn requires(&self, config: &serde_json::Value) -> anyhow::Result<Vec<AcceptedField>> {
+        guarded_async(&self.component, || self.presenter.requires(config)).await
     }
 
     /// Check one presenter call of a declaration at parse and return what it
     /// claims of the presenter on a consumer: guarded `check`.
-    pub fn check(&self, req: &CheckRequest) -> anyhow::Result<Vec<Claim>> {
-        guarded(&self.component, || self.presenter.check(req))
+    pub async fn check(&self, req: &CheckRequest) -> anyhow::Result<Vec<Claim>> {
+        guarded_async(&self.component, || self.presenter.check(req)).await
     }
 
     /// Render one credential's presentation without writing anything:
     /// guarded `present`, then [`check_presented`] against `res` (D25, R-D3).
-    /// No IO, so a rewrite can call it under the run's file mutex, and
-    /// qualification can call it with dummy material.
-    pub fn render(&self, res: &Reservations, req: &PresentRequest) -> anyhow::Result<Rendered> {
+    /// The host does no IO in it, so qualification can call it with dummy
+    /// material.
+    pub async fn render(
+        &self,
+        res: &Reservations,
+        req: &PresentRequest,
+    ) -> anyhow::Result<Rendered> {
         let component = self.component.as_str();
-        let rendered: Rendered = guarded(component, || self.presenter.present(req))?;
+        let rendered: Rendered = guarded_async(component, || self.presenter.present(req)).await?;
         check_presented(component, &self.decl, res, &rendered, &req.credential)?;
         Ok(rendered)
     }
@@ -266,23 +279,24 @@ impl RegisteredPresenter {
     /// presenter and write the result into `req.dir`: guarded `merge`, then
     /// [`check_merged`] against `res`, then the files at `0600`. Returns the
     /// environment every contributing credential carries.
-    pub fn merge(
+    pub async fn merge(
         &self,
         res: &Reservations,
         req: &MergeRequest,
     ) -> anyhow::Result<BTreeMap<String, String>> {
-        Ok(self.merge_and_write(res, req)?.env)
+        Ok(self.merge_and_write(res, req).await?.env)
     }
 
     /// [`merge`](Self::merge), returning the merged files' bytes as well as
     /// the environment: what a rewrite compares the next merge against.
-    pub fn merge_and_write(
+    /// Dropped while the presenter merges, it writes nothing.
+    pub async fn merge_and_write(
         &self,
         res: &Reservations,
         req: &MergeRequest,
     ) -> anyhow::Result<Merged> {
         let component = self.component.as_str();
-        let merged = self.merge_render(res, req)?;
+        let merged = self.merge_render(res, req).await?;
         for (name, body) in &merged.files {
             write_private_file(&req.dir.join(name), body)
                 .with_context(|| format!("write `{name}`, merged by `{component}`"))?;
@@ -291,10 +305,14 @@ impl RegisteredPresenter {
     }
 
     /// Merge without writing: guarded `merge`, then [`check_merged`] against
-    /// `res`. No IO.
-    pub fn merge_render(&self, res: &Reservations, req: &MergeRequest) -> anyhow::Result<Merged> {
+    /// `res`. The host does no IO in it.
+    pub async fn merge_render(
+        &self,
+        res: &Reservations,
+        req: &MergeRequest,
+    ) -> anyhow::Result<Merged> {
         let component = self.component.as_str();
-        let merged: Merged = guarded(component, || self.presenter.merge(req))?;
+        let merged: Merged = guarded_async(component, || self.presenter.merge(req)).await?;
         check_merged(component, &self.decl, res, &merged)?;
         Ok(merged)
     }
@@ -304,12 +322,12 @@ impl RegisteredPresenter {
     /// file qualifies when its bytes differ between the two, the sections
     /// when they differ; with `env`, an environment variable when its values
     /// differ. A dummy render that fails qualifies everything the real
-    /// render (`rendered`) produced. No IO.
+    /// render (`rendered`) produced. The host does no IO in it.
     ///
     /// Renders nothing when there is nothing to compare: a call that
     /// rendered no file and no section, and whose environment is not asked
     /// for (an env-only presentation, the common case).
-    pub fn qualify(
+    pub async fn qualify(
         &self,
         res: &Reservations,
         req: &PresentRequest,
@@ -321,19 +339,17 @@ impl RegisteredPresenter {
         if !env && rendered.files.is_empty() && rendered.sections.is_empty() {
             return Qualified::default();
         }
-        let render_with = |m: &Material| {
+        let render_with = async |m: &Material| {
             #[cfg(test)]
             DUMMY_RENDERS.with(|n| n.set(n.get() + 1));
-            self.render(
-                res,
-                &PresentRequest {
-                    material: m.clone(),
-                    ..req.clone()
-                },
-            )
+            let req = PresentRequest {
+                material: m.clone(),
+                ..req.clone()
+            };
+            self.render(res, &req).await
         };
         let [a, b] = dummies;
-        match (render_with(a), render_with(b)) {
+        match (render_with(a).await, render_with(b).await) {
             (Ok(a), Ok(b)) => Qualified {
                 files: rendered
                     .files
@@ -368,18 +384,18 @@ impl RegisteredPresenter {
     /// Answer one helper request: guarded `respond`, refused up front for a
     /// presenter whose declaration answers none. The bytes are the calling
     /// tool's stdout, passed through untouched.
-    pub fn respond(&self, req: &RespondRequest) -> anyhow::Result<Vec<u8>> {
+    pub async fn respond(&self, req: &RespondRequest) -> anyhow::Result<Vec<u8>> {
         let component = self.component.as_str();
         if !self.decl.responds {
             anyhow::bail!("presenter `{component}` answers no helper request");
         }
-        guarded(component, || self.presenter.respond(req))
+        guarded_async(component, || self.presenter.respond(req)).await
     }
 
     /// Judge one request to its listener before any material is fetched for
     /// it: guarded `admit`, refused up front for a presenter whose
     /// declaration has no listener.
-    pub fn admit(
+    pub async fn admit(
         &self,
         req: &hplugin::credential::ServeRequest,
     ) -> anyhow::Result<hplugin::credential::Admission> {
@@ -387,13 +403,13 @@ impl RegisteredPresenter {
         if self.decl.listener.is_none() {
             anyhow::bail!("presenter `{component}` serves no listener");
         }
-        guarded(component, || self.presenter.admit(req))
+        guarded_async(component, || self.presenter.admit(req)).await
     }
 
     /// Answer one request to its listener that `admit` admitted: guarded
     /// `serve`, refused up front for a presenter whose declaration has no
     /// listener.
-    pub fn serve(
+    pub async fn serve(
         &self,
         req: &hplugin::credential::ServeRequest,
     ) -> anyhow::Result<hplugin::credential::ServeResponse> {
@@ -401,16 +417,18 @@ impl RegisteredPresenter {
         if self.decl.listener.is_none() {
             anyhow::bail!("presenter `{component}` serves no listener");
         }
-        guarded(component, || self.presenter.serve(req))
+        guarded_async(component, || self.presenter.serve(req)).await
     }
 }
 
 /// Every presenter the registered plugins provide, by component, and the
 /// reservations their declarations make together.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct PresenterRegistry {
     by_name: HashMap<String, Arc<RegisteredPresenter>>,
     res: Reservations,
+    /// Plugin → why it is loaded without its presenters.
+    left_out: HashMap<String, String>,
 }
 
 /// One plugin's presenters, named and checked, and the reservations the
@@ -455,13 +473,19 @@ impl PresenterRegistry {
     /// outcome does not depend on the order plugins register in. `decl` is
     /// what the plugin declares as a whole, presenters or not
     /// ([`PluginCredentialDecl`]): its CI detectors join the reservations.
-    pub(crate) fn prepare(
+    ///
+    /// A loaded plugin is refused for a variable, a file name or a material kind
+    /// that is heph's ([`ReservedClaim`]), and builtins and loaded plugins are each checked
+    /// among themselves: where the two clash, the loaded plugin's claim holds.
+    pub(crate) fn prepare<'a>(
         &self,
-        plugin: &str,
+        by: impl Into<Claimant<'a>>,
         presenters: Vec<Arc<dyn CredentialPresenter>>,
         decl: PluginCredentialDecl,
         resolve: impl Fn(&str) -> anyhow::Result<String>,
     ) -> anyhow::Result<PreparedPresenters> {
+        let by = by.into();
+        let plugin = by.plugin;
         // Most plugins have none: nothing to name, reserve or re-check.
         if presenters.is_empty() && decl.ci_detectors.is_empty() {
             return Ok(PreparedPresenters {
@@ -482,7 +506,11 @@ impl PresenterRegistry {
                 );
             }
             let decl = guarded(&component, || Ok(presenter.declaration()))?;
-            res.add(&component, &decl)?;
+            ReservedClaim::check_presenter(by, &component, &decl)?;
+            match by.origin {
+                Origin::Builtin => res.add_own(&component, &decl)?,
+                Origin::Loaded => res.add(&component, &decl)?,
+            }
             out.push(RegisteredPresenter {
                 component,
                 presenter,
@@ -542,7 +570,16 @@ impl PresenterRegistry {
     pub fn get(&self, component: &str) -> Result<&Arc<RegisteredPresenter>, UnknownPresenter> {
         self.by_name.get(component).ok_or_else(|| UnknownPresenter {
             component: component.to_string(),
+            left_out: self
+                .left_out
+                .get(crate::engine::engine::plugin_of(component))
+                .cloned(),
         })
+    }
+
+    /// `plugin` is loaded without its presenters, for the reason `why`.
+    pub(crate) fn leave_out(&mut self, plugin: &str, why: String) {
+        self.left_out.insert(plugin.to_owned(), why);
     }
 
     /// Every registered component, sorted.
@@ -552,8 +589,8 @@ impl PresenterRegistry {
         out
     }
 
-    /// Test convenience: a registry holding these plugins' presenters, named
-    /// as the engine would name them.
+    /// Test convenience: a registry holding these builtin plugins' presenters,
+    /// named as the engine would name them.
     #[cfg(test)]
     pub(crate) fn with_plugins<'p>(
         plugins: impl IntoIterator<Item = (&'p str, Vec<Arc<dyn CredentialPresenter>>)>,
@@ -561,7 +598,7 @@ impl PresenterRegistry {
         let mut r = Self::default();
         for (plugin, presenters) in plugins {
             let prepared = r.prepare(
-                plugin,
+                Claimant::builtin(plugin),
                 presenters,
                 PluginCredentialDecl::default(),
                 |local| Ok(crate::engine::engine::component_name(plugin, local)),
@@ -608,12 +645,13 @@ fn make_executable(path: &Path) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hplugin::credential::CiDetector;
     use hplugin::credential::source::MaterialKindDecl;
+    use hplugin::credential::{CiDetector, EnvName};
 
     /// A presenter that only declares.
     struct Declares(PresenterDecl);
 
+    #[async_trait::async_trait]
     impl CredentialPresenter for Declares {
         fn name(&self) -> &str {
             "p"
@@ -623,24 +661,241 @@ mod tests {
             self.0.clone()
         }
 
-        fn present(&self, _: &PresentRequest) -> anyhow::Result<Rendered> {
+        async fn present(&self, _: &PresentRequest) -> anyhow::Result<Rendered> {
             Ok(Rendered::default())
         }
     }
 
-    fn register(
+    fn register<'a>(
         reg: &mut PresenterRegistry,
-        plugin: &str,
+        by: impl Into<Claimant<'a>>,
         decl: &PresenterDecl,
     ) -> anyhow::Result<()> {
+        let by = by.into();
         let prepared = reg.prepare(
-            plugin,
+            by,
             vec![Arc::new(Declares(decl.clone()))],
             PluginCredentialDecl::default(),
-            |local| Ok(crate::engine::engine::component_name(plugin, local)),
+            |local| Ok(crate::engine::engine::component_name(by.plugin, local)),
         )?;
         reg.insert(prepared);
         Ok(())
+    }
+
+    fn strings(names: &[&str]) -> Vec<String> {
+        names.iter().map(|name| (*name).to_owned()).collect()
+    }
+
+    fn sets(name: &str) -> PresenterDecl {
+        PresenterDecl {
+            env: vec![EnvName::Exact(name.to_owned())],
+            ..PresenterDecl::default()
+        }
+    }
+
+    fn owns_variables(prefix: &str) -> PresenterDecl {
+        PresenterDecl {
+            env_prefixes: strings(&[prefix]),
+            ..PresenterDecl::default()
+        }
+    }
+
+    /// Every `HEPH_*` variable is heph's, so a later heph can use any of them:
+    /// a loaded plugin that claims one is refused, and a builtin is not.
+    #[test]
+    fn a_loaded_plugin_may_not_claim_a_variable_of_hephs() {
+        let mut reg = PresenterRegistry::default();
+        for (decl, claimed) in [
+            (sets("HEPH_TOKEN"), "HEPH_TOKEN"),
+            (owns_variables("HEPH_X_"), "HEPH_X_*"),
+            // It covers them all.
+            (owns_variables("HE"), "HE*"),
+        ] {
+            let err = register(&mut reg, "x", &decl).expect_err(claimed);
+            assert_eq!(
+                err.to_string(),
+                format!(
+                    "plugin \"x\" cannot be loaded: its credential presenter `x.p` claims the \
+                     variable `{claimed}`, and every variable that begins with `HEPH_` is heph's \
+                     own. Use a release of \"x\" that claims another name, or remove the plugin \
+                     from `plugins:` in `.hephconfig`"
+                )
+            );
+            let mut own = PresenterRegistry::default();
+            register(&mut own, Claimant::builtin("x"), &decl).expect("heph's own");
+        }
+        for near in ["HEPH", "HEPHX_TOKEN", "heph_token", "X_HEPH_TOKEN"] {
+            let mut reg = PresenterRegistry::default();
+            register(&mut reg, "x", &sets(near)).expect(near);
+        }
+    }
+
+    /// The names that heph's builtins had from the start are refused as well, in
+    /// every place that takes a name, and a builtin has them.
+    #[test]
+    fn a_loaded_plugin_may_not_claim_a_name_its_builtins_have() {
+        let none = PresenterDecl::default;
+        let netrc = || strings(&["netrc"]);
+        let kind = |name: &str| PresenterDecl {
+            kinds: vec![MaterialKindDecl::new(name, &["a"], &[])],
+            ..none()
+        };
+        let cases = [
+            (
+                PresenterDecl {
+                    owned_names: strings(&["NetRC"]),
+                    ..none()
+                },
+                "file name `NetRC`",
+            ),
+            (
+                PresenterDecl {
+                    files: netrc(),
+                    ..none()
+                },
+                "file name `netrc`",
+            ),
+            (
+                PresenterDecl {
+                    merged_files: netrc(),
+                    ..none()
+                },
+                "file name `netrc`",
+            ),
+            (
+                PresenterDecl {
+                    shims: netrc(),
+                    ..none()
+                },
+                "file name `netrc`",
+            ),
+            (
+                PresenterDecl {
+                    credential_shims: netrc(),
+                    ..none()
+                },
+                "file name `netrc`",
+            ),
+            (
+                PresenterDecl {
+                    subdir: Some("netrc".to_owned()),
+                    ..none()
+                },
+                "file name `netrc`",
+            ),
+            (kind("bearer"), "material kind `bearer`"),
+            (kind("id_token"), "material kind `id_token`"),
+            (kind("basic"), "material kind `basic`"),
+            (kind("files"), "material kind `files`"),
+        ];
+        for (decl, claimed) in cases {
+            let mut reg = PresenterRegistry::default();
+            let err = register(&mut reg, "x", &decl).expect_err(claimed);
+            assert_eq!(
+                err.to_string(),
+                format!(
+                    "plugin \"x\" cannot be loaded: its credential presenter `x.p` claims the \
+                     {claimed}, which is heph's own. Use a release of \"x\" that claims another \
+                     name, or remove the plugin from `plugins:` in `.hephconfig`"
+                )
+            );
+        }
+        let mut reg = PresenterRegistry::default();
+        register(&mut reg, Claimant::builtin("x"), &kind("bearer")).expect("heph's own");
+        // It sets the variable that names a netrc, as heph's own does.
+        register(&mut reg, "y", &sets("NETRC")).expect("shared");
+    }
+
+    /// A kind that a later heph defines is a loaded plugin's that defines it
+    /// too, in either order.
+    #[test]
+    fn a_loaded_plugins_kind_holds_against_a_builtins() {
+        let pair = |field: &str| PresenterDecl {
+            kinds: vec![MaterialKindDecl::new("pair", &[field], &[])],
+            ..PresenterDecl::default()
+        };
+        let own = (Claimant::builtin("own"), pair("own"));
+        let loaded = (Claimant::loaded("x"), pair("theirs"));
+        for order in [[&own, &loaded], [&loaded, &own]] {
+            let mut reg = PresenterRegistry::default();
+            for (by, decl) in order {
+                register(&mut reg, *by, decl).expect("both register");
+            }
+            assert_eq!(reg.kinds(), loaded.1.kinds);
+            // It has an owner now, against the next plugin too.
+            register(&mut reg, "y", &pair("another")).expect_err("x's");
+        }
+    }
+
+    /// heph may take a new name that is not reserved: where a loaded plugin
+    /// claims it too, that plugin has it and is loaded, in either order.
+    #[test]
+    fn a_loaded_plugins_claim_holds_against_a_builtins() {
+        let owner = PresenterDecl {
+            env_prefixes: strings(&["TOOL_"]),
+            env: vec![EnvName::Indexed("TOOL_".to_owned())],
+            files: strings(&["tool"]),
+            owned_names: strings(&["tool"]),
+            ..PresenterDecl::default()
+        };
+        let selects = PresenterDecl {
+            content_selectors: strings(&["TOOL_1"]),
+            ..PresenterDecl::default()
+        };
+        let rendered = Rendered {
+            env: BTreeMap::from([("TOOL_1".to_owned(), "v".to_owned())]),
+            files: BTreeMap::from([("tool".to_owned(), Vec::new())]),
+            ..Rendered::default()
+        };
+        let env = |name: &str| Rendered {
+            env: BTreeMap::from([(name.to_owned(), "v".to_owned())]),
+            ..Rendered::default()
+        };
+        let render = |reg: &PresenterRegistry, component: &str, rendered: &Rendered| {
+            let decl = reg.get(component).expect("registered").declaration();
+            check_presented(component, decl, reg.reservations(), rendered, "//:c")
+        };
+        let own = Claimant::builtin("own");
+        for builtin_first in [true, false] {
+            // The same names, and a selector over the plugin's variable.
+            for theirs in [&owner, &selects] {
+                let mut reg = PresenterRegistry::default();
+                if builtin_first {
+                    register(&mut reg, own, theirs).expect("the builtin");
+                }
+                register(&mut reg, "x", &owner).expect("the loaded plugin");
+                if !builtin_first {
+                    register(&mut reg, own, theirs).expect("the builtin");
+                }
+                render(&reg, "x.p", &rendered).expect("the claim holds");
+            }
+
+            let mut reg = PresenterRegistry::default();
+            let plugins = [(own, &owner), (Claimant::loaded("x"), &owner)];
+            let (first, second) = if builtin_first { (0, 1) } else { (1, 0) };
+            for i in [first, second] {
+                register(&mut reg, plugins[i].0, plugins[i].1).expect("both register");
+            }
+            let err = render(&reg, "own.p", &env("TOOL_1")).expect_err("the plugin's variable");
+            assert_eq!(
+                err.to_string(),
+                "presenter `own.p` sets `TOOL_1`: `TOOL_*` is reserved to `x.p`"
+            );
+            let file = Rendered {
+                files: rendered.files.clone(),
+                ..Rendered::default()
+            };
+            let err = render(&reg, "own.p", &file).expect_err("the plugin's file");
+            assert_eq!(
+                err.to_string(),
+                "presenter `own.p` names the file `tool`, which `x.p` reserves as `tool` in the \
+                 presentation directory"
+            );
+        }
+        // Two builtins are both heph's to fix.
+        let mut reg = PresenterRegistry::default();
+        register(&mut reg, own, &owner).expect("the first");
+        register(&mut reg, Claimant::builtin("other"), &owner).expect_err("the second");
     }
 
     /// A plugin's whole declaration, with no presenter.

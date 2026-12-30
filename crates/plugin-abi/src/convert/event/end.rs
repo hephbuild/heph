@@ -1,0 +1,548 @@
+//! How a target ended, and what failed: `TargetEnd`, `FileFailed`, `Failure`.
+//!
+//! heph's end has an `error` and flags beside it, which readers take in one
+//! order; the schema has one `outcome`. Nothing is read out of `error`: its
+//! words are sent for a target that failed or was stopped, and for no other.
+//!
+//! Of a [`FailureRecord`], what the schema has no place for stays behind, and
+//! a reader finds it as in a record that never had it. [`failure_to_pb`] lists
+//! it field by field.
+
+use super::{Event, addr, fields, msg, read_addr, text, texts, typed, word};
+use crate::convert::diag::errors::{exit_from_pb, exit_to_pb};
+use crate::convert::diag::{diagnostic_from_pb, diagnostic_to_pb};
+use crate::convert::unless_empty;
+use crate::protocol::pb;
+use buffa::MessageField;
+use hcore::events::{ExitData, FailedIn, FailureRecord, LeftBehindData, LogRef, TimedOutData};
+use hcore::process::Exit;
+use hmodel::htaddr::Addr;
+use hplugin::diagnostic::{Diagnostic, Stage};
+use pb::target_end::{self as m, outcome::Kind as Outcome};
+
+/// The words for an end whose own the schema doesn't carry.
+const FAILED: &str = "failed";
+const FAILED_AGAIN: &str = "failed, as was already said";
+const CANCELLED: &str = "cancelled";
+const NOT_BUILT: &str = "not built";
+const NO_WORD: &str = "ended in a way that this plugin has no word for";
+
+/// `kind` is a `ResultEnd`: anything else is `None`.
+pub(super) fn target_end_to_pb(kind: &Event) -> Option<pb::TargetEnd> {
+    let Event::ResultEnd {
+        addr: a,
+        error,
+        upstream_of,
+        upstream_file,
+        path,
+        exit_status,
+        exit_code,
+        // Only an older heph sends it.
+        log_tail: _,
+        timed_out,
+        cancelled,
+        duplicate,
+        left_behind,
+        failure,
+    } = kind
+    else {
+        return None;
+    };
+    let outcome = match error {
+        None => Some(Outcome::from(msg!(m::Succeeded {}))),
+        Some(_) if *cancelled && *duplicate => Some(Outcome::from(msg!(m::NotBuilt {}))),
+        // A culprit that can't be named and an `upstream_file` go untold: it is a stop all the same.
+        Some(error) if *cancelled => Some(Outcome::from(msg!(m::Cancelled {
+            culprit: upstream_of
+                .as_deref()
+                .and_then(addr)
+                .unwrap_or_else(MessageField::none),
+            message: unless_empty(error),
+        }))),
+        Some(_) if upstream_of.is_some() || upstream_file.is_some() => {
+            skipped_to_pb(upstream_of.as_deref(), upstream_file.as_deref())
+        }
+        Some(_) if *duplicate => Some(Outcome::from(msg!(m::FailedAgain {}))),
+        Some(error) => Some(Outcome::from(failure_to_pb(Told {
+            error,
+            path,
+            exit_text: exit_status.as_deref(),
+            exit_code: *exit_code,
+            timed_out: timed_out.as_ref(),
+            left_behind: left_behind.as_deref(),
+            record: failure.as_deref(),
+        }))),
+    };
+    Some(msg!(pb::TargetEnd {
+        addr: MessageField::some(super::sent_addr(a)?),
+        outcome: outcome
+            .map(|kind| msg!(m::Outcome { kind: Some(kind) }))
+            .into(),
+    }))
+}
+
+/// `None` where the culprit can't be named: without it, the message would say
+/// that this target is one of `file`.
+fn skipped_to_pb(culprit: Option<&str>, file: Option<&str>) -> Option<Outcome> {
+    Some(Outcome::from(msg!(m::Skipped {
+        culprit: match culprit {
+            Some(culprit) => addr(culprit)?,
+            None => MessageField::none(),
+        },
+        file: file.map(str::to_owned),
+    })))
+}
+
+/// An end of which `outcome` says nothing that this build knows is an error
+/// that nobody counts: it is not known to be a success, and a failure is told
+/// by another event or has no word here.
+pub(super) fn target_end_from_pb(e: pb::TargetEnd) -> Option<Event> {
+    let fields!(pb::TargetEnd { addr, outcome }) = e;
+    let end = End::new(typed(addr)?);
+    let kind = outcome.into_option().and_then(|outcome| {
+        let fields!(m::Outcome { kind }) = outcome;
+        kind
+    });
+    let Some(kind) = kind else {
+        return Some(end.again(NO_WORD));
+    };
+    Some(match kind {
+        Outcome::Succeeded(_) => end.event(),
+        Outcome::Failed(failure) => {
+            let failure = failure_from_pb(*failure, &end.addr);
+            End {
+                error: Some(failure.diagnostic.message.clone()),
+                path: failure.path.clone(),
+                exit_status: failure.exit.as_ref().and_then(|e| unless_empty(&e.status)),
+                exit_code: failure.exit.as_ref().and_then(|e| e.code),
+                timed_out: failure.timed_out.clone(),
+                // The end's own names the run too; a record's has it in `log`.
+                left_behind: failure.left_behind.clone().map(Box::new),
+                failure: Some(Box::new(FailureRecord {
+                    addr: Some(end.addr.format()),
+                    ..failure
+                })),
+                ..end
+            }
+            .event()
+        }
+        Outcome::Skipped(skipped) => {
+            let fields!(m::Skipped { culprit, file }) = *skipped;
+            // There, and not one that can be read.
+            let unread = culprit.is_set();
+            let culprit = text(culprit);
+            let error = match (&culprit, &file) {
+                (None, _) if unread => return Some(end.again(NO_WORD)),
+                (Some(culprit), None) => format!("dependency failed (root: {culprit})"),
+                (_, Some(file)) => format!("dependency failed (root: {file})"),
+                (None, None) => return Some(end.again(NO_WORD)),
+            };
+            End {
+                error: Some(error),
+                // heph's own way to tell a target of the file from one that
+                // needs something in it.
+                duplicate: culprit.is_none(),
+                upstream_of: culprit,
+                upstream_file: file,
+                ..end
+            }
+            .event()
+        }
+        Outcome::FailedAgain(_) => end.again(FAILED_AGAIN),
+        Outcome::Cancelled(cancelled) => {
+            let fields!(m::Cancelled { culprit, message }) = *cancelled;
+            End {
+                error: Some(message.unwrap_or_else(|| CANCELLED.to_owned())),
+                cancelled: true,
+                upstream_of: text(culprit),
+                ..end
+            }
+            .event()
+        }
+        Outcome::NotBuilt(_) => End {
+            cancelled: true,
+            ..end
+        }
+        .again(NOT_BUILT),
+    })
+}
+
+/// `kind` is a `FileFailed`: anything else is `None`.
+pub(super) fn file_failed_to_pb(kind: &Event) -> Option<pb::FileFailed> {
+    let Event::FileFailed {
+        file,
+        entry,
+        error,
+        path,
+        failure,
+    } = kind
+    else {
+        return None;
+    };
+    Some(msg!(pb::FileFailed {
+        file: Some(file.clone()),
+        entry: MessageField::some(super::sent_addr(entry)?),
+        failure: MessageField::some(failure_to_pb(Told {
+            error,
+            path,
+            exit_text: None,
+            exit_code: None,
+            timed_out: None,
+            left_behind: None,
+            record: failure.as_deref(),
+        })),
+    }))
+}
+
+pub(super) fn file_failed_from_pb(e: pb::FileFailed) -> Option<Event> {
+    let fields!(pb::FileFailed {
+        file,
+        entry,
+        failure
+    }) = e;
+    let (file, entry) = (file?, typed(entry)?);
+    let mut failure = failure_from_pb(failure.into_option().unwrap_or_default(), &entry);
+    // The culprit is the file: the entry only led to it.
+    failure.diagnostic.addr = None;
+    failure.file = Some(file.clone());
+    Some(Event::FileFailed {
+        error: failure.diagnostic.message.clone(),
+        path: failure.path.clone(),
+        failure: Some(Box::new(failure)),
+        file,
+        entry,
+    })
+}
+
+/// A `ResultEnd` being made: a success until something else is said.
+struct End {
+    addr: Addr,
+    error: Option<String>,
+    upstream_of: Option<String>,
+    upstream_file: Option<String>,
+    path: Vec<String>,
+    exit_status: Option<String>,
+    exit_code: Option<i32>,
+    timed_out: Option<TimedOutData>,
+    cancelled: bool,
+    duplicate: bool,
+    left_behind: Option<Box<LeftBehindData>>,
+    failure: Option<Box<FailureRecord>>,
+}
+
+impl End {
+    fn new(addr: Addr) -> Self {
+        Self {
+            addr,
+            error: None,
+            upstream_of: None,
+            upstream_file: None,
+            path: Vec::new(),
+            exit_status: None,
+            exit_code: None,
+            timed_out: None,
+            cancelled: false,
+            duplicate: false,
+            left_behind: None,
+            failure: None,
+        }
+    }
+
+    /// Not built, and not one more failure.
+    fn again(self, why: &str) -> Event {
+        Self {
+            error: Some(why.to_owned()),
+            duplicate: true,
+            ..self
+        }
+        .event()
+    }
+
+    fn event(self) -> Event {
+        let Self {
+            addr,
+            error,
+            upstream_of,
+            upstream_file,
+            path,
+            exit_status,
+            exit_code,
+            timed_out,
+            cancelled,
+            duplicate,
+            left_behind,
+            failure,
+        } = self;
+        Event::ResultEnd {
+            addr,
+            error,
+            upstream_of,
+            upstream_file,
+            path,
+            exit_status,
+            exit_code,
+            log_tail: None,
+            timed_out,
+            cancelled,
+            duplicate,
+            left_behind,
+            failure,
+        }
+    }
+}
+
+/// What heph's event says of a failure: the record, and beside it the fields
+/// that were there before the record was. The record wins where it has a fact.
+struct Told<'a> {
+    error: &'a str,
+    path: &'a [String],
+    exit_text: Option<&'a str>,
+    exit_code: Option<i32>,
+    timed_out: Option<&'a TimedOutData>,
+    left_behind: Option<&'a LeftBehindData>,
+    record: Option<&'a FailureRecord>,
+}
+
+fn failure_to_pb(t: Told<'_>) -> pb::Failure {
+    let Told {
+        error,
+        path,
+        exit_text,
+        exit_code,
+        timed_out,
+        left_behind,
+        record,
+    } = t;
+    let beside = Files::of(left_behind, None);
+    let exit = exit_code.map(|code| exit_to_pb(Exit::Code(code)));
+    let Some(record) = record else {
+        // A stage would be a guess.
+        let mut diagnostic = diagnostic_to_pb(&Diagnostic::new(Stage::Run, error));
+        diagnostic.stage = None;
+        return msg!(pb::Failure {
+            diagnostic: MessageField::some(diagnostic),
+            causes: Vec::new(),
+            more_causes: None,
+            path: path_to_pb(path),
+            phase: None,
+            exit: exit.into(),
+            exit_text: exit_text.map(str::to_owned),
+            timed_out: timed_out.map(timed_out_to_pb).into(),
+            log_file: beside.log,
+            outputs_dir: beside.outputs,
+        });
+    };
+    let FailureRecord {
+        // The event says these three.
+        addr: _,
+        file: _,
+        entry: _,
+        diagnostic,
+        location_is_culprit_file: _,
+        causes,
+        more_causes,
+        path: own_path,
+        failed_in,
+        exit: own_exit,
+        timed_out: own_timed_out,
+        message_is_end: _,
+        message_without_end: _,
+        frozen_diff: _,
+        // The end says it, and is no failure then.
+        cancelled: _,
+        surface_top: _,
+        left_behind: own_left_behind,
+        log,
+        streamed: _,
+        // heph learns it later, and never sends it with an event.
+        took_down: _,
+        boundary: _,
+        missing_dep: _,
+        family_unbound: _,
+        credential_walk: _,
+        client_unreachable: _,
+        plugin_feature_absent: _,
+        credential_refresh: _,
+    } = record;
+    let own = Files::of(own_left_behind.as_ref(), log.as_ref());
+    let (own_exit, own_exit_text) = match own_exit {
+        Some(exit) => exit_parts(exit),
+        None => (None, None),
+    };
+    msg!(pb::Failure {
+        diagnostic: MessageField::some(diagnostic_to_pb(diagnostic)),
+        causes: causes.clone(),
+        more_causes: (*more_causes > 0).then_some(*more_causes),
+        path: path_to_pb(if own_path.is_empty() { path } else { own_path }),
+        phase: Some(phase_to_pb(*failed_in).into()),
+        exit: own_exit.or(exit).into(),
+        exit_text: own_exit_text.or_else(|| exit_text.map(str::to_owned)),
+        timed_out: own_timed_out
+            .as_ref()
+            .or(timed_out)
+            .map(timed_out_to_pb)
+            .into(),
+        log_file: own.log.or(beside.log),
+        outputs_dir: own.outputs.or(beside.outputs),
+    })
+}
+
+/// `culprit` is the target that failed.
+fn failure_from_pb(f: pb::Failure, culprit: &Addr) -> FailureRecord {
+    let fields!(pb::Failure {
+        diagnostic,
+        causes,
+        more_causes,
+        path,
+        phase,
+        exit,
+        exit_text,
+        timed_out,
+        log_file,
+        outputs_dir
+    }) = f;
+    let mut diagnostic = diagnostic
+        .into_option()
+        .and_then(diagnostic_from_pb)
+        .unwrap_or_else(|| Diagnostic::new(Stage::Run, FAILED));
+    diagnostic.addr = Some(culprit.format());
+    let exit = exit.into_option().and_then(exit_from_pb);
+    let exit = (exit.is_some() || exit_text.is_some()).then(|| ExitData {
+        code: match exit {
+            Some(Exit::Code(code)) => Some(code),
+            Some(Exit::Signal(_)) | None => None,
+        },
+        signal: match exit {
+            Some(Exit::Signal(signal)) => Some(signal),
+            Some(Exit::Code(_)) | None => None,
+        },
+        status: exit_text.unwrap_or_default(),
+    });
+    let left_behind = (log_file.is_some() || outputs_dir.is_some()).then(|| LeftBehindData {
+        log_path: log_file.clone(),
+        outputs: outputs_dir,
+        ..LeftBehindData::default()
+    });
+    FailureRecord {
+        entry: culprit.format(),
+        causes,
+        more_causes: more_causes.unwrap_or_default(),
+        path: whole(path),
+        failed_in: phase_from_pb(word(phase)),
+        exit,
+        timed_out: timed_out.into_option().and_then(timed_out_from_pb),
+        left_behind,
+        // Without a `fill_id`: the message has no place for it, so a reader shows
+        // the log that is there, be it a newer run's.
+        log: log_file.map(|path| LogRef {
+            path: Some(path),
+            ..LogRef::default()
+        }),
+        ..FailureRecord::new(diagnostic)
+    }
+}
+
+/// The two paths of a failed run that a hook is told.
+#[derive(Default)]
+struct Files {
+    log: Option<String>,
+    outputs: Option<String>,
+}
+
+impl Files {
+    fn of(left_behind: Option<&LeftBehindData>, log: Option<&LogRef>) -> Self {
+        let (kept, outputs) = match left_behind {
+            Some(LeftBehindData {
+                log_path,
+                sandbox: _,
+                outputs,
+                outputs_not_kept: _,
+                fixes: _,
+                log_readable: _,
+                kept: _,
+                kept_more: _,
+                log_fill_id: _,
+            }) => (log_path.clone(), outputs.clone()),
+            None => (None, None),
+        };
+        let log = log.and_then(|log| {
+            let LogRef {
+                path,
+                fill_id: _,
+                lines: _,
+                // A credential's own text can be in it: it never leaves heph.
+                memory_tail: _,
+            } = log;
+            path.clone()
+        });
+        Self {
+            log: log.or(kept),
+            outputs,
+        }
+    }
+}
+
+/// Without a gap, which would name steps that aren't there: a path is whole or
+/// not known.
+fn path_to_pb(path: &[String]) -> Vec<pb::Addr> {
+    let path: Option<_> = path.iter().map(|a| read_addr(a)).collect();
+    path.unwrap_or_default()
+}
+
+fn whole(path: Vec<pb::Addr>) -> Vec<String> {
+    let sent = path.len();
+    let path = texts(path);
+    if path.len() < sent { Vec::new() } else { path }
+}
+
+fn exit_parts(exit: &ExitData) -> (Option<pb::ExitStatus>, Option<String>) {
+    let ExitData {
+        code,
+        signal,
+        status,
+    } = exit;
+    let exit = signal.map(Exit::Signal).or(code.map(Exit::Code));
+    (exit.map(exit_to_pb), unless_empty(status))
+}
+
+fn timed_out_to_pb(t: &TimedOutData) -> pb::TimedOut {
+    let TimedOutData {
+        timeout_ms,
+        abandoned,
+    } = t;
+    msg!(pb::TimedOut {
+        timeout_ms: Some(*timeout_ms),
+        abandoned: abandoned.then_some(true),
+    })
+}
+
+fn timed_out_from_pb(t: pb::TimedOut) -> Option<TimedOutData> {
+    let fields!(pb::TimedOut {
+        timeout_ms,
+        abandoned
+    }) = t;
+    Some(TimedOutData {
+        timeout_ms: timeout_ms?,
+        abandoned: abandoned.unwrap_or_default(),
+    })
+}
+
+fn phase_to_pb(failed_in: FailedIn) -> pb::FailurePhase {
+    match failed_in {
+        FailedIn::BeforeRun => pb::FailurePhase::BeforeRun,
+        FailedIn::Exec => pb::FailurePhase::Run,
+        FailedIn::AfterRun => pb::FailurePhase::AfterRun,
+    }
+}
+
+/// One that isn't known reads as [`FailedIn`] itself reads one: nothing hides
+/// a failure after the run.
+fn phase_from_pb(phase: Option<pb::FailurePhase>) -> FailedIn {
+    match phase {
+        Some(pb::FailurePhase::BeforeRun) => FailedIn::BeforeRun,
+        Some(pb::FailurePhase::Run) => FailedIn::Exec,
+        Some(pb::FailurePhase::AfterRun)
+        | Some(pb::FailurePhase::FAILURE_PHASE_UNSPECIFIED)
+        | None => FailedIn::AfterRun,
+    }
+}

@@ -159,6 +159,13 @@ pub struct PluginParts {
     /// `<plugin>.<local>`. Only a builtin may return them: a plugin loaded
     /// from a manifest that does is refused.
     pub hosts: Vec<HostDef>,
+    /// What has to live for as long as the engine may use the plugin, opaque
+    /// to it. Dropped once the engine has ended, after its runners' shutdowns:
+    /// a native library's ends the processes the library started.
+    pub holds: Vec<Arc<dyn std::any::Any + Send + Sync>>,
+    /// The kinds of which this heph and the plugin cannot share components,
+    /// each once, and why: whoever names such a component is told.
+    pub left_out: Vec<(ComponentKind, String)>,
 }
 
 impl PluginParts {

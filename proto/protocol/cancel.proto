@@ -1,0 +1,37 @@
+edition = "2024";
+
+// Why an op that is running has to stop.
+package heph.protocol;
+
+import "protocol/options.proto";
+
+// What the C layer's `cancel` carries, in both directions. It belongs to no op: whoever started one
+// sends it about that one.
+//
+// A cancel cannot be refused, since nothing answers it. So, unlike anywhere else, its receiver fails
+// nothing over this message: if there is no message, if it cannot be read, or if `reason` is absent,
+// 0 or a number the receiver does not know, the cancel is a plain one, `REQUEST`.
+//
+// It may come more than once; the newest reason holds. None comes after the op has answered. An op that
+// was done already answers with its result, and the result counts.
+//
+// A caller can also drop the op's future, before or after a cancel. The drop sends no message: the C
+// layer tells it apart, the op stops as soon as it can, and nobody reads its answer.
+message Cancel {
+  option (heph.cancel) = true;
+
+  CancelReason reason = 1;
+}
+
+// The reason changes nothing about what is asked: stop as soon as you can, then answer.
+enum CancelReason {
+  CANCEL_REASON_UNSPECIFIED = 0;
+  // Whoever wanted the result no longer does, such as a user who pressed ctrl-c.
+  CANCEL_REASON_REQUEST = 1;
+  // The op took longer than its caller allows. For the caller that is a failure and not a cancel,
+  // whatever the op answers.
+  CANCEL_REASON_TIMEOUT = 2;
+  // The caller is about to close the connection. Nobody has to send it: a connection can close without
+  // one.
+  CANCEL_REASON_SHUTDOWN = 3;
+}

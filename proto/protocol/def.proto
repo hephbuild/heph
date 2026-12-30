@@ -1,0 +1,288 @@
+edition = "2024";
+
+// A target as its driver has read it: what heph needs to know to key it, run it and store it.
+//
+// A cache key holds the driver's name, `TargetDef.def_hash`, the references in the target's options,
+// the declared outputs and support files, and one record for each hashed input. Whatever else a run can
+// see and its output can depend on has to be in `def_hash`, and that is the driver's job: a fact missing
+// there is a stale result served as a fresh one. A comment below says so where a field is not in the
+// key.
+//
+// "Absent in a run": heph leaves the field out of `RunRequest.target`, since no key holds it. That says
+// nothing about the target. A list or a map is then empty, and a field that is required elsewhere is
+// absent too. A driver whose run needs one keeps it in `raw_def`, and `def_hash` then covers it.
+package heph.protocol;
+
+import "protocol/common.proto";
+import "protocol/options.proto";
+import "protocol/value.proto";
+
+message TargetDef {
+  // The target of the request. Not in the key: where the output depends on the target's name or package,
+  // `def_hash` covers it.
+  Addr addr = 1;
+  // What a query can select it by. Not in the key, and absent in a run.
+  repeated string labels = 2;
+  // The driver's own form of the target, given back to it byte for byte in `driver.apply_transitive`
+  // and `driver.run`. heph never reads it; where it is JSON, `heph inspect def` shows it. Not in the
+  // key: `def_hash` has to cover what counts of it.
+  bytes raw_def = 3;
+  // What it depends on. Their order reaches no key. heph adds inputs of its own after `parse`, for
+  // the references in the options, so the driver finds more here later than it sent, and has to give
+  // those back unchanged.
+  repeated Input inputs = 4;
+  // No two have one group: all paths of a group are in one `Output`.
+  repeated Output outputs = 5;
+  // Files heph stores beside the outputs for whoever depends on the target, without listing them as
+  // outputs.
+  repeated Path support_files = 6;
+  // How results are kept. Absent in a run, and required everywhere else.
+  CacheConfig cache = 7;
+  // The driver's hash of everything about the target that can change its output, except what hashed
+  // inputs contain: heph adds that. Any bytes, of any length. The same for the same output, on every
+  // machine and in every process, so it holds no path of this machine. A driver that changes what it does
+  // with the same options changes this too, usually by hashing a version of its own.
+  //
+  // So a driver whose output depends on one of these hashes it here, since heph's part of the key does
+  // not tell:
+  // - which target a `runtime_read` names;
+  // - anything about another input that is not hashed;
+  // - that a transparent target without inputs was named: it leaves no input behind, so naming it and
+  //   naming nothing look the same;
+  // - whether `Input.staging` is absent or COPIED, which a run can see.
+  //
+  // The key holds neither the operating system nor the architecture. A driver whose output depends on
+  // one of them hashes it here.
+  bytes def_hash = 8;
+  // The target stands for its inputs: whoever depends on it gets those in its place, and it never
+  // runs. Absent: no.
+  bool transparent = 9;
+  // The target is started by a user, in the place they start it from, and never built, cached or used
+  // as an input. Absent: it is an ordinary target.
+  Entrypoint entrypoint = 10 [(heph.feature) = "run.attached"];
+  // What the run reserves, by the name of a resource pool (`[a-z][a-z0-9_]{0,63}`), as the author wrote
+  // it: `cpu` = "0.5", `memory` = "2G". heph reads each amount in the unit of its pool and refuses the
+  // target where it can't. Only what was declared; without `cpu`, the run reserves one. Not in the key,
+  // so an output may not depend on it. Absent in a run, which finds what it got in
+  // `RunRequest.allotment`.
+  map<string, string> resources = 11;
+  // How long the run may take, in milliseconds; 0 is refused. heph holds the run to it, not the
+  // driver. Absent: no limit. Not in the key, and absent in a run, whether there is a limit or not.
+  uint64 timeout_ms = 12;
+  // What to keep for the user of a run that failed because its process did. heph collects it from the
+  // sandbox. Never an output, not in the key, and absent in a run. No two have one group.
+  repeated FailureOutput failure_outputs = 13;
+  // Whether a `${word://…}` in the target's options with a word that no reference of this heph has is
+  // a mistake: heph then refuses the target once it is parsed, before anything runs. For a driver
+  // whose run can't mean anything else by that text. Absent: no, and it is text. It counts in the
+  // reply of `driver.parse` alone. It only refuses, so it is not in the key.
+  // Absent in a run.
+  bool strict_references = 14;
+}
+
+// One dependency of a target.
+message Input {
+  // Its `output` and its `filters` are in the key. The address is not: the key has the content in its
+  // place. There are two exceptions: the whole address with `source_map`, and the package of a TOOL.
+  TargetAddr ref = 1;
+  InputMode mode = 2;
+  // Names where the run reads this input. The driver's own text, never empty, in the key. heph only
+  // compares it. A wrong one is a stale result, so:
+  // - Inputs that the run treats as one unordered set share an id. Their order is then in no key, so
+  //   the driver sorts what it shows the run. An index belongs in the id only if order matters.
+  // - It holds no producer's address: a renamed dependency with the same bytes must not change a key.
+  // - An input that came from a dependency's `transitive` gets an id distinct from all of the
+  //   target's own.
+  string origin_id = 3;
+  // Notes of the driver's to itself, given back in `RunInput.annotations`. In the key. heph reads
+  // none of them, and refuses the names it once did: `read_only`, `stage_per_file`, `unpack_root`,
+  // `source_map`, `tool_hint`, `scratch`, `credential`, `heph.deferred.src`.
+  map<string, string> annotations = 4;
+  // Whether the key covers the content. False only where the output cannot depend on it.
+  bool hashed = 5;
+  // Whether heph puts the files into the sandbox.
+  bool staged = 6;
+  // How they get there. Absent: not said, which is COPIED; through a transparent target, the choice of
+  // the other side holds. In the key.
+  Staging staging = 7;
+  // The name of a directory beside the workspace's in the sandbox, to unpack this input into. A single
+  // name: not empty, not `.` or `..`, and without `/` and zero bytes. Absent: into the workspace. In
+  // the key.
+  string unpack_root = 8;
+  // The run wants to know which target each file of this input came from, through
+  // `RunRequest.source_map_file`. A driver whose output can hold the address of a producer has to set
+  // it: only then does the key cover the address. Absent: no.
+  bool source_map = 9;
+  // What the input is to heph. In the key. It has to agree with `hashed` and `staged`, as each role
+  // says: heph refuses a def with an input whose role contradicts them, such as a runner that is not
+  // hashed, in the reply of `driver.parse` and in that of `driver.apply_transitive`.
+  Role role = 10;
+  // For a TOOL: a sentence that tells the user how to declare it right, added to the error when it is
+  // not exactly one file. Absent: none. Not in the key, and absent in a run.
+  string tool_hint = 11;
+  // Where the author asked for this input. Absent: nowhere, or not said. Not in the key, and absent in a
+  // run.
+  InputDeclared declared = 12;
+  // The name that the target's author gave this dependency (`lib` of `deps = {"lib": …}`), or that of
+  // the driver's own option it is in. Never empty; several inputs may share one. Absent: it has none.
+  // heph asks by it twice: `Approval.notice` calls the input so, and of a transparent target `//p:t|lib`
+  // takes the inputs named `lib`, so there either every input has a name or none has. The target's own
+  // key does not hold it, and one that takes `//p:t|lib` holds the contents that it took. Absent in a run:
+  // where that reads the input is `origin_id`'s to say.
+  string dep_name = 13;
+}
+
+enum InputMode {
+  INPUT_MODE_UNSPECIFIED = 0;
+  INPUT_MODE_STANDARD = 1;
+  // A program that the run starts. heph fails the target unless it is exactly one file.
+  INPUT_MODE_TOOL = 2;
+}
+
+enum Staging {
+  STAGING_UNSPECIFIED = 0;
+  // The run has files of its own, which it may change.
+  STAGING_COPIED = 1;
+  // Links to files that several runs share and none may change. A link may stand for a whole directory.
+  STAGING_READ_ONLY = 2;
+  // The same, with a link for each file and real directories around them.
+  STAGING_READ_ONLY_PER_FILE = 3;
+}
+
+enum Role {
+  ROLE_UNSPECIFIED = 0;
+  // A dependency, a tool, or a `${read://…}` in an option.
+  ROLE_DEP = 1;
+  // A directory that lasts from run to run, given in `RunRequest.scratch`. Neither hashed nor staged.
+  ROLE_SCRATCH = 2;
+  // A credential, given in `RunRequest.credentials`. Neither hashed nor staged.
+  ROLE_CREDENTIAL = 3;
+  // The environment that the run's commands are started in, through `run.prepare_exec`. Hashed and not
+  // staged. A runner is read whole, so its `ref` has no `output`.
+  ROLE_RUNNER = 4;
+  // A `${runtime_read://…}`; heph makes this input. Neither hashed nor staged.
+  ROLE_RUNTIME_READ = 5;
+  // A `${src://…}`; heph makes this input. Hashed and staged.
+  ROLE_SRC = 6;
+  // The driver adds it itself, and no option names it. Left unhashed, it is the driver's word that the
+  // output does not depend on it.
+  ROLE_DRIVER = 7;
+}
+
+// Only for a message to the user.
+message InputDeclared {
+  oneof place {
+    // The option it is listed in, as a BUILD file spells it: "deps".
+    string option = 1;
+    // A reference inside an option.
+    ReferenceKind reference = 2;
+  }
+}
+
+// An output group.
+message Output {
+  // Its name, compared byte for byte: at most 128 bytes, without a zero byte, and without `/` if a path
+  // of it has `collect`. Absent or empty: the unnamed group.
+  string group = 1;
+  repeated Path paths = 2;
+}
+
+// Something the run writes. Relative to the workspace root.
+message Path {
+  oneof content {
+    string file_path = 1;
+    // Everything below it.
+    string dir_path = 2;
+    // A pattern: `?` and `*` within one name, `**` as a whole name for any number of directories,
+    // `[ab]`, `[a-z]` and `[!ab]` for one character. `[^ab]` does not negate: it is one of the three. A
+    // `*`, `?` or `[` that stands for itself is a class: `[*]`, `[[]`. Every other character stands for
+    // itself, also `{`, `(` and a backslash. What heph accepts, every later heph accepts, with the same
+    // meaning.
+    string glob = 3;
+  }
+  // Not in the key. Absent in a run, and required everywhere else.
+  CodegenMode codegen_mode = 4;
+  // Whether heph collects it from the sandbox after the run. False: the run returns it as an artifact
+  // itself, or there is nothing to collect and it only says what the target writes.
+  bool collect = 5;
+}
+
+// What heph does with an output in the source tree.
+enum CodegenMode {
+  CODEGEN_MODE_UNSPECIFIED = 0;
+  CODEGEN_MODE_NONE = 1;
+  // Copied into it.
+  CODEGEN_MODE_COPY = 2;
+  // Written over the files it was made from, also after a run whose process exited with a code from 1
+  // to 127, which still fails. So running it on its own output has to change nothing.
+  CODEGEN_MODE_IN_PLACE = 3;
+  // The same, only after a run that passed.
+  CODEGEN_MODE_IN_PLACE_ON_SUCCESS = 4;
+}
+
+// How results are kept. The key covers none of it, and heph decides by it what it serves.
+message CacheConfig {
+  // Whether results are kept on this machine.
+  bool enabled = 1;
+  // Whether they are shared through the remote cache too. Means nothing without `enabled`.
+  bool remote_enabled = 2;
+  // How many results, each with a key of its own, are kept on this machine.
+  uint32 history = 3;
+  // The oldest a result on this machine may be to be served, in milliseconds; 0 is refused. Such a
+  // target never uses the remote cache. Absent: any age.
+  uint64 max_age_local_ms = 4;
+  // What stands for this target in the keys of those that depend on it. Absent: the hashes of its
+  // outputs, which is always right.
+  DependentsKey dependents_key = 5;
+}
+
+enum DependentsKey {
+  DEPENDENTS_KEY_UNSPECIFIED = 0;
+  // Its own key, so that theirs is known without running it. heph puts the operating system and the
+  // architecture with it, and the target's output paths. The driver gives its word that the output
+  // follows from these alone. heph refuses it with `enabled` off, with `max_age_local_ms`,
+  // with an output for the source tree, and with an unhashed input whose role is not DRIVER.
+  DEPENDENTS_KEY_HASHIN = 1;
+}
+
+// A named set of files to keep of a failed run.
+message FailureOutput {
+  // Only a name to show: at most 128 bytes, without `/` and without a zero byte. Absent or empty: the
+  // unnamed group.
+  string group = 1;
+  repeated PathContent paths = 2;
+}
+
+// As the first three of `Path`.
+message PathContent {
+  oneof content {
+    string file_path = 1;
+    string dir_path = 2;
+    string glob = 3;
+  }
+}
+
+// How a target is started by a user. heph passes what the caller brings in `RunRequest.options`.
+// Several runs of one entrypoint can be under way at once, each with a sandbox of its own, so a driver
+// keeps no state of a run anywhere else.
+message Entrypoint {
+  // It takes the arguments after `--`. Absent: no, and heph refuses them before it builds anything.
+  bool accepts_args = 1;
+  EntrypointWorkdir workdir = 2;
+  // The driver can start it on a terminal that heph opened (`RunOptions.terminal`). Absent: no, and it
+  // is started on the caller's own.
+  bool offers_pty = 3;
+}
+
+// Where it is started. heph sends the directory in `RunOptions.cwd`.
+enum EntrypointWorkdir {
+  ENTRYPOINT_WORKDIR_UNSPECIFIED = 0;
+  // Where the user is, inside the workspace or not.
+  ENTRYPOINT_WORKDIR_CALLER = 1;
+  // The root of the workspace itself.
+  ENTRYPOINT_WORKDIR_TREE_ROOT = 2;
+  // The target's package in its sandbox, as for a build.
+  ENTRYPOINT_WORKDIR_SANDBOX = 3;
+  // The target's package in the workspace itself.
+  ENTRYPOINT_WORKDIR_TREE_PACKAGE = 4;
+}

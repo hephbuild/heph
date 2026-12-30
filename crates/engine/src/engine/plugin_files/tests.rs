@@ -1,3 +1,6 @@
+//! Which path of a plugin is which target, what a target's config and hash are, and which paths are
+//! refused.
+
 use super::*;
 use crate::engine::plugin_manifest::{ManifestOrigin, parse_manifest_bytes};
 use serde_json::json;

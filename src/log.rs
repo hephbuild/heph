@@ -41,7 +41,7 @@ pub fn init(quiet: bool, session: Arc<SessionSlot>) -> LogSink {
     };
     // Plugins get the same filter, so they drop what this subscriber would before
     // paying to forward it across the seam.
-    hplugin_stabby::host::set_plugin_log_filter(&directives, filter.max_level_hint());
+    hplugin_runtime::logs::set_plugin_log_filter(&directives, filter.max_level_hint());
 
     // tracing_subscriber defaults ANSI on regardless of where the writer points.
     // Our writer is stderr, so gate color on stderr's capability — otherwise a

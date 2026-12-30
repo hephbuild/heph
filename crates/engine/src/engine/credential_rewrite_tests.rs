@@ -21,6 +21,7 @@ pub(super) const FIXTURE_PLUGIN: &str = "acme";
 #[derive(Debug)]
 pub(super) struct FixtureHelper;
 
+#[async_trait::async_trait]
 impl hplugin::credential::CredentialPresenter for FixtureHelper {
     fn name(&self) -> &str {
         "helper"
@@ -38,14 +39,14 @@ impl hplugin::credential::CredentialPresenter for FixtureHelper {
         }
     }
 
-    fn present(
+    async fn present(
         &self,
         _req: &hplugin::credential::PresentRequest,
     ) -> anyhow::Result<hplugin::credential::Rendered> {
         Ok(hplugin::credential::Rendered::default())
     }
 
-    fn respond(&self, req: &hplugin::credential::RespondRequest) -> anyhow::Result<Vec<u8>> {
+    async fn respond(&self, req: &hplugin::credential::RespondRequest) -> anyhow::Result<Vec<u8>> {
         let token = hplugin::credential::kit::require(
             &req.material,
             &["token", "id_token", "value"],
@@ -73,7 +74,7 @@ fn engine() -> (Arc<Engine>, tempfile::TempDir) {
     (Arc::new(engine), dir)
 }
 
-fn cred(name: &str, present: Presentation) -> ResolvedCredential {
+pub(super) fn cred(name: &str, present: Presentation) -> ResolvedCredential {
     ResolvedCredential {
         addr: Addr::new(
             hmodel::htpkg::PkgBuf::from("auth"),
@@ -100,7 +101,7 @@ fn cred(name: &str, present: Presentation) -> ResolvedCredential {
     }
 }
 
-fn templated(files: &[(&str, &str)]) -> Presentation {
+pub(super) fn templated(files: &[(&str, &str)]) -> Presentation {
     Presentation {
         files: files
             .iter()
@@ -149,11 +150,11 @@ fn material(fields: &[(&str, &str)], expiring: bool) -> Material {
     }
 }
 
-fn token(value: &str, expiring: bool) -> Material {
+pub(super) fn token(value: &str, expiring: bool) -> Material {
     material(&[("token", value)], expiring)
 }
 
-fn held(creds: Vec<(ResolvedCredential, Material)>) -> HeldCredentials {
+pub(super) fn held(creds: Vec<(ResolvedCredential, Material)>) -> HeldCredentials {
     HeldCredentials::for_tests(
         creds
             .into_iter()
@@ -216,7 +217,7 @@ async fn present(
     (teardown, root, sandbox, engine, home)
 }
 
-fn file_of(root: &Path, name: &str, file: &str) -> PathBuf {
+pub(super) fn file_of(root: &Path, name: &str, file: &str) -> PathBuf {
     let addr = Addr::new(
         hmodel::htpkg::PkgBuf::from("auth"),
         name.to_string(),
@@ -477,8 +478,9 @@ async fn a_kind_mismatch_on_refresh_is_failed() {
 }
 
 /// R-D9: two credentials of one consumer refreshing at once each re-merge
-/// from the other's kept sections, under one mutex, so neither loses the
-/// other's netrc machine; a static credential's machine stays too.
+/// from the other's kept sections, compared again under one mutex before the
+/// write, so neither loses the other's netrc machine; a static credential's
+/// machine stays too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn two_credentials_of_one_consumer_refreshing_together_keep_both_netrc_sections() {
     let (teardown, root, _sandbox, _engine, _home) = present(vec![
@@ -563,6 +565,61 @@ async fn a_failed_write_is_retried_by_the_next_rewrite() {
     assert_eq!(read(&path), "s3cret-new");
 }
 
+/// The same for a merged document, whose new sections were kept before its
+/// write failed: the next rewrite of a credential that is in it writes it,
+/// though that one's sections did not change.
+#[tokio::test]
+async fn a_merged_document_whose_write_failed_is_written_by_the_next_rewrite() {
+    for (next, value) in [("//auth:a", "s3cret-a-new"), ("//auth:b", "s3cret-b")] {
+        let (teardown, root, _sandbox, _engine, _home) = present(vec![
+            (cred("a", netrc("a.example")), token("s3cret-a-old", true)),
+            (cred("b", netrc("b.example")), token("s3cret-b", true)),
+        ])
+        .await;
+        let files = teardown.files().expect("qualifies");
+        let merged = root.join(NETRC_MERGED_NAME);
+        let index = |name: &str| {
+            files
+                .rewritable()
+                .into_iter()
+                .find_map(|(i, c)| (c == name).then_some(i))
+                .expect("rewritable")
+        };
+        let fail = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        files.set_before_rename({
+            let merged = merged.clone();
+            move |path| {
+                if path == merged && fail.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                    return Err(std::io::Error::from_raw_os_error(libc::EACCES));
+                }
+                Ok(())
+            }
+        });
+        files
+            .rerender_blocking(index("//auth:a"), &token("s3cret-a-new", true))
+            .expect_err("the rename fails");
+        assert!(read(&merged).contains("s3cret-a-old"));
+
+        let written = files
+            .rerender_blocking(index(next), &token(value, true))
+            .expect("rewrite");
+        assert_eq!(
+            read(&merged),
+            "machine a.example login x password s3cret-a-new\n\
+             machine b.example login x password s3cret-b\n",
+            "after a rewrite of {next}"
+        );
+        assert_eq!(
+            written,
+            FilesWritten::Written {
+                replaced: vec![merged],
+                snapshot_only: vec![],
+                runner_pins: false,
+            },
+        );
+    }
+}
+
 /// Teardown closes the files: a rewrite after it writes nothing.
 #[tokio::test]
 async fn a_rerender_after_teardown_writes_nothing() {
@@ -584,7 +641,7 @@ async fn a_rerender_after_teardown_writes_nothing() {
 }
 
 /// E5: closing a run's credentials while a rewrite holds its files' mutex
-/// (as a presenter rendering does) blocks no runtime worker: on a
+/// (it is writing) blocks no runtime worker: on a
 /// one-worker runtime this task keeps running while the close waits, and
 /// the rewrite lands before the removal. A close that blocked the worker
 /// hangs here, which the spot run's `timeout` reports.

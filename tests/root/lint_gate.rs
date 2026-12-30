@@ -54,7 +54,7 @@ const LINTS_EXEMPT: &[&str] = &["gen/proto", "crates/vendored-starlark-lsp"];
 ///
 /// Read from the manifest rather than hardcoded: a copy of the list would stop
 /// covering exactly the crates this test exists to catch — the new ones.
-fn workspace_members(manifest: &str) -> Vec<String> {
+pub(super) fn workspace_members(manifest: &str) -> Vec<String> {
     let after = manifest
         .split_once("members = [")
         .map(|(_, rest)| rest)
@@ -142,7 +142,7 @@ fn every_workspace_member_inherits_the_workspace_lints() {
 /// `expect`, not `panic!`: `clippy.toml`'s `allow-panic-in-tests` only covers
 /// `#[test]` bodies, and this is a free function.
 #[track_caller]
-fn devenv_script(devenv: &str, name: &str) -> String {
+pub(super) fn devenv_script(devenv: &str, name: &str) -> String {
     let marker = format!("scripts.{name}.exec = ''");
     // Built up front rather than inside `expect`, which would be
     // `expect_fun_call`.
@@ -151,6 +151,29 @@ fn devenv_script(devenv: &str, name: &str) -> String {
     let (_, rest) = devenv.split_once(&marker).expect(&opened);
     let (body, _) = rest.split_once("'';").expect(&closed);
     body.replace("${clippyExcludes}", &clippy_excludes(devenv))
+        .replace("${pluginProtocolCrates}", &plugin_protocol_crates(devenv))
+}
+
+/// What marks the pass over the crates of the new plugin interface. It selects
+/// those crates by name, not the workspace; `tst_script.rs` holds the list.
+const PLUGIN_PROTOCOL: &str = "--features plugin-protocol";
+
+/// `pluginProtocolCrates` as Nix renders it, checked like `clippy_excludes`.
+#[track_caller]
+fn plugin_protocol_crates(devenv: &str) -> String {
+    assert!(
+        devenv.contains(
+            "pluginProtocolCrates = lib.concatMapStringsSep \" \" (c: \"-p ${c}\") pluginProtocolCrateNames;"
+        ),
+        "`pluginProtocolCrates` is no longer derived from \
+         `pluginProtocolCrateNames`, so the list read here is not what the \
+         passes select"
+    );
+    nix_list(devenv, "pluginProtocolCrateNames")
+        .iter()
+        .map(|name| format!("-p {name}"))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// The quoted names of a `<name> = [ … ];` list in `devenv.nix`, one per line,
@@ -231,14 +254,15 @@ fn the_lint_script_selects_the_whole_workspace() {
     let lint = devenv_script(&devenv, "lint");
     let lines = clippy_lines(&lint);
 
+    let whole = lines.iter().filter(|l| !l.contains(PLUGIN_PROTOCOL));
     assert!(
-        lines.len() >= 3,
-        "expected at least three clippy invocations in `lint` (default features, \
-         --all-features, --no-default-features); found {lines:?}"
+        whole.count() >= 3,
+        "expected at least three whole-workspace clippy invocations in `lint` \
+         (default features, --all-features, --no-default-features); found {lines:?}"
     );
     for line in &lines {
         assert!(
-            line.contains("--workspace"),
+            line.contains("--workspace") || line.contains(PLUGIN_PROTOCOL),
             "`{line}` omits --workspace. The repo root is itself a package, so \
              cargo would select only the root package: members' libs get linted \
              with no lints applied and their test targets are never built."
@@ -414,7 +438,8 @@ fn fix_selects_the_same_code_as_lint() {
              `cargo clippy --fix`"
         );
         assert!(
-            line.contains("--workspace") && line.contains("--all-targets"),
+            (line.contains("--workspace") || line.contains(PLUGIN_PROTOCOL))
+                && line.contains("--all-targets"),
             "`{line}` does not select the whole workspace and every target, so \
              `fix` cannot reach the code `lint` fails on"
         );
@@ -435,10 +460,9 @@ fn fix_selects_the_same_code_as_lint() {
     let lint_lines = clippy_lines(&lint);
 
     assert!(
-        fix_lines
-            .iter()
-            .any(|line| !line.contains("--all-features")
-                && !line.contains("--no-default-features")),
+        fix_lines.iter().any(|line| !line.contains("--all-features")
+            && !line.contains("--no-default-features")
+            && !line.contains(PLUGIN_PROTOCOL)),
         "`fix` has no default-feature pass, so it cannot fix anything `lint`'s \
          first and largest pass reports. Found {fix_lines:?}"
     );

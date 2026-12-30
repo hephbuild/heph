@@ -505,8 +505,7 @@ impl GoDownloadDriver {
             def.toolchain_probe.as_ref(),
         );
         let mut log = ToolLog::new(&mut req.request);
-        let runner =
-            crate::plugingo::runner::runner_ref(req.request.request_id, def.runner.as_ref());
+        let runner = crate::plugingo::runner::runner_ref(&req.request, def.runner.as_ref());
         let crate::plugingo::toolchain::GoToolchain { go: go_bin, goroot } = toolchain.await?;
 
         let gomodcache = crate::plugingo::toolchain::scratch_dir(req, "GOMODCACHE")?;

@@ -115,6 +115,7 @@ fn section_entry<'a>(s: &'a ConfigSection, key: &str) -> anyhow::Result<&'a str>
         .ok_or_else(|| anyhow::anyhow!("a kubeconfig section has no `{key}`"))
 }
 
+#[async_trait::async_trait]
 impl CredentialPresenter for Kubernetes {
     fn name(&self) -> &str {
         "kubernetes"
@@ -146,7 +147,7 @@ impl CredentialPresenter for Kubernetes {
     /// presenting one user are refused, naming both. Without one, nothing
     /// calls back into heph unless the presentation's own `files` or `env`
     /// place the callback.
-    fn check(&self, req: &CheckRequest) -> anyhow::Result<Vec<Claim>> {
+    async fn check(&self, req: &CheckRequest) -> anyhow::Result<Vec<Claim>> {
         let user = config_user(&req.config)?;
         no_deferred(COMPONENT, &req.config, &[])?;
         if let Some(user) = user {
@@ -175,7 +176,7 @@ impl CredentialPresenter for Kubernetes {
 
     /// With a `user`, one section naming it and this credential's callback
     /// argv; the kubeconfig itself is the merge's. Without one, nothing.
-    fn present(&self, req: &PresentRequest) -> anyhow::Result<Rendered> {
+    async fn present(&self, req: &PresentRequest) -> anyhow::Result<Rendered> {
         let Some(user) = config_user(&req.config)? else {
             return Ok(Rendered::default());
         };
@@ -202,7 +203,7 @@ impl CredentialPresenter for Kubernetes {
     ///
     /// A user two credentials present is refused, naming both: kubectl takes
     /// the first definition of a name, so one identity would silently lose.
-    fn merge(&self, req: &MergeRequest) -> anyhow::Result<Merged> {
+    async fn merge(&self, req: &MergeRequest) -> anyhow::Result<Merged> {
         let mut by_user: BTreeMap<&str, (&str, &str, Vec<String>)> = BTreeMap::new();
         for part in &req.parts {
             for s in &part.sections {
@@ -259,7 +260,7 @@ impl CredentialPresenter for Kubernetes {
     /// Pure format: heph knows nothing about Kubernetes beyond this shape and
     /// the kubeconfig stanza that names it. kubectl caches the token until
     /// `expirationTimestamp` and then calls again.
-    fn respond(&self, req: &RespondRequest) -> anyhow::Result<Vec<u8>> {
+    async fn respond(&self, req: &RespondRequest) -> anyhow::Result<Vec<u8>> {
         let m = &req.material;
         let token = require(m, KUBERNETES_TOKEN, "token")?;
         let mut status = serde_json::json!({ "token": token });

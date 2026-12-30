@@ -1,3 +1,6 @@
+//! Loading plugins as the config lists them: in which order, what is downloaded and what comes from
+//! the store, and how a load fails. The downloads are from a server in the test.
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;

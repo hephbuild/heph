@@ -57,6 +57,7 @@ pub const MAX_ATTACH_ENTRIES: usize = 32;
 
 /// A declared param.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+#[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub struct ParamDecl {
     /// The value an address that omits the param gets. `None` makes the param
     /// required, and its target a family (D8).
@@ -71,6 +72,7 @@ impl ParamDecl {
 
 /// What a target declares, as declared, before any check.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub struct MetaDecl {
     pub doc: Option<String>,
     /// Name to default, in declaration order.
@@ -83,8 +85,36 @@ pub struct MetaDecl {
     pub listed_args: Vec<String>,
 }
 
+impl MetaDecl {
+    pub fn with_doc(mut self, doc: impl Into<String>) -> Self {
+        self.doc = Some(doc.into());
+        self
+    }
+
+    pub fn with_params(mut self, params: Vec<(String, Option<String>)>) -> Self {
+        self.params = params;
+        self
+    }
+
+    pub fn with_attach(mut self, attach: Vec<AttachDecl>) -> Self {
+        self.attach = attach;
+        self
+    }
+
+    pub fn with_endpoints(mut self, endpoints: Vec<EndpointDecl>) -> Self {
+        self.endpoints = endpoints;
+        self
+    }
+
+    pub fn with_listed_args(mut self, listed_args: Vec<String>) -> Self {
+        self.listed_args = listed_args;
+        self
+    }
+}
+
 /// A target's checked metadata.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub struct TargetMeta {
     pub doc: Option<Doc>,
     pub params: BTreeMap<ParamName, ParamDecl>,
@@ -102,10 +132,12 @@ pub struct TargetMeta {
 /// `attach: {0}`) does not also make it its `source`: a reader walking the
 /// chain would say it twice.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub enum MetaError {
     #[error("params: {0}")]
     ParamName(InvalidParamName),
     #[error("param `{name}` default: {error}")]
+    #[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
     ParamDefault {
         name: String,
         error: InvalidParamValue,
@@ -124,8 +156,10 @@ pub enum MetaError {
         "attach: bind `{key}` is not a declared param; declare it in `params`, e.g. \
          `params = {{\"{key}\": heph.core.param()}}`"
     )]
+    #[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
     BindUndeclared { key: String },
     #[error("attach: bind `{key}` is an arg the target is listed with, which a bind cannot set")]
+    #[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
     BindListedArg { key: String },
     #[error("endpoints: {0}")]
     EndpointName(InvalidEndpointName),
@@ -138,13 +172,16 @@ pub enum MetaError {
          digits or `-`",
         .protocol.escape_debug()
     )]
+    #[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
     EndpointProtocol { name: String, protocol: String },
     #[error("endpoint `{name}`: port {port} is not a port; it must be 1 to 65535")]
+    #[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
     EndpointPort { name: String, port: i64 },
     #[error(
         "endpoints `{first}` and `{second}` both default to port {port}; each endpoint needs its \
          own, or two of them would bind the same one"
     )]
+    #[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
     EndpointPortShared {
         first: String,
         second: String,
@@ -154,6 +191,7 @@ pub enum MetaError {
         "endpoint `{name}`: program `{}` is not a target address, e.g. `//pkg:bin`",
         .program.escape_debug()
     )]
+    #[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
     EndpointProgram { name: String, program: String },
 }
 
@@ -212,9 +250,11 @@ fn check_endpoint(decl: &EndpointDecl) -> Result<EndpointSpec, MetaError> {
 
 /// A checked declaration and what normalizing its doc changed.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub struct Checked {
     /// `None` when nothing is declared: no doc, no params, no attach, no
-    /// endpoints. The common target carries no metadata and costs one `None`.
+    /// endpoints, no listed args. The common target carries no metadata and
+    /// costs one `None`.
     pub meta: Option<TargetMeta>,
     pub warnings: Vec<DocWarning>,
 }
@@ -233,6 +273,7 @@ impl TargetMeta {
             && decl.params.is_empty()
             && decl.attach.is_empty()
             && decl.endpoints.is_empty()
+            && decl.listed_args.is_empty()
         {
             return Ok(Checked {
                 meta: None,
@@ -702,11 +743,17 @@ mod tests {
     fn nothing_declared_is_none() {
         let c = TargetMeta::check(&MetaDecl {
             doc: Some("  \n ".into()),
-            listed_args: vec!["v".into()],
             ..MetaDecl::default()
         })
         .expect("ok");
         assert_eq!(c.meta, None);
+        // Listed args are something: an address may have them.
+        let listed = meta(MetaDecl {
+            listed_args: vec!["v".into()],
+            ..MetaDecl::default()
+        })
+        .expect("ok");
+        assert_eq!(TargetMeta::title(Some(&listed), "build"), "build");
         assert_eq!(TargetMeta::title(None, "build"), "build");
         let m = meta(MetaDecl {
             doc: Some("Run test\n\nbody".into()),

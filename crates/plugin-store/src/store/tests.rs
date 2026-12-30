@@ -1,3 +1,6 @@
+//! What the store builds of an asset and what it refuses, builds at the same time, and what is
+//! removed when.
+
 use super::*;
 use crate::files::FILES_HEADER;
 use crate::key::unpack_version;
@@ -1194,11 +1197,7 @@ fn tree_collisions_refused() {
         ),
         (
             "dotted I",
-            tar_of(&[("\u{130}", f, 0o644), ("i", f, 0o644)]),
-        ),
-        (
-            "dotless i",
-            tar_of(&[("\u{131}", f, 0o644), ("I", f, 0o644)]),
+            tar_of(&[("\u{130}", f, 0o644), ("i\u{307}", f, 0o644)]),
         ),
     ];
     let tmp = hcore::fsutil::tempdir().unwrap();

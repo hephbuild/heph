@@ -1,0 +1,120 @@
+edition = "2024";
+
+// Functions: what a plugin adds to BUILD files as `heph.<plugin>.<name>(…)`. A function returns a
+// value, and may declare targets and states for the package that called it.
+package heph.protocol;
+
+import "protocol/common.proto";
+import "protocol/options.proto";
+import "protocol/spec.proto";
+import "protocol/value.proto";
+
+service Function {
+  option (heph.object) = {
+    name: "function"
+    exported_by: PLUGIN
+    kind: "function"
+    component: true
+  };
+
+  // Calls the function. What it answers may depend on the request, the plugin's options, the system
+  // and architecture it runs on, and, if its `doc` says so, files of the workspace; on nothing else:
+  // no environment, clock, network or file outside the workspace, and not `request_id`. The answer
+  // ends up in cache keys, so it holds no absolute path. heph may use an answer again instead of
+  // calling. Nobody checks any of this, and a function that breaks it gives wrong or useless cache
+  // entries.
+  rpc Call(CallRequest) returns (CallReply) {
+    option (heph.op) = {
+      id: 12
+      kind: START
+      feature: "function"
+    };
+  }
+}
+
+// What a function says about itself in `create`'s reply. Its name is `Component.name`.
+message FunctionDecl {
+  FnSignature signature = 1;
+  // Markdown for the editor. Absent: none.
+  string doc = 2;
+}
+
+// What a function takes and returns. heph checks a call in a BUILD file against it, and the value
+// that comes back.
+message FnSignature {
+  // Taken by position only.
+  repeated Param positional = 1;
+  // Taken by name only, in the order they are shown. A name is there once.
+  repeated Param named = 2;
+  // Takes any number of arguments behind `positional`, each of them of its type. It has no default.
+  // Absent: there can be no more than `positional` says.
+  Param variadic = 3;
+  ParamType returns = 4;
+}
+
+message Param {
+  // For one that is taken by position or as the rest: only shown.
+  string name = 1;
+  ParamType ty = 2;
+  // The value it has when a call in a BUILD file leaves it out. heph does not check it against `ty`,
+  // so null can stand for "left out" whatever the type is. Absent: the argument is required.
+  Value default = 3;
+}
+
+message CallRequest {
+  // As in `provider.proto`: the request of heph's that the call serves. Absent: none.
+  string request_id = 1;
+  // The package whose BUILD file is being read, as `Addr.package`.
+  string package = 2;
+  // The arguments. For a call in a BUILD file they fit the signature, and what was left out is there
+  // with its default. A call that another function made (`heph.call_function`) comes as that function
+  // wrote it: there may be too many, too few or others.
+  repeated Value positional = 3;
+  map<string, Value> named = 4;
+}
+
+// What a function answers. The targets and states become a part of the package, as if its BUILD file
+// had them in the place of the call, and are checked in the same way; if one is refused, none is
+// taken. A function that calls another one (`heph.call_function`) passes on here what that one
+// declared.
+message CallReply {
+  // What the call evaluates to. Null for a function that has nothing to say.
+  Value value = 1;
+  // In any order. Two with one name fail the call.
+  repeated DeclaredTarget targets = 2;
+  // In any order. Two for one provider fail the call.
+  repeated DeclaredState states = 3;
+}
+
+// A target that a function declares: the arguments of a `target(…)`. An address in it may be written
+// as in a BUILD file, relative to the package.
+message DeclaredTarget {
+  string name = 1;
+  // The driver that runs it, by the name a BUILD file uses. Never empty. Absent: the default of the
+  // package.
+  string driver = 2;
+  // Their order and doubles mean nothing.
+  repeated string labels = 3;
+  // What `target(transitive = …)` takes; heph reads both with the same code. Absent or null: nothing.
+  Value transitive = 4;
+  // Absent: it runs without asking.
+  Approval approval = 5;
+  // The driver's options. An argument that `target(…)` keeps for itself, such as `name` or `labels`,
+  // fails the call here.
+  map<string, Value> config = 6;
+  // What the target is for, as `TargetDoc.text`. Absent or empty: not said.
+  string doc = 7;
+  // In the order they are declared; a name is there once.
+  repeated MetaParam params = 8;
+  repeated AttachEntry attach = 9;
+  // In the order they are declared; a name is there once. Unlike elsewhere, `EndpointDecl.program_addr`
+  // may be a relative address.
+  repeated EndpointDecl endpoints = 10;
+}
+
+// What a function says about the package to a provider: the arguments of a `provider_state(…)`.
+message DeclaredState {
+  // The name of the provider it is for.
+  string provider = 1;
+  map<string, Value> state = 2;
+}

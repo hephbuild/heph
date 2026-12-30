@@ -11,7 +11,7 @@ hcore = { package = "core", path = "../core" }
 hmodel = { package = "model", path = "../model" }
 hplugin = { package = "plugin", path = "../plugin" }
 hproc = { package = "proc", path = "../proc" }
-hdriver-support = { package = "driver-support", path = "../driver-support" }
+hdriver-support = { package = "driver-support", path = "../driver-support", features = ["in-tree"] }
 anyhow = "1.0.104"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1.0"
@@ -21,4 +21,5 @@ xxhash-rust = { version = "0.8.21", features = ["xxh3", "std"] }
 tokio = { version = "1.54.1", features = ["rt", "rt-multi-thread", "io-util", "process", "macros", "sync", "fs"] }
 
 [dev-dependencies]
+hdriver-support = { package = "driver-support", path = "../driver-support", features = ["test-support"] }
 tempfile = "3"

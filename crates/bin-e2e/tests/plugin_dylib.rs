@@ -1828,7 +1828,7 @@ fn a_plugin_from_another_abi_is_refused() {
 ///
 /// The allotment rides `ManagedRunRequest.allotment` (field 15, since 0.17.4)
 /// from the host's run request, through the stabby seam, into the cdylib's own
-/// managed layer. `convert.rs`'s round-trip proves the encoding; only a real
+/// managed layer. `convert_stabby.rs`'s round-trip proves the encoding; only a real
 /// `dlopen` proves the host fills the field and the plugin's copy of the SDK
 /// reads it. The test cdylib's `allot` driver writes what it was told into its
 /// output (each granted pool as `<pool>=<amount>`, or `told-nothing`).

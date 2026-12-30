@@ -1,0 +1,174 @@
+edition = "2024";
+
+// Runners: what starts a target's command in another environment, such as a container.
+//
+// A target names a runner by the address of a target whose single output is a `runner.json`. That file
+// names the component (`runner`), describes the environment (`fingerprint`) and holds what the
+// component needs to know (`config`). Its content is in the cache key of every target that uses it,
+// and it is all that the key knows of the environment. So a runner gives a target nothing that can
+// change its output and that would not have changed the file: what it reads from the machine at the
+// time of a call, and what else a call tells it, is in no key.
+package heph.protocol;
+
+import "protocol/common.proto";
+import "protocol/options.proto";
+import "protocol/value.proto";
+
+service Runner {
+  option (heph.object) = {
+    name: "runner"
+    exported_by: PLUGIN
+    kind: "runner"
+    component: true
+  };
+
+  // Turns the command of a target into the one that is started instead. Called before each start. Many
+  // calls can be under way at once, for one environment too. The first may take long: this is where a
+  // runner starts the environment, which it keeps for the calls after it.
+  rpc Prepare(RunnerPrepareRequest) returns (RunnerPrepareReply) {
+    option (heph.op) = {
+      id: 15
+      kind: START
+      feature: "runner"
+    };
+  }
+
+  // How a process of a target reaches something that heph listens on. Asked before the target's
+  // command is started, and only for a run that has a credential presented that way. It depends on
+  // where the target really runs, so a runner that does not know says that it cannot. A failed call is
+  // taken for that too.
+  rpc HostRoute(HostRouteRequest) returns (HostRouteReply) {
+    option (heph.op) = {
+      id: 16
+      kind: START
+      feature: "runner.host_route"
+    };
+  }
+
+  // Ends every environment that the runner has started, and replies when they are gone. Called once,
+  // when heph is done; no other op of the runner is called after it. heph does not wait forever, and
+  // it does not call this when it is killed.
+  rpc Shutdown(ShutdownRequest) returns (ShutdownReply) {
+    option (heph.op) = {
+      id: 17
+      kind: START
+      feature: "runner"
+    };
+  }
+}
+
+// What a plugin says about a runner when it is loaded. No cache key covers it.
+message RunnerDecl {
+  // The target does not get the environment of the command that `runner.prepare` answers with, but one
+  // that heph cannot see, such as a container's: the runner puts the target's variables into it
+  // itself, and the target's `PATH` before the one there. heph then adds neither
+  // `PrepareExecRequest.path_suffix` nor `path_fallback` to the command's `PATH`. If there is a suffix, it
+  // sets the variable `HEPH_RUNNER_PATH_SUFFIX` in the command that the runner answered with. That is for
+  // heph's own agent, and any other runner can ignore it. Absent: no.
+  bool supplies_environment = 1;
+  // A target keeps the credential files that it started with when heph puts new ones in their place,
+  // as it does before they expire: true for a runner that copies them or mounts single files, false
+  // where the target sees heph's directory itself. Only decides what heph says about a refresh. Absent:
+  // yes, so that heph never claims one that the target may not see.
+  bool pins_presented_files = 2;
+}
+
+// A process to be started. It may hold secrets, in `args` and above all in `env`, so nobody logs it.
+message Command {
+  // A path, from `cwd` if it is not absolute; or a name without `/`, which is looked for on the `PATH`
+  // in `env`.
+  bytes program = 1;
+  // What comes after the program's own name.
+  repeated bytes args = 2 [(heph.secret) = true];
+  // All of its environment: nothing is added from the process that starts it. Of two with one key, the
+  // later one holds, as when a process gets them; the order means nothing else.
+  repeated EnvVar env = 3;
+  // The directory to start it in.
+  bytes cwd = 4;
+}
+
+message RunnerPrepareRequest {
+  // Names the engine's request that the command is run for, as `RunRequest.request_id` does for the run.
+  // Opaque. Absent: none.
+  string request_id = 1;
+  // The target that wrote the `runner.json`. Two addresses with one `fingerprint` are two
+  // environments. In no key, as it is.
+  Addr addr = 2;
+  // `fingerprint` of the `runner.json`: another one is another environment. Never empty. In the key of
+  // the targets that use the runner.
+  string fingerprint = 3;
+  // `config` of the `runner.json`, which heph does not check: the runner fails the call for one it
+  // cannot read. Null where the file has none. A whole number is an `int_val` if it fits there, else a
+  // `uint_val`; never a `template`. In the key, as `fingerprint`.
+  Value config = 4;
+  // The target's command, as it would be started without a runner. What the target asked for in it is
+  // in its key. Paths are not, nor are credentials: they belong to this run.
+  Command command = 5;
+  // The three standard streams of the process are one terminal, which the target may treat as its own.
+  // The runner cannot change that, but one that puts something between the two has to hand a terminal
+  // on. In no key.
+  bool tty = 6;
+  // Directories that the target has to see under the same paths, with all that is below them, and
+  // write to: the target's sandbox is in one. They win over what `config` puts there. They belong
+  // to the environment as `addr` and `fingerprint` do: a call with others cannot use one started for
+  // these. In no key, since they are paths of this machine. In the order of their bytes, each once.
+  repeated string visible_dirs = 7;
+}
+
+message RunnerPrepareReply {
+  // What to start in place of `RunnerPrepareRequest.command`, for this one start. What happens to its
+  // process has to happen to the target: it gets the three standard streams and the signals, and it ends
+  // as the target ends.
+  //
+  // What the target set in its environment wins over the runner's. Only `PATH` is put together, and heph
+  // sees to that in this command's `env`: the target's directories, or the driver's
+  // `PrepareExecRequest.path_fallback` where the target sets none; then the runner's; then the driver's
+  // `path_suffix`. If none of them gives one, the command has none. For a runner with
+  // `RunnerDecl.supplies_environment`, heph leaves out the driver's two.
+  Command command = 1;
+}
+
+message HostRouteRequest {
+  // As in `RunnerPrepareRequest`: which environment it is about. It may not be started yet.
+  Addr addr = 1;
+  string fingerprint = 2;
+  Value config = 3;
+  repeated string visible_dirs = 4;
+  HostEndpoint endpoint = 5;
+}
+
+// Something that heph listens on for one run, on the machine that heph runs on.
+message HostEndpoint {
+  message HelperSocket {
+    // A Unix socket.
+    bytes path = 1;
+    // The program that the target runs to talk to it: heph's own, on heph's machine. It has to be able
+    // to run where the target is.
+    bytes command = 2;
+  }
+
+  oneof kind {
+    Loopback loopback = 1;
+    HelperSocket helper_socket = 2;
+  }
+}
+
+message HostRouteReply {
+  message Direct {}
+  message Unreachable {
+    // Why, for the user, as the end of a sentence: "the container has a network of its own". Never
+    // empty.
+    string reason = 1;
+  }
+
+  oneof route {
+    // As it is: under the same address, or with the same socket and program.
+    Direct direct = 1;
+    // Not at all. heph fails the run and says why.
+    Unreachable unreachable = 2;
+  }
+}
+
+message ShutdownRequest {}
+
+message ShutdownReply {}

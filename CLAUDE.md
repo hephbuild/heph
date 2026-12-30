@@ -138,10 +138,10 @@ tst                                  # run all tests (excludes bin-e2e)
 e2e                                  # binary end-to-end suite (see below)
 lint                                 # lint
 fix                                  # format & apply lint fixes
-gen                                  # regenerate protobuf bindings (runs buf generate)
+gen                                  # regenerate protobuf bindings and the plugin protocol's code
 ```
 
-The `gen` script is a devenv-provided alias, assume its present. It must be run at the beginning of all sessions, or after any `.proto` file changes before building. It regenerates the checkout it is run from (the cargo workspace around the current directory), not `$DEVENV_ROOT`, so in a worktree run it from inside the worktree; no `DEVENV_ROOT=` override is needed.
+The `gen` script is a devenv-provided alias, assume its present. It must be run at the beginning of all sessions, or after any `.proto` file changes before building. It regenerates the checkout it is run from (the cargo workspace around the current directory), not `$DEVENV_ROOT`, so in a worktree run it from inside the worktree; no `DEVENV_ROOT=` override is needed. It also runs `tools/protogen`, which writes the plugin protocol's code into two ignored `generated/` directories of `crates/plugin-abi`: run it after a change to `proto/protocol` or `tools/protogen` too (a build with `plugin-protocol` says so if you forget). A file that comes out the same is left alone, so running it again costs no rebuild.
 
 `tst` runs every pass with `--no-fail-fast` and exits non-zero if any failed, so one red test binary no longer hides the rest; extra args pass through to every pass. Each pass is `cargo nextest run` followed by `cargo test --doc`, because nextest does not run doctests. Locally `tst` is still the whole workspace (minus `bin-e2e`). Its body spelled out as `cargo test --workspace` or `cargo nextest run --workspace` is the same suite, and the gate holds it to the same `HEPH_FULL_SUITE=1` opt-in.
 
@@ -187,7 +187,9 @@ It builds `--release`, so it is slow and disk-hungry on a cold tree. Don't run i
 - **`plugingo-e2e`** runs on linux/amd64: compiled once (`Go E2E build`) and run in three shards (`Go E2E k/3`), whose run counts `Go E2E count` checks against the archive. On darwin/arm64 and linux/arm64, `Test` runs three of its test binaries (`testmain`, `devenv_host_toolchain`, `staged_toolchain`) and one test of a fourth (`split_export`'s `split_binary_with_asm_and_x_sys_links`) as Go smoke tests in the same `tst` pass: their scope keeps `plugingo-e2e`, and the `ci-go-smoke` nextest profile (`.config/nextest.toml`) filters the crate down to those.
 - **bin-e2e** runs on all three, and gates only promotion to mainline. Artifacts reach the pre-release as each build finishes.
 
-macOS runners are scarce, so only `Build`, `Test` and `Binary E2E darwin/arm64` take one (`tests/root/ci_gate.rs` holds that list). `Lint darwin/arm64` runs on Linux: clippy never links, so `HEPH_LINT_TARGET=aarch64-apple-darwin lint` checks the macOS code from there, with zig as the build scripts' C compiler. That is the only cross lint; on a Mac, plain `lint` does the same check natively.
+- **`C layer <os>/<arch>`** and **`C layer Miri`** run the plugin interface's C layer under the sanitizers and Miri (`tools/c-layer/run.sh`, also by hand). They run every time, and pass at once when the run changed nothing they check: the `filters` of the `gate` job in `heph.yml` list those paths, and compare with `master`, not with the PR's base.
+
+macOS runners are scarce, so only `Build`, `Test`, `Binary E2E darwin/arm64` and, with something to check, `C layer darwin/arm64` take one (`tests/root/ci_gate.rs` holds that list). `Lint darwin/arm64` runs on Linux: clippy never links, so `HEPH_LINT_TARGET=aarch64-apple-darwin lint` checks the macOS code from there, with zig as the build scripts' C compiler. That is the only cross lint; on a Mac, plain `lint` does the same check natively.
 
 `Build` and `Test darwin/arm64` each run on the runner named by a repository variable, picked per job in the `gate` job (`<JOB>` is `BUILD` or `TEST`):
 

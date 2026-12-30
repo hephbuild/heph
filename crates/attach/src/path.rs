@@ -151,6 +151,39 @@ fn check_pattern<'t, P: wax::Pattern<'t>>(pattern: P) -> Result<(), wax::BuildEr
 mod tests {
     use super::*;
 
+    /// What `AttachEntry.files` of the plugin protocol promises: the pattern
+    /// parts it takes from `Path.glob` mean the same to wax.
+    #[test]
+    fn the_promised_pattern_parts_match_as_an_output_glob() {
+        for (glob, path, matches) in [
+            ("?.go", "a.go", true),
+            ("?.go", ".go", false),
+            ("?.go", "ab.go", false),
+            ("*.go", ".go", true),
+            ("*.go", ".a.go", true),
+            ("*.go", "d/a.go", false),
+            ("**/*.go", "a.go", true),
+            ("**/*.go", "d/e/a.go", true),
+            ("d/**/a.go", "d/a.go", true),
+            ("d/**/a.go", "da.go", false),
+            ("[ab].go", "b.go", true),
+            ("[a-c].go", "b.go", true),
+            ("[ab].go", "c.go", false),
+            ("[!ab].go", "c.go", true),
+            ("[!ab].go", "a.go", false),
+            ("[*].go", "*.go", true),
+            ("[*].go", "a.go", false),
+            ("[?].go", "?.go", true),
+        ] {
+            let attach = AttachGlob::new(glob).expect("an attach pattern");
+            assert_eq!(
+                attach.matches(Path::new(path)).expect("compiles"),
+                matches,
+                "`{glob}` on `{path}`"
+            );
+        }
+    }
+
     /// `attach_paths_stay_in_package`: the I7 path table.
     #[test]
     fn attach_paths_stay_in_package() {

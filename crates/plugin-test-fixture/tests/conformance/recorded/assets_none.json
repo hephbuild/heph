@@ -1,0 +1,15 @@
+{
+  "got": [
+    {"of":"//p:t wrote","ok":[]},
+    {"err":{"frames":["reading asset \"file\": this plugin was not loaded from a manifest, so it ships no files"]},"of":"//p:t"},
+    {"err":{"frames":["plugin function \"reads\"","reading asset \"file\": this plugin was not loaded from a manifest, so it ships no files"]},"of":"reads"}
+  ],
+  "sent": [
+    {"at":"create","req":{"home":null,"name":"fixture","options":{},"root":"<dir>/root"}},
+    {"at":"driver.run d","req":{"allotment":null,"args":null,"bare_inputs":0,"base_env":null,"credentials":[],"cwd":null,"deferred":{},"endpoints":{},"has_hashin":true,"has_request_id":true,"has_stderr":true,"has_stdin":true,"has_stdout":true,"inputs":[],"log_capture":true,"request_sandbox_dir":"<dir>/sandbox","sandbox_dir":"<dir>/sandbox","sandbox_pkg_dir":"<dir>/sandbox/ws/p","sandbox_ws_dir":"<dir>/sandbox/ws","scratch":[],"stdio":"Captured","target":{"addr":"//p:t","entrypoint":null,"hash":"hash","inputs":[],"outputs":[],"raw_def":null,"support_files":[],"transparent":false},"tree_root_path":"<dir>/root","winsize":null}},
+    {"asset":{"err":{"frames":["reading asset \"file\": this plugin was not loaded from a manifest, so it ships no files"]}},"at":"driver.run d"},
+    {"at":"function.call reads","req":{"named":{},"pkg":"p","positional":[],"root":"<dir>/root"}},
+    {"asset":{"err":{"frames":["reading asset \"file\": this plugin was not loaded from a manifest, so it ships no files"]}},"at":"function.call reads"},
+    {"at":"gone","req":null}
+  ]
+}

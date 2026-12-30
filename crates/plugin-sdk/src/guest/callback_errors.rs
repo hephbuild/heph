@@ -2,7 +2,7 @@
 //! the plugin, as the host decodes it. Each test crosses the seam both ways:
 //! the host's executor behind [`HostExecutor`](hplugin_stabby::host::HostExecutor)
 //! (`StableRemoteProvider::list` wraps it), the plugin's provider behind
-//! [`make_dyn_provider`](crate::serve::make_dyn_provider), whose `list` calls the
+//! [`make_dyn_provider`](crate::old_serve::make_dyn_provider), whose `list` calls the
 //! callback and returns its error under a context of its own.
 
 use anyhow::Result;
@@ -20,7 +20,7 @@ use hplugin::provider::{
     ProviderExecutor, State,
 };
 use hplugin_stabby::load_stable::StableRemoteProvider;
-use plugin_abi::convert::HostCapabilities;
+use plugin_abi::convert_stabby::HostCapabilities;
 use std::sync::Arc;
 
 /// Every executor callback the guest wraps.
@@ -116,7 +116,7 @@ fn list_error(callback: &str, host: fn() -> anyhow::Error) -> anyhow::Error {
 
 fn list_error_of_host(callback: &str, host: fn() -> anyhow::Error) -> anyhow::Error {
     let provider = StableRemoteProvider::new(
-        crate::serve::make_dyn_plugin_provider("cb", Arc::new(CallsBack)),
+        crate::old_serve::make_dyn_plugin_provider("cb", Arc::new(CallsBack)),
         "cb",
     )
     .expect("load");
@@ -152,7 +152,7 @@ fn callback_error_is_the_plugins_with_the_hosts_chain_as_causes() {
     for callback in CALLBACKS {
         let err = list_error(callback, host);
         assert!(
-            !is_cancelled(&err) && !plugin_abi::convert::is_cycle(&err),
+            !is_cancelled(&err) && !plugin_abi::convert_stabby::is_cycle(&err),
             "{callback}: {err:#}"
         );
         let d =
@@ -162,8 +162,10 @@ fn callback_error_is_the_plugins_with_the_hosts_chain_as_causes() {
             d.message,
             format!("plugin `cb`: host callback `{callback}` failed"),
         );
-        let chain =
-            plugin_abi::convert::chain_frames(&err, Some(plugin_abi::convert::Typed::Diagnostic));
+        let chain = plugin_abi::convert_stabby::chain_frames(
+            &err,
+            Some(plugin_abi::convert_stabby::Typed::Diagnostic),
+        );
         assert_eq!(chain.frames, [format!("listing via {callback}")]);
         let [ctx, cause] = &chain.causes[..] else {
             panic!("{callback}: the host's two frames: {:?}", chain.causes);
@@ -215,7 +217,10 @@ fn callback_cycle_returns_as_kind_cycle() {
     }
     for callback in CALLBACKS {
         let err = list_error(callback, host);
-        assert!(plugin_abi::convert::is_cycle(&err), "{callback}: {err:#}");
+        assert!(
+            plugin_abi::convert_stabby::is_cycle(&err),
+            "{callback}: {err:#}"
+        );
         assert!(!is_cancelled(&err), "{callback}: {err:#}");
         let cycle = hcore::hmemoizer::downcast_chain_ref::<CycleError>(&err).expect("the cycle");
         assert_eq!(cycle.path, vec![dep()], "{callback}: {err:#}");
@@ -312,7 +317,7 @@ fn callback_cycle_ring_out_of_bounds_is_not_kept() {
     }
     fn long() -> anyhow::Error {
         anyhow::Error::new(CycleError {
-            path: vec![dep(); plugin_abi::convert::CYCLE_PATH_CAP + 1],
+            path: vec![dep(); plugin_abi::convert_stabby::CYCLE_PATH_CAP + 1],
         })
         .context("host resolving //dep:x")
     }
@@ -345,12 +350,12 @@ fn callback_cycle_ring_at_the_caps_is_kept() {
     fn at_caps() -> anyhow::Error {
         let a = Addr::new(PkgBuf::from("p"), "a".to_string(), Default::default());
         anyhow::Error::new(CycleError {
-            path: vec![a; plugin_abi::convert::CYCLE_PATH_CAP],
+            path: vec![a; plugin_abi::convert_stabby::CYCLE_PATH_CAP],
         })
         .context("host resolving //dep:x")
     }
     assert_eq!(
-        plugin_abi::convert::CYCLE_PATH_CAP * 2,
+        plugin_abi::convert_stabby::CYCLE_PATH_CAP * 2,
         hcore::diagnostic::MESSAGE_CAP,
         "the ring sits at both bounds"
     );
@@ -359,7 +364,7 @@ fn callback_cycle_ring_at_the_caps_is_kept() {
         let cycle = hcore::hmemoizer::downcast_chain_ref::<CycleError>(&err).expect("the cycle");
         assert_eq!(
             cycle.path.len(),
-            plugin_abi::convert::CYCLE_PATH_CAP,
+            plugin_abi::convert_stabby::CYCLE_PATH_CAP,
             "{callback}"
         );
         assert_eq!(
@@ -376,7 +381,7 @@ fn callback_cycle_ring_at_the_caps_is_kept() {
 /// themselves, with the host's frames above and below them as they came.
 #[test]
 fn a_callback_failure_crosses_on_frame_for_frame() {
-    use plugin_abi::convert::{
+    use plugin_abi::convert_stabby::{
         ChainFrames, Typed, addr_to_pb, chain_frames, error_from_pb_of, error_to_pb,
     };
     use plugin_abi::pb;

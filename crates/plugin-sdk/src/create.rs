@@ -8,7 +8,7 @@
 
 use hplugin_stabby::abi::PluginComponents;
 use hplugin_stabby::seam::encode_svec;
-use plugin_abi::convert::{self, CreateConfig};
+use plugin_abi::convert_stabby::{self, CreateConfig};
 
 /// Decode `cfg` (recording the host's capabilities, as
 /// [`create_config_from_bytes`](crate::stabby::create_config_from_bytes)
@@ -48,7 +48,7 @@ pub fn create_entry(
 /// A bundle that exports nothing and reports `err` in `meta`.
 fn failed(err: &anyhow::Error) -> PluginComponents {
     PluginComponents {
-        meta: encode_svec(&convert::create_error_meta(err)),
+        meta: encode_svec(&convert_stabby::create_error_meta(err)),
         ..PluginComponents::empty()
     }
 }
@@ -56,10 +56,10 @@ fn failed(err: &anyhow::Error) -> PluginComponents {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use plugin_abi::convert::create_error_from_meta;
+    use plugin_abi::convert_stabby::create_error_from_meta;
 
     fn cfg() -> Vec<u8> {
-        buffa::Message::encode_to_vec(&convert::create_config_to_pb(&CreateConfig::new(
+        buffa::Message::encode_to_vec(&convert_stabby::create_config_to_pb(&CreateConfig::new(
             "/ws",
             "/ws/.heph",
             "p",

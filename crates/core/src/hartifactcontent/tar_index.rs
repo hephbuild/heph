@@ -28,6 +28,19 @@ pub struct TarIndex {
     pub entries: BTreeMap<PathBuf, IndexEntry>,
 }
 
+/// The mode of an entry. A link has none of its own, so what its header says is
+/// not read. Any other entry whose mode field is empty has the default.
+pub(super) fn entry_mode(header: &tar::Header) -> std::io::Result<u32> {
+    let kind = header.entry_type();
+    if kind.is_symlink() {
+        return Ok(0o777);
+    }
+    if header.as_old().mode.iter().all(|b| matches!(b, 0 | b' ')) {
+        return Ok(if kind.is_dir() { 0o755 } else { 0o644 });
+    }
+    header.mode()
+}
+
 impl TarIndex {
     pub fn build<R: Read + Seek>(reader: R) -> anyhow::Result<Self> {
         let mut archive = tar::Archive::new(reader);
@@ -40,7 +53,7 @@ impl TarIndex {
             let header = entry.header();
             let entry_type = header.entry_type();
             let path: PathBuf = entry.path().context("decode tar entry path")?.into_owned();
-            let mode = header.mode().context("read tar entry mode")?;
+            let mode = entry_mode(header).context("read tar entry mode")?;
             let size = header.size().context("read tar entry size")?;
             let data_offset = entry.raw_file_position();
 
@@ -102,6 +115,75 @@ mod tests {
         let mut buf = Vec::new();
         packer.pack(&mut buf).expect("pack");
         buf
+    }
+
+    /// `tar::Header::new_gnu` leaves the mode empty, so a writer that forgets it
+    /// makes such an archive. The index and the walk both read it, alike.
+    #[test]
+    fn an_entry_without_a_mode_has_the_default() {
+        use crate::hartifactcontent::WalkEntryKind;
+        use crate::hartifactcontent::tar::TarWalker;
+
+        let mut b = tar::Builder::new(Vec::new());
+        let header = |kind, size| {
+            let mut h = tar::Header::new_gnu();
+            h.set_entry_type(kind);
+            h.set_size(size);
+            h
+        };
+        let mut dir = header(tar::EntryType::Directory, 0);
+        b.append_data(&mut dir, "d/", std::io::empty())
+            .expect("dir");
+        let mut file = header(tar::EntryType::Regular, 1);
+        b.append_data(&mut file, "d/f", &b"x"[..]).expect("file");
+        let mut link = header(tar::EntryType::Symlink, 0);
+        b.append_link(&mut link, "d/l", "f").expect("link");
+        let mut odd = header(tar::EntryType::Symlink, 0);
+        odd.as_old_mut().mode = *b"no mode!";
+        b.append_link(&mut odd, "d/odd", "f").expect("link");
+        let bytes = b.into_inner().expect("finish");
+
+        let index = TarIndex::build(Cursor::new(bytes.clone())).expect("the index");
+        let modes: Vec<_> = index
+            .entries
+            .iter()
+            .map(|(path, e)| (path.to_str().expect("utf-8"), e.mode))
+            .collect();
+        let want = [
+            ("d/", 0o755),
+            ("d/f", 0o644),
+            ("d/l", 0o777),
+            ("d/odd", 0o777),
+        ];
+        assert_eq!(modes, want);
+        let walked: Vec<_> = TarWalker::new(Cursor::new(bytes))
+            .expect("walker")
+            .map(|e| {
+                let e = e.expect("entry");
+                let x = matches!(e.kind, WalkEntryKind::File { x: true, .. });
+                (e.path, x)
+            })
+            .collect();
+        assert_eq!(
+            walked,
+            ["d/f", "d/l", "d/odd"].map(|path| (PathBuf::from(path), false))
+        );
+    }
+
+    /// A mode that is there and is no number is a broken archive, still.
+    #[test]
+    fn a_broken_mode_of_a_file_is_refused() {
+        let mut b = tar::Builder::new(Vec::new());
+        let mut h = tar::Header::new_gnu();
+        h.set_size(0);
+        h.as_old_mut().mode = *b"no mode!";
+        b.append_data(&mut h, "f", std::io::empty()).expect("file");
+        let bytes = b.into_inner().expect("finish");
+        let why = TarIndex::build(Cursor::new(bytes)).expect_err("not a mode");
+        assert!(
+            format!("{why:#}").contains("read tar entry mode"),
+            "{why:#}"
+        );
     }
 
     #[test]

@@ -330,7 +330,7 @@ fn parse_helper(v: &Value) -> anyhow::Result<Option<Helper>> {
     };
     let h = match v {
         Value::Null() => return Ok(None),
-        Value::String(_) => Helper {
+        Value::String(_) | Value::Template(_) => Helper {
             presenter: String::from_spec_value(v).context("credential `present.helper`")?,
             config: BTreeMap::new(),
         },
@@ -405,6 +405,7 @@ fn to_json(v: &Value) -> anyhow::Result<serde_json::Value> {
                 .ok_or_else(|| anyhow::anyhow!("{f} has no JSON form"))?,
         ),
         Value::String(s) => J::String(s.clone()),
+        Value::Template(t) => J::String(t.text().to_owned()),
         Value::List(items) => J::Array(items.iter().map(to_json).collect::<anyhow::Result<_>>()?),
         // A BUILD dict is a `HashMap`, and the resolution key covers this
         // JSON: build the object from a sorted iterator, so its key order is
@@ -444,6 +445,24 @@ pub(crate) fn str_map(v: &Value, what: &str) -> anyhow::Result<BTreeMap<String, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The resolution key covers this JSON: a template is its text in it. In a
+    /// source's options (`component_config`) a template is refused, as its
+    /// text is.
+    #[test]
+    fn a_template_hashes_as_its_text() {
+        let text = "${read://a:b}";
+        let template = Value::Template(Box::new(
+            hcore::references::Template::of(text).expect("splits"),
+        ));
+        let nested = |v| map(&[("user", Value::List(vec![v]))]);
+        assert_eq!(
+            to_json(&nested(template.clone())).expect("json"),
+            to_json(&nested(s(text))).expect("json")
+        );
+        let refused = |v: &Value| format!("{:#}", string(v, "sources[0].x").expect_err("refused"));
+        assert_eq!(refused(&template), refused(&s(text)));
+    }
 
     fn map(pairs: &[(&str, Value)]) -> Value {
         Value::Map(

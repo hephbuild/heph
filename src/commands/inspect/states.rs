@@ -37,6 +37,7 @@ pub struct Args {
 fn value_to_json(v: &Value) -> serde_json::Value {
     match v {
         Value::String(s) => serde_json::Value::String(s.clone()),
+        Value::Template(t) => serde_json::Value::String(t.text().to_owned()),
         Value::Bool(b) => serde_json::Value::Bool(*b),
         Value::Int(i) => serde_json::Value::from(*i),
         Value::Uint(u) => serde_json::Value::from(*u),
@@ -228,6 +229,13 @@ mod tests {
     use super::*;
     use crate::engine::provider::State;
     use std::collections::HashMap;
+
+    #[test]
+    fn a_template_prints_as_its_text() {
+        let text = "a${read://a:b}";
+        let t = hcore::references::Template::of(text).expect("holds a reference");
+        assert_eq!(value_to_json(&Value::Template(Box::new(t))), text);
+    }
 
     fn state(pkg: &str, provider: &str, fields: &[(&str, Value)]) -> State {
         State {

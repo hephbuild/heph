@@ -29,6 +29,7 @@ mod tests;
 use crate::pluginfs::is_fs_addr;
 use anyhow::Context as _;
 use async_trait::async_trait;
+use hcore::case_clash::{self, CaseNames};
 use hcore::hartifactcontent::{Content, PathFilter, PathMapping, ViewContent};
 use hcore::hasync::Cancellable;
 use hcore::htvalue::signature::ParamType;
@@ -42,10 +43,9 @@ use hplugin::driver::{
     },
 };
 use hplugin::htspec::Spec;
-use hwalk::codegen_index::fold;
 use mapping::Options;
 use rename::Rename;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use xxhash_rust::xxh3::Xxh3;
@@ -143,47 +143,36 @@ fn refuse_collisions<'a>(
             above_src.display(),
         );
     }
-    refuse_case_clashes(&placed)
-}
-
-/// Whether `a` and `b` part at two names that differ only by case or Unicode
-/// normalization: one path on macOS, two on Linux.
-fn case_clash(a: &Path, b: &Path) -> bool {
-    a.iter().zip(b).find(|(a, b)| a != b).is_some_and(|(a, b)| {
-        fold::fold_bytes(a.as_encoded_bytes()) == fold::fold_bytes(b.as_encoded_bytes())
-    })
-}
-
-/// Refuse a [`case_clash`] of two new paths, files or directories, whose
-/// sources do not clash that way: the same tree everywhere or an error
-/// everywhere. One hash per path; paths are folded only when two hashes meet.
-fn refuse_case_clashes(placed: &BTreeMap<&Path, (&Addr, &Path)>) -> anyhow::Result<()> {
-    if placed.iter().all(|(dst, (_, src))| dst == src) {
-        return Ok(());
+    if case_clash::refused_here() {
+        refuse_case_clashes(&placed)?;
     }
-    // Fold key of a file or directory → its spelling, and the file it is of.
-    let mut seen = HashMap::new();
+    Ok(())
+}
+
+/// Refuse two paths that are one file on a Mac ([`hcore::case_clash`]), naming
+/// the source files. The engine's check of every run knows the new paths only.
+fn refuse_case_clashes(placed: &BTreeMap<&Path, (&Addr, &Path)>) -> anyhow::Result<()> {
+    fn bytes(path: &Path) -> &[u8] {
+        path.as_os_str().as_encoded_bytes()
+    }
+    let mut names = CaseNames::default();
     for (dst, (producer, src)) in placed {
-        for path in dst.ancestors().filter(|p| !p.as_os_str().is_empty()) {
-            let key = fold::fold_hash(path.as_os_str().as_encoded_bytes());
-            let (spelled, other, other_producer, other_src) =
-                *seen.entry(key).or_insert((path, *dst, *producer, *src));
-            if spelled == path && other != *dst {
-                // What is above it has been seen with it.
-                break;
-            }
-            if case_clash(dst, other) && !case_clash(src, other_src) {
-                anyhow::bail!(
-                    "'{}' of {other_producer} lands on '{}' and '{}' of {producer} on '{}': two \
-                     paths that differ only by case or Unicode normalization are one path on \
-                     macOS and two on Linux. Place one elsewhere with `rename`, or leave one out",
-                    other_src.display(),
-                    other.display(),
-                    src.display(),
-                    dst.display(),
-                );
-            }
-        }
+        let Err(clash) = names.add(bytes(dst)) else {
+            continue;
+        };
+        let (other, (other_producer, other_src)) = placed
+            .iter()
+            .find(|(other, _)| case_clash::find([bytes(other), bytes(dst)].into_iter()).is_some())
+            .with_context(|| format!("no path of the output clashes with {:?}", clash.second))?;
+        let not_yours = "leave one out with `exclude`, or give it another name with `rename`";
+        anyhow::bail!(
+            "'{}' of {other_producer} lands on '{}' and '{}' of {producer} on '{}': the output {}",
+            other_src.display(),
+            other.display(),
+            src.display(),
+            dst.display(),
+            clash.held_in(["", ""], not_yours),
+        );
     }
     Ok(())
 }

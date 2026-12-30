@@ -17,11 +17,12 @@
 //! which runs the command through its exec runner. A source here spawns
 //! nothing and reads no environment of its own.
 
+use crate::old_serve::cdylib_runtime_handle;
 use crate::seam_panic;
 use anyhow::Context as _;
 use hplugin::credential::sign_in::state_bytes;
 use hplugin::credential::source::{
-    ChoiceRequest, Chosen, CommandExit, CommandOutput, CommandRequest, CredentialSource,
+    ChoiceRequest, Chosen, CommandExit, CommandOutput, CommandRequest, CredentialSource, EnvLookup,
     LoginContext, LoginRequest, MaterialKindDecl, SourceContext,
 };
 use hplugin::credential::{
@@ -54,7 +55,7 @@ fn reply<T: Serialize>(out: anyhow::Result<T>) -> SVec<u8> {
     });
     match encoded {
         Ok(json) => credential_wire::reply(OK, &json),
-        Err(e) => credential_wire::reply(ERR, &plugin_abi::convert::error_bytes(&e)),
+        Err(e) => credential_wire::reply(ERR, &plugin_abi::convert_stabby::error_bytes(&e)),
     }
 }
 
@@ -114,31 +115,38 @@ struct GuestPresenter {
 }
 
 impl GuestPresenter {
-    fn dispatch(&self, method: u32, req: &[u8]) -> SVec<u8> {
+    async fn dispatch(&self, method: u32, req: &[u8]) -> SVec<u8> {
         let p = &self.presenter;
         match method {
             PRESENTER_DECLARATION => reply(Ok(p.declaration())),
-            PRESENTER_PRESENT => {
-                reply(decode::<PresentRequest>(req, "present").and_then(|r| p.present(&r)))
-            }
-            PRESENTER_REQUIRES => {
-                reply(decode::<serde_json::Value>(req, "requires").and_then(|c| p.requires(&c)))
-            }
-            PRESENTER_CHECK => {
-                reply(decode::<CheckRequest>(req, "check").and_then(|r| p.check(&r)))
-            }
-            PRESENTER_MERGE => {
-                reply(decode::<MergeRequest>(req, "merge").and_then(|r| p.merge(&r)))
-            }
-            PRESENTER_RESPOND => {
-                reply(decode::<RespondRequest>(req, "respond").and_then(|r| p.respond(&r)))
-            }
-            PRESENTER_ADMIT => {
-                reply(decode::<ServeRequest>(req, "admit").and_then(|r| p.admit(&r)))
-            }
-            PRESENTER_SERVE => {
-                reply(decode::<ServeRequest>(req, "serve").and_then(|r| p.serve(&r)))
-            }
+            PRESENTER_PRESENT => reply(match decode::<PresentRequest>(req, "present") {
+                Ok(r) => p.present(&r).await,
+                Err(e) => Err(e),
+            }),
+            PRESENTER_REQUIRES => reply(match decode::<serde_json::Value>(req, "requires") {
+                Ok(c) => p.requires(&c).await,
+                Err(e) => Err(e),
+            }),
+            PRESENTER_CHECK => reply(match decode::<CheckRequest>(req, "check") {
+                Ok(r) => p.check(&r).await,
+                Err(e) => Err(e),
+            }),
+            PRESENTER_MERGE => reply(match decode::<MergeRequest>(req, "merge") {
+                Ok(r) => p.merge(&r).await,
+                Err(e) => Err(e),
+            }),
+            PRESENTER_RESPOND => reply(match decode::<RespondRequest>(req, "respond") {
+                Ok(r) => p.respond(&r).await,
+                Err(e) => Err(e),
+            }),
+            PRESENTER_ADMIT => reply(match decode::<ServeRequest>(req, "admit") {
+                Ok(r) => p.admit(&r).await,
+                Err(e) => Err(e),
+            }),
+            PRESENTER_SERVE => reply(match decode::<ServeRequest>(req, "serve") {
+                Ok(r) => p.serve(&r).await,
+                Err(e) => Err(e),
+            }),
             other => reply::<()>(Err(anyhow::anyhow!(
                 "presenter `{}` has no method {other} (a host from a newer ABI?)",
                 p.name()
@@ -148,8 +156,20 @@ impl GuestPresenter {
 }
 
 impl StableCredentialPresenter for GuestPresenter {
+    /// Synchronous on this seam: the call is driven to its end here, on the
+    /// host's thread, with this cdylib's runtime entered for a presenter that
+    /// waits on a timer or IO. Every poll is inside the catch. The host
+    /// cannot drop a call it has made, so a presenter that waits holds the
+    /// host's thread until it answers.
     extern "C" fn invoke(&self, method: u32, req: SVec<u8>) -> SVec<u8> {
-        seam_panic::catch(|| self.dispatch(method, &req)).unwrap_or_else(|panic| {
+        seam_panic::catch(|| {
+            // A declaration waits on nothing, and is read at load: a plugin
+            // that only declares starts no runtime.
+            let runtime = (method != PRESENTER_DECLARATION).then(cdylib_runtime_handle);
+            let _entered = runtime.as_ref().map(tokio::runtime::Handle::enter);
+            hcore::blocking::block_on(self.dispatch(method, &req))
+        })
+        .unwrap_or_else(|panic| {
             reply::<()>(Err(anyhow::anyhow!(
                 "credential presenter `{}` panicked: {panic}",
                 self.presenter.name()
@@ -176,7 +196,7 @@ unsafe impl Sync for HostCtx {}
 
 /// The host's context, as the `SourceContext` a source is written against.
 struct GuestSourceContext {
-    host: HostCtx,
+    host: Arc<HostCtx>,
     root: PathBuf,
     /// Asked for on the first [`kinds`](SourceContext::kinds): most sources
     /// never read them, and the list crosses the seam as JSON.
@@ -190,7 +210,7 @@ fn host_answer<T: DeserializeOwned>(bytes: &[u8], what: &str) -> anyhow::Result<
     match credential_wire::decode(bytes) {
         Some(Reply::Ok(json)) => serde_json::from_slice(json)
             .map_err(|e| anyhow::anyhow!("decoding the host's answer to {what}: {e}")),
-        Some(Reply::Err(err)) => Err(plugin_abi::convert::error_from_bytes(
+        Some(Reply::Err(err)) => Err(plugin_abi::convert_stabby::error_from_bytes(
             err,
             hplugin::diagnostic::Stage::Run,
             None,
@@ -209,7 +229,7 @@ impl GuestSourceContext {
     fn new(host: DynSourceContext) -> anyhow::Result<Self> {
         let root: String = host_answer(&host.call(CONTEXT_ROOT, SVec::new()), "root")?;
         Ok(Self {
-            host: HostCtx(host),
+            host: Arc::new(HostCtx(host)),
             root: PathBuf::from(root),
             kinds: std::sync::OnceLock::new(),
             state_dir: std::sync::OnceLock::new(),
@@ -240,12 +260,15 @@ impl SourceContext for GuestSourceContext {
         &self.root
     }
 
-    fn env(&self, name: &str) -> Option<String> {
+    fn env_lookup(&self) -> Arc<dyn EnvLookup> {
+        let host = self.host.clone();
         // The host's answer, or nothing: a lookup the host could not make
         // reads as unset, as a variable it does not have would.
-        host_answer(&self.host.0.call(CONTEXT_ENV, encode(name)), "env")
-            .ok()
-            .flatten()
+        Arc::new(move |name: &str| {
+            host_answer(&host.0.call(CONTEXT_ENV, encode(name)), "env")
+                .ok()
+                .flatten()
+        })
     }
 
     fn kinds(&self) -> &[MaterialKindDecl] {
@@ -318,27 +341,42 @@ impl SourceContext for GuestSourceContext {
     }
 }
 
-impl StableCredentialSource for GuestSource {
-    extern "C" fn call(&self, method: u32, req: SVec<u8>) -> SVec<u8> {
+impl GuestSource {
+    /// A question [`call`](StableCredentialSource::call) answers.
+    async fn answer(&self, method: u32, req: &[u8]) -> SVec<u8> {
         let s = &self.source;
-        seam_panic::catch(|| match method {
+        match method {
             SOURCE_YIELDS => reply(
-                decode::<(serde_json::Value, Vec<MaterialKindDecl>)>(&req, "yields")
-                    .and_then(|(config, kinds)| s.yields(&config, &kinds)),
+                match decode::<(serde_json::Value, Vec<MaterialKindDecl>)>(req, "yields") {
+                    Ok((config, kinds)) => s.yields(&config, &kinds).await,
+                    Err(e) => Err(e),
+                },
             ),
-            SOURCE_SIGN_IN => reply(
-                decode::<serde_json::Value>(&req, "sign_in")
-                    .and_then(|config| s.sign_in_decl(&config)),
-            ),
+            SOURCE_SIGN_IN => reply(match decode::<serde_json::Value>(req, "sign_in") {
+                Ok(config) => s.sign_in_decl(&config).await,
+                Err(e) => Err(e),
+            }),
             other => reply::<()>(Err(anyhow::anyhow!(
                 "source `{}` has no synchronous method {other}",
                 s.name()
             ))),
+        }
+    }
+}
+
+impl StableCredentialSource for GuestSource {
+    /// Driven to its end on the host's thread, as a presenter's call is
+    /// ([`GuestPresenter::invoke`](StableCredentialPresenter::invoke)).
+    extern "C" fn call(&self, method: u32, req: SVec<u8>) -> SVec<u8> {
+        seam_panic::catch(|| {
+            let runtime = cdylib_runtime_handle();
+            let _entered = runtime.enter();
+            hcore::blocking::block_on(self.answer(method, &req))
         })
         .unwrap_or_else(|panic| {
             reply::<()>(Err(anyhow::anyhow!(
                 "credential source `{}` panicked: {panic}",
-                s.name()
+                self.source.name()
             )))
         })
     }
@@ -379,7 +417,7 @@ impl StableCredentialSource for GuestSource {
             }
         };
         let name = self.source.name().to_owned();
-        let fut = crate::serve::spawn_credential_call(body, name);
+        let fut = crate::old_serve::spawn_credential_call(body, name);
         dynify(stabby::boxed::Box::new(fut))
     }
 }
@@ -388,7 +426,7 @@ impl StableCredentialSource for GuestSource {
 pub(crate) fn source_reply(out: anyhow::Result<Vec<u8>>) -> SVec<u8> {
     match out {
         Ok(json) => credential_wire::reply(OK, &json),
-        Err(e) => credential_wire::reply(ERR, &plugin_abi::convert::error_bytes(&e)),
+        Err(e) => credential_wire::reply(ERR, &plugin_abi::convert_stabby::error_bytes(&e)),
     }
 }
 
@@ -400,6 +438,7 @@ mod tests {
     //! same call made directly. The host end's own cases (a lookup inside its
     //! poll, a context kept past its call) are tested in `hplugin_stabby`.
     use super::*;
+    use hplugin::credential::kit::testing::PresenterNow as CredentialPresenter;
     use hplugin::credential::source::{Acquired, ProbeOutcome, Yield};
     use hplugin::credential::{
         AcceptedField, Admission, Claim, ConfigSection, EnvName, HelperCall, Material, MergePart,
@@ -424,7 +463,8 @@ mod tests {
     /// altered on the way shows up as a difference.
     struct EchoPresenter;
 
-    impl CredentialPresenter for EchoPresenter {
+    #[async_trait::async_trait]
+    impl hplugin::credential::CredentialPresenter for EchoPresenter {
         fn name(&self) -> &str {
             "echo"
         }
@@ -450,7 +490,7 @@ mod tests {
             }
         }
 
-        fn present(&self, req: &PresentRequest) -> anyhow::Result<Rendered> {
+        async fn present(&self, req: &PresentRequest) -> anyhow::Result<Rendered> {
             let token = req.material.fields.get("token").context("no token")?;
             let file = format!(
                 "{} {} {} {:?} {:?} {:?} {:?}",
@@ -474,7 +514,7 @@ mod tests {
             })
         }
 
-        fn check(&self, req: &CheckRequest) -> anyhow::Result<Vec<Claim>> {
+        async fn check(&self, req: &CheckRequest) -> anyhow::Result<Vec<Claim>> {
             // One claim per template, carrying every request field.
             Ok(req
                 .env
@@ -488,7 +528,7 @@ mod tests {
                 .collect())
         }
 
-        fn requires(&self, config: &serde_json::Value) -> anyhow::Result<Vec<AcceptedField>> {
+        async fn requires(&self, config: &serde_json::Value) -> anyhow::Result<Vec<AcceptedField>> {
             let fields = config["fields"].as_array().context("no `fields`")?;
             Ok(fields
                 .iter()
@@ -503,7 +543,7 @@ mod tests {
                 .collect())
         }
 
-        fn merge(&self, req: &MergeRequest) -> anyhow::Result<Merged> {
+        async fn merge(&self, req: &MergeRequest) -> anyhow::Result<Merged> {
             let doc: String = req
                 .parts
                 .iter()
@@ -516,7 +556,7 @@ mod tests {
             })
         }
 
-        fn respond(&self, req: &RespondRequest) -> anyhow::Result<Vec<u8>> {
+        async fn respond(&self, req: &RespondRequest) -> anyhow::Result<Vec<u8>> {
             if req.operation.as_deref() == Some("erase") {
                 anyhow::bail!("echo cannot erase");
             }
@@ -535,7 +575,7 @@ mod tests {
 
         /// Admits a request carrying `x-flavor`, refuses one without it with
         /// an answer echoing what it was handed.
-        fn admit(&self, req: &ServeRequest) -> anyhow::Result<Admission> {
+        async fn admit(&self, req: &ServeRequest) -> anyhow::Result<Admission> {
             if req.headers.contains_key("x-flavor") {
                 return Ok(Admission::Admit);
             }
@@ -548,7 +588,7 @@ mod tests {
             }))
         }
 
-        fn serve(&self, req: &ServeRequest) -> anyhow::Result<ServeResponse> {
+        async fn serve(&self, req: &ServeRequest) -> anyhow::Result<ServeResponse> {
             let mut body = format!(
                 "{} {} {:?} {:?} {} {:?} {:?} {}",
                 req.method,
@@ -573,18 +613,15 @@ mod tests {
 
     struct PanickingPresenter;
 
-    impl CredentialPresenter for PanickingPresenter {
+    #[async_trait::async_trait]
+    impl hplugin::credential::CredentialPresenter for PanickingPresenter {
         fn name(&self) -> &str {
             "boom"
         }
         fn declaration(&self) -> PresenterDecl {
             PresenterDecl::default()
         }
-        #[expect(
-            clippy::panic_in_result_fn,
-            reason = "the panic is the case under test"
-        )]
-        fn present(&self, _: &PresentRequest) -> anyhow::Result<Rendered> {
+        async fn present(&self, _: &PresentRequest) -> anyhow::Result<Rendered> {
             panic!("presenter blew up")
         }
     }
@@ -619,6 +656,7 @@ mod tests {
                 address: "127.0.0.1:1".to_owned(),
                 secret: "s3cret".to_owned(),
             }),
+            credential_shims: BTreeMap::new(),
         }
     }
 
@@ -631,7 +669,7 @@ mod tests {
         }
     }
 
-    fn loaded(p: Arc<dyn CredentialPresenter>) -> PluginPresenter {
+    fn loaded(p: Arc<dyn hplugin::credential::CredentialPresenter>) -> PluginPresenter {
         let name = p.name().to_owned();
         PluginPresenter::new("test", name, make_dyn_presenter(p)).expect("load")
     }
@@ -740,6 +778,48 @@ mod tests {
         assert_eq!(host.declaration(), PresenterDecl::default());
     }
 
+    /// Waits on this runtime's timer, then answers, or panics on `boom`.
+    struct WaitingPresenter;
+
+    #[async_trait::async_trait]
+    impl hplugin::credential::CredentialPresenter for WaitingPresenter {
+        fn name(&self) -> &str {
+            "waits"
+        }
+        fn declaration(&self) -> PresenterDecl {
+            PresenterDecl::default()
+        }
+        async fn present(&self, req: &PresentRequest) -> anyhow::Result<Rendered> {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            assert!(req.package != "boom", "presenter blew up after waiting");
+            Ok(Rendered {
+                env: BTreeMap::from([("P".to_owned(), req.package.clone())]),
+                ..Rendered::default()
+            })
+        }
+    }
+
+    /// The host's call is answered in place, so a presenter that waits runs
+    /// on the guest's own runtime: from a thread with none, and from a
+    /// worker of the host's. A panic at a later poll is the call's error.
+    #[test]
+    fn a_presenter_that_waits_answers_across_the_seam() {
+        let host = Arc::new(loaded(Arc::new(WaitingPresenter)));
+        let ask = |host: &PluginPresenter| {
+            let ok = host.present(&present_request()).expect("answers");
+            assert_eq!(ok.env.get("P").map(String::as_str), Some("auth"));
+            let mut req = present_request();
+            req.package = "boom".to_owned();
+            let msg = format!("{:#}", host.present(&req).unwrap_err());
+            assert!(msg.contains("presenter blew up after waiting"), "{msg}");
+        };
+        ask(&host);
+        rt().block_on(async {
+            let host = Arc::clone(&host);
+            tokio::spawn(async move { ask(&host) }).await.expect("join");
+        });
+    }
+
     /// A cdylib presenter that does not implement `admit` admits nothing
     /// across the seam either: the trait's default error reaches the host.
     #[test]
@@ -765,7 +845,7 @@ mod tests {
         match credential_wire::decode(reply) {
             Some(Reply::Err(err)) => format!(
                 "{:#}",
-                plugin_abi::convert::error_from_bytes(
+                plugin_abi::convert_stabby::error_from_bytes(
                     err,
                     hplugin::diagnostic::Stage::Run,
                     None,
@@ -786,7 +866,7 @@ mod tests {
     /// The host's side of a source call, recording what it was asked.
     #[derive(Default)]
     struct FakeHost {
-        calls: Mutex<Vec<String>>,
+        calls: Arc<Mutex<Vec<String>>>,
     }
 
     impl FakeHost {
@@ -804,9 +884,12 @@ mod tests {
             Path::new("/ws")
         }
 
-        fn env(&self, name: &str) -> Option<String> {
-            self.record(format!("env {name}"));
-            (name == "TOKEN_PREFIX").then(|| "pre-".to_owned())
+        fn env_lookup(&self) -> Arc<dyn EnvLookup> {
+            let calls = self.calls.clone();
+            Arc::new(move |name: &str| {
+                calls.lock().unwrap().push(format!("env {name}"));
+                (name == "TOKEN_PREFIX").then(|| "pre-".to_owned())
+            })
         }
 
         fn kinds(&self) -> &[MaterialKindDecl] {
@@ -853,11 +936,17 @@ mod tests {
             "cmd"
         }
 
-        fn yields(
+        async fn yields(
             &self,
             config: &serde_json::Value,
             kinds: &[MaterialKindDecl],
         ) -> anyhow::Result<Yield> {
+            // Waits on this runtime's timer first.
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            assert!(
+                config["panic"].as_bool() != Some(true),
+                "blew up after waiting"
+            );
             if let Some(name) = config["kind"].as_str() {
                 let kind = kinds
                     .iter()
@@ -963,13 +1052,17 @@ mod tests {
             serde_json::json!({"kind": "pair"}),
         ] {
             assert_eq!(
-                host.yields(&config, test_kinds()).unwrap(),
-                CmdSource.yields(&config, test_kinds()).unwrap()
+                rt.block_on(host.yields(&config, test_kinds())).unwrap(),
+                rt.block_on(CmdSource.yields(&config, test_kinds()))
+                    .unwrap()
             );
         }
         assert_eq!(
-            host.yields(&serde_json::json!({"kind": "pair"}), test_kinds())
-                .unwrap(),
+            // From a thread with no runtime of its own.
+            hcore::blocking::block_on(
+                host.yields(&serde_json::json!({"kind": "pair"}), test_kinds())
+            )
+            .unwrap(),
             Yield::Fields(BTreeSet::from(["left".to_owned(), "right".to_owned()]))
         );
 
@@ -1011,7 +1104,9 @@ mod tests {
             "cmd".to_owned(),
             make_dyn_source(Arc::new(CmdSource)),
         );
-        let err = host.yields(&serde_json::json!({}), &[]).unwrap_err();
+        let err = rt
+            .block_on(host.yields(&serde_json::json!({}), &[]))
+            .unwrap_err();
         assert!(
             format!("{err:#}").contains("`files` is required"),
             "{err:#}"
@@ -1033,6 +1128,14 @@ mod tests {
             "test",
             "cmd".to_owned(),
             make_dyn_source(Arc::new(CmdSource)),
+        );
+        // The synchronous call's too, at a later poll than its first.
+        let err = rt
+            .block_on(host.yields(&serde_json::json!({"panic": true}), &[]))
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("blew up after waiting"),
+            "{err:#}"
         );
         let err = rt
             .block_on(host.acquire(&FakeHost::default(), &serde_json::json!({"panic": true})))
@@ -1088,7 +1191,11 @@ mod tests {
         fn name(&self) -> &str {
             "signing"
         }
-        fn yields(&self, _: &serde_json::Value, _: &[MaterialKindDecl]) -> anyhow::Result<Yield> {
+        async fn yields(
+            &self,
+            _: &serde_json::Value,
+            _: &[MaterialKindDecl],
+        ) -> anyhow::Result<Yield> {
             Ok(Yield::Fields(BTreeSet::from(["token".to_owned()])))
         }
         async fn probe(
@@ -1116,7 +1223,7 @@ mod tests {
 
     #[async_trait::async_trait]
     impl SignIn for SigningSource {
-        fn decl(&self, config: &serde_json::Value) -> anyhow::Result<SignInDecl> {
+        async fn decl(&self, config: &serde_json::Value) -> anyhow::Result<SignInDecl> {
             match config["state"].as_str() {
                 Some(s) => Ok(SignInDecl {
                     state: vec![s.to_owned()],
@@ -1221,8 +1328,8 @@ mod tests {
         fn root(&self) -> &Path {
             self.host.root()
         }
-        fn env(&self, name: &str) -> Option<String> {
-            self.host.env(name)
+        fn env_lookup(&self) -> Arc<dyn EnvLookup> {
+            self.host.env_lookup()
         }
         fn kinds(&self) -> &[MaterialKindDecl] {
             self.host.kinds()
@@ -1299,17 +1406,19 @@ mod tests {
         // never as "no sign-in".
         let config = serde_json::json!({"state": "s1", "options": ["A"]});
         assert_eq!(
-            host.sign_in_decl(&config).unwrap(),
-            SigningSource.sign_in_decl(&config).unwrap()
+            rt.block_on(host.sign_in_decl(&config)).unwrap(),
+            rt.block_on(SigningSource.sign_in_decl(&config)).unwrap()
         );
-        let err = host.sign_in_decl(&serde_json::json!({})).unwrap_err();
+        let err = rt
+            .block_on(host.sign_in_decl(&serde_json::json!({})))
+            .unwrap_err();
         assert!(
             format!("{err:#}").contains("`state` is required"),
             "{err:#}"
         );
         // A source without a sign-in answers `None` across the seam.
         let plain = PluginSource::new("test", "cmd".into(), make_dyn_source(Arc::new(CmdSource)));
-        assert_eq!(plain.sign_in_decl(&config).unwrap(), None);
+        assert_eq!(rt.block_on(plain.sign_in_decl(&config)).unwrap(), None);
 
         // `SOURCE_LOGIN` and every context id it uses cross, in order.
         let req = LoginRequest {
@@ -1371,7 +1480,9 @@ mod tests {
         assert!(!format!("{err:#}").contains("later failure"), "{err:#}");
 
         // A plugin error with no refusal keeps its text.
-        let err = host.sign_in_decl(&serde_json::json!({"x": 1})).unwrap_err();
+        let err = rt
+            .block_on(host.sign_in_decl(&serde_json::json!({"x": 1})))
+            .unwrap_err();
         assert!(err.downcast_ref::<HostRefusal>().is_none());
 
         // A panic inside `login` is the call's error.

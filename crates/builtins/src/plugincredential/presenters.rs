@@ -69,6 +69,7 @@ struct TemplateConfig {
     files: BTreeMap<String, String>,
 }
 
+#[async_trait::async_trait]
 impl CredentialPresenter for Template {
     fn name(&self) -> &str {
         "template"
@@ -89,7 +90,7 @@ impl CredentialPresenter for Template {
         }
     }
 
-    fn requires(&self, config: &serde_json::Value) -> anyhow::Result<Vec<AcceptedField>> {
+    async fn requires(&self, config: &serde_json::Value) -> anyhow::Result<Vec<AcceptedField>> {
         let cfg: TemplateConfig = self::config("auth.template", config)?;
         template_requires(
             cfg.env
@@ -99,7 +100,7 @@ impl CredentialPresenter for Template {
         )
     }
 
-    fn present(&self, req: &PresentRequest) -> anyhow::Result<Rendered> {
+    async fn present(&self, req: &PresentRequest) -> anyhow::Result<Rendered> {
         let cfg: TemplateConfig = config("auth.template", &req.config)?;
         let pkg = PkgBuf::from(req.package.as_str());
         let ctx = RenderCtx {
@@ -212,6 +213,7 @@ fn section_entry<'a>(s: &'a ConfigSection, key: &str) -> anyhow::Result<&'a str>
         .ok_or_else(|| anyhow::anyhow!("a netrc section has no `{key}`"))
 }
 
+#[async_trait::async_trait]
 impl CredentialPresenter for Netrc {
     fn name(&self) -> &str {
         "netrc"
@@ -240,7 +242,7 @@ impl CredentialPresenter for Netrc {
 
     /// Each machine, lowercased (a host name is case-insensitive): two
     /// credentials of one consumer may not present one.
-    fn check(&self, req: &CheckRequest) -> anyhow::Result<Vec<Claim>> {
+    async fn check(&self, req: &CheckRequest) -> anyhow::Result<Vec<Claim>> {
         let cfg: NetrcConfig = config("auth.netrc", &req.config)?;
         Ok(cfg
             .machines
@@ -256,12 +258,12 @@ impl CredentialPresenter for Netrc {
             .collect())
     }
 
-    fn requires(&self, config: &serde_json::Value) -> anyhow::Result<Vec<AcceptedField>> {
+    async fn requires(&self, config: &serde_json::Value) -> anyhow::Result<Vec<AcceptedField>> {
         let cfg: NetrcConfig = self::config("auth.netrc", config)?;
         template_requires([cfg.login.as_str(), cfg.password.as_str()])
     }
 
-    fn present(&self, req: &PresentRequest) -> anyhow::Result<Rendered> {
+    async fn present(&self, req: &PresentRequest) -> anyhow::Result<Rendered> {
         let cfg: NetrcConfig = config("auth.netrc", &req.config)?;
         let pkg = PkgBuf::from(req.package.as_str());
         let ctx = RenderCtx {
@@ -313,7 +315,7 @@ impl CredentialPresenter for Netrc {
     ///
     /// A machine two credentials present is refused, naming both: curl takes
     /// the first entry, so one identity would silently lose.
-    fn merge(&self, req: &MergeRequest) -> anyhow::Result<Merged> {
+    async fn merge(&self, req: &MergeRequest) -> anyhow::Result<Merged> {
         let mut by_machine: BTreeMap<&str, (&str, String)> = BTreeMap::new();
         for part in &req.parts {
             for s in &part.sections {

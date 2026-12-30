@@ -1,3 +1,6 @@
+//! What a Starlark plugin's code can do and see when it runs, how often it is evaluated, and how it
+//! fails.
+
 use super::*;
 use crate::pluginbuildfile::run_file::tests::registry_loader;
 use crate::pluginbuildfile::scripted::tests::MemFiles;

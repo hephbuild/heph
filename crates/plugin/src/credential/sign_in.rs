@@ -24,6 +24,7 @@ use serde::{Deserialize, Serialize};
 /// keyed by, digested by the host with the component's name. Two declarations
 /// naming the same parts share one state (one sign-in).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub struct SignInDecl {
     pub state: Vec<String>,
     /// Host variables passed through, as set, to this source's sign-in and
@@ -54,8 +55,28 @@ pub struct SignInDecl {
     pub scopes: Vec<String>,
 }
 
+impl SignInDecl {
+    pub fn new(state: Vec<String>) -> Self {
+        Self {
+            state,
+            ..Self::default()
+        }
+    }
+
+    pub fn with_pass_env(mut self, pass_env: Vec<String>) -> Self {
+        self.pass_env = pass_env;
+        self
+    }
+
+    pub fn with_scopes(mut self, scopes: Vec<String>) -> Self {
+        self.scopes = scopes;
+        self
+    }
+}
+
 /// What `heph auth login` asks of a sign-in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub struct LoginRequest {
     /// Sign in again even when the session is still good (`--force`).
     #[serde(default)]
@@ -68,6 +89,7 @@ pub struct LoginRequest {
 
 /// A choice the source needs made, answered by the host's policy.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub struct ChoiceRequest {
     /// What is chosen, `[a-z0-9]{1,32}`: e.g. `role`.
     pub id: String,
@@ -82,9 +104,32 @@ pub struct ChoiceRequest {
     pub hint: Option<String>,
 }
 
+impl ChoiceRequest {
+    pub fn new(
+        id: impl Into<String>,
+        scope: impl Into<String>,
+        subject: impl Into<String>,
+        options: Vec<String>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            scope: scope.into(),
+            subject: subject.into(),
+            options,
+            hint: None,
+        }
+    }
+
+    pub fn with_hint(mut self, hint: impl Into<String>) -> Self {
+        self.hint = Some(hint.into());
+        self
+    }
+}
+
 /// Where a choice's answer came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub enum ChoiceFrom {
     /// The declaration names it: no choice was asked.
     Declared,
@@ -96,6 +141,9 @@ pub enum ChoiceFrom {
     Only,
     /// Asked at the terminal.
     Prompt,
+    /// Somebody that this version has no word for: a plugin or a heph that is
+    /// newer named them. It is stored and shown, and nothing decides on it.
+    Other,
 }
 
 impl ChoiceFrom {
@@ -107,20 +155,32 @@ impl ChoiceFrom {
             Self::Stored => "stored",
             Self::Only => "the only option",
             Self::Prompt => "chosen",
+            Self::Other => "origin unknown",
         }
     }
 }
 
 /// A choice's answer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub struct Chosen {
     pub value: String,
     pub from: ChoiceFrom,
 }
 
+impl Chosen {
+    pub fn new(value: impl Into<String>, from: ChoiceFrom) -> Self {
+        Self {
+            value: value.into(),
+            from,
+        }
+    }
+}
+
 /// What a sign-in reports: what `heph auth login` and `heph auth status`
 /// show, and what the host keeps beside the state.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub struct SignInReport {
     /// What was signed in to.
     pub subject: String,
@@ -142,6 +202,35 @@ pub struct SignInReport {
     pub token_expires: Option<String>,
 }
 
+impl SignInReport {
+    pub fn new(subject: impl Into<String>) -> Self {
+        Self {
+            subject: subject.into(),
+            ..Self::default()
+        }
+    }
+
+    pub fn with_selections(mut self, selections: Vec<(String, Chosen)>) -> Self {
+        self.selections = selections;
+        self
+    }
+
+    pub fn with_session_expires(mut self, session_expires: impl Into<String>) -> Self {
+        self.session_expires = Some(session_expires.into());
+        self
+    }
+
+    pub fn with_refreshable(mut self, refreshable: bool) -> Self {
+        self.refreshable = refreshable;
+        self
+    }
+
+    pub fn with_token_expires(mut self, token_expires: impl Into<String>) -> Self {
+        self.token_expires = Some(token_expires.into());
+        self
+    }
+}
+
 /// What a signing-in source says about one credential's sign-in, read from
 /// its state without running anything: what `heph auth status` shows.
 ///
@@ -149,6 +238,7 @@ pub struct SignInReport {
 /// status has two halves: this credential's own (its subject, its choices),
 /// from its config, and the [`SessionStatus`] of the state it shares.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub struct SignInStatus {
     /// What this credential signs in to, from its own config.
     pub subject: String,
@@ -160,9 +250,25 @@ pub struct SignInStatus {
     pub session: SessionStatus,
 }
 
+impl SignInStatus {
+    pub fn new(subject: impl Into<String>, session: SessionStatus) -> Self {
+        Self {
+            subject: subject.into(),
+            choices: Vec::new(),
+            session,
+        }
+    }
+
+    pub fn with_choices(mut self, choices: Vec<ChoiceSlot>) -> Self {
+        self.choices = choices;
+        self
+    }
+}
+
 /// One choice a credential's sign-in makes: the `id` and `scope` it asks
 /// [`LoginContext::choose`] with.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub struct ChoiceSlot {
     pub id: String,
     pub scope: String,
@@ -171,8 +277,24 @@ pub struct ChoiceSlot {
     pub declared: Option<String>,
 }
 
+impl ChoiceSlot {
+    pub fn new(id: impl Into<String>, scope: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            scope: scope.into(),
+            declared: None,
+        }
+    }
+
+    pub fn with_declared(mut self, declared: impl Into<String>) -> Self {
+        self.declared = Some(declared.into());
+        self
+    }
+}
+
 /// The session a sign-in state holds, as its files say now.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub struct SessionStatus {
     /// What the session is, e.g. a single sign-on session at a portal.
     pub subject: String,
@@ -187,8 +309,33 @@ pub struct SessionStatus {
     pub refreshable: bool,
 }
 
+impl SessionStatus {
+    pub fn new(subject: impl Into<String>) -> Self {
+        Self {
+            subject: subject.into(),
+            ..Self::default()
+        }
+    }
+
+    pub fn with_token_expires(mut self, token_expires: impl Into<String>) -> Self {
+        self.token_expires = Some(token_expires.into());
+        self
+    }
+
+    pub fn with_session_expires(mut self, session_expires: impl Into<String>) -> Self {
+        self.session_expires = Some(session_expires.into());
+        self
+    }
+
+    pub fn with_refreshable(mut self, refreshable: bool) -> Self {
+        self.refreshable = refreshable;
+        self
+    }
+}
+
 /// How a command ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub enum CommandExit {
     /// It exited with this code (`0` for a success, from
     /// [`LoginContext::run_interactive`] only).
@@ -225,6 +372,7 @@ impl CommandExit {
 /// variable, a stored answer nor a single option decided it. Its fields reach
 /// `heph auth login --json` as fields.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub struct ChoiceUnavailable {
     /// The credential being signed in.
     pub addr: String,
@@ -236,6 +384,25 @@ pub struct ChoiceUnavailable {
     pub var: String,
     /// The source's own way to make it permanent.
     pub hint: Option<String>,
+}
+
+impl ChoiceUnavailable {
+    pub fn new(
+        addr: impl Into<String>,
+        subject: impl Into<String>,
+        id: impl Into<String>,
+        options: Vec<String>,
+        var: impl Into<String>,
+    ) -> Self {
+        Self {
+            addr: addr.into(),
+            subject: subject.into(),
+            id: id.into(),
+            options,
+            var: var.into(),
+            hint: None,
+        }
+    }
 }
 
 impl std::fmt::Display for ChoiceUnavailable {
@@ -267,16 +434,39 @@ impl std::error::Error for ChoiceUnavailable {}
 /// A request the host refused. It ends the plugin's call with this error,
 /// so a source cannot fail later for another reason under its name.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub enum HostRefusal {
     /// `choose` needed a human and there is none.
     ChoiceUnavailable(ChoiceUnavailable),
     /// `choose` refused the request (an id, a scope, the options) or the
     /// answer (a variable's value not among the options).
+    #[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
     Choice { reason: String },
     /// A state path, size or file the host refuses.
+    #[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
     State { reason: String },
     /// A login-only service asked for outside `heph auth login`.
+    #[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
     OutsideLogin { what: String },
+}
+
+/// For the [`LoginContext`] of an author's own tests: a build's is heph's.
+impl HostRefusal {
+    pub fn choice(reason: impl Into<String>) -> Self {
+        Self::Choice {
+            reason: reason.into(),
+        }
+    }
+
+    pub fn state(reason: impl Into<String>) -> Self {
+        Self::State {
+            reason: reason.into(),
+        }
+    }
+
+    pub fn outside_login(what: impl Into<String>) -> Self {
+        Self::OutsideLogin { what: what.into() }
+    }
 }
 
 impl std::fmt::Display for HostRefusal {
@@ -327,9 +517,13 @@ pub mod state_bytes {
 /// in" cannot be written.
 #[async_trait::async_trait]
 pub trait SignIn: Send + Sync {
-    /// The state this declaration keeps, from `config` alone. Synchronous and
-    /// called at parse; it never reads state. An error is the declaration's.
-    fn decl(&self, config: &serde_json::Value) -> anyhow::Result<SignInDecl>;
+    /// The state this declaration keeps, from `config` alone: it never reads
+    /// state. An error is the declaration's.
+    ///
+    /// Asked at parse, with no deadline, once for each `config`: the host
+    /// keeps the answer. It may be dropped at any await (every run that
+    /// wanted it was cancelled), and is then asked again.
+    async fn decl(&self, config: &serde_json::Value) -> anyhow::Result<SignInDecl>;
     /// Sign in. Only `heph auth login` calls it, under the state's lock.
     async fn login(
         &self,

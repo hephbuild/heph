@@ -1,4 +1,5 @@
 use super::*;
+use hplugin::credential::kit::testing::PresenterNow as CredentialPresenter;
 use hplugin::credential::kit::testing::{self, json, material, present_req, respond};
 use hplugin::credential::{Reservations, check_declaration, check_merged, check_presented};
 
@@ -315,23 +316,21 @@ fn the_declaration_and_a_render_pass_the_host_check() {
         let res = Reservations::of([(component.as_str(), &decl)]).expect("reservations");
         check_declaration(&component, &decl, &res).expect("declaration");
         assert!(decl.responds);
-        let rendered = p
-            .present(&present_req(
-                "//auth:c",
-                serde_json::json!({"registries": ["ghcr.io"]}),
-                &material(&[("token", "t")], None),
-            ))
-            .expect("present");
+        let req = present_req(
+            "//auth:c",
+            serde_json::json!({"registries": ["ghcr.io"]}),
+            &material(&[("token", "t")], None),
+        );
+        let rendered = hcore::blocking::block_on(p.present(&req)).expect("present");
         check_presented(&component, &decl, &res, &rendered, "//auth:c").expect("in bounds");
-        let merged = p
-            .merge(&MergeRequest {
-                dir: "/s/.heph/auth/docker".into(),
-                parts: vec![hplugin::credential::MergePart {
-                    credential: "//auth:c".to_string(),
-                    sections: rendered.sections,
-                }],
-            })
-            .expect("merge");
+        let merge = MergeRequest {
+            dir: "/s/.heph/auth/docker".into(),
+            parts: vec![hplugin::credential::MergePart {
+                credential: "//auth:c".to_string(),
+                sections: rendered.sections,
+            }],
+        };
+        let merged = hcore::blocking::block_on(p.merge(&merge)).expect("merge");
         check_merged(&component, &decl, &res, &merged).expect("merged in bounds");
     }
 }

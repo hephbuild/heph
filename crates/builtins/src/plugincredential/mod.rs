@@ -45,7 +45,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use xxhash_rust::xxh3::Xxh3;
 
-pub use present::{Helper, Presentation};
+pub use present::{Helper, Presentation, PresenterCall};
 pub use source::{SourceDecl, SourceKind, When};
 
 /// The name BUILD files select the credential driver by: local name

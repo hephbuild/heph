@@ -9,3 +9,8 @@ plugins:
   - local: protoc-gen-buffa-packaging
     out: gen/proto/src
     strategy: all
+inputs:
+  - directory: .
+    # The new plugin protocol's schema is read by `tools/protogen`, not by the plugins above.
+    exclude_paths:
+      - proto/protocol

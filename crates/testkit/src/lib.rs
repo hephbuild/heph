@@ -7,6 +7,7 @@ use heph::engine::{
     ResultOptions,
 };
 use heph::htaddr::{Addr, parse_addr};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 // Not `tempfile::TempDir`: an engine run stages and caches read-only trees in
@@ -422,6 +423,74 @@ pub fn artifact_bytes(result: &EResult) -> Vec<u8> {
         }
     }
     out
+}
+
+/// Everything a consumer sees of what `addr` built, one fact each: for every
+/// artifact its kind, group, name and `hashout`, and for every entry in it the
+/// path, the exec bit, the size and the digest of its bytes. The entries are
+/// there because a driver can hand its artifacts over with a `hashout` of its
+/// own making, which stays right when the bytes do not.
+///
+/// `result` is what `engine` answered for `addr`.
+pub fn output_facts(
+    engine: &Engine,
+    addr: &Addr,
+    result: &EResult,
+) -> anyhow::Result<BTreeMap<String, String>> {
+    use heph::hartifactcontent::WalkEntryKind;
+    use hplugin::eresult::{ArtifactMeta, MetaKind};
+    use std::io::Read as _;
+    let names = engine.named_artifacts(addr)?;
+    let mut facts = BTreeMap::new();
+    // What a consumer's key holds. A group hands on every hash of its members,
+    // and only the artifacts it selects.
+    for (i, meta) in result.artifacts_meta.iter().enumerate() {
+        // `<layout>.<generation>.<name>`: only the last is the same every time.
+        let name = names.iter().find(|(_, m)| m == meta).map(|(n, _)| n);
+        let name = name.map(|n| n.splitn(3, '.').nth(2).context("a cached artifact's name"));
+        let name = name.transpose()?;
+        let name = name.map_or_else(|| "not cached".to_owned(), |n| format!("name {n:?}"));
+        let hash = format!(
+            "hash {i:02}, {:?} of group {:?}, {name}",
+            meta.kind, meta.group
+        );
+        facts.insert(hash, meta.hashout.clone());
+    }
+    for (kind, meta_kind, contents) in [
+        ("output", MetaKind::Output, &result.artifacts),
+        ("support", MetaKind::Support, &result.support_artifacts),
+    ] {
+        for (i, content) in contents.iter().enumerate() {
+            let hashout = content.hashout()?;
+            let known = |m: &ArtifactMeta| m.kind == meta_kind && m.hashout == hashout;
+            anyhow::ensure!(
+                result.artifacts_meta.iter().any(known),
+                "no consumer's key holds {kind} {i}"
+            );
+            let artifact = format!("{kind} {i:02}");
+            for (n, entry) in content.walk()?.enumerate() {
+                let entry = entry?;
+                let what = match entry.kind {
+                    WalkEntryKind::Symlink { target } => format!("link to {}", target.display()),
+                    WalkEntryKind::File { mut data, x, size } => {
+                        let mut bytes = Vec::new();
+                        data.read_to_end(&mut bytes)?;
+                        anyhow::ensure!(
+                            size == bytes.len() as u64,
+                            "a size that is not the file's"
+                        );
+                        let digest = <sha2::Sha256 as sha2::Digest>::digest(&bytes);
+                        let exec = if x { "executable" } else { "file" };
+                        format!("{exec}, {size} bytes, sha256 {}", hex::encode(digest))
+                    }
+                };
+                let entry = format!("{artifact}, entry {n:02} {}", entry.path.display());
+                facts.insert(entry, what);
+            }
+            facts.insert(artifact, hashout);
+        }
+    }
+    Ok(facts)
 }
 
 pub fn artifact_string(result: &EResult) -> String {

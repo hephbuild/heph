@@ -9,6 +9,7 @@ use crate::engine::error::{
     TargetNotFoundError, UpstreamFailed,
 };
 use crate::engine::event::ScopeEnd;
+use crate::engine::output_case;
 use crate::engine::provider::{
     GetError, GetRequest, GetResponse, ListRequest, ProbeRequest, ProviderExecutor, State,
     TargetSpec,
@@ -7449,6 +7450,13 @@ impl Engine {
         let plan = if has_copy {
             hcore::blocking::run(enclose!((target, cached, root, index, addr) move || {
                 let landings = codegen_landings(&target, &cached, &root)?;
+                // Of an entry made on Linux: on a Mac the second file would
+                // replace the first in the user's tree. An `in_place` file is
+                // one of that tree's, which has no such pair.
+                if hcore::case_clash::refused_here() {
+                    let paths = landings.iter().map(|l| l.path.as_slice());
+                    output_case::check_restored(&target.addr, paths)?;
+                }
                 index.snapshot()?.needs_write_back(&addr, &landings)
             }))
             .await
@@ -9006,12 +9014,15 @@ impl Engine {
         spec: &EngineTargetSpec,
     ) -> anyhow::Result<TargetDef> {
         let driver = self.spec_driver(rs, addr, spec).await?;
+        // heph reads its references, and refuses what it cannot, before the
+        // driver sees any: a driver is told which strings hold one.
+        let target_spec = crate::engine::deferred::split_spec(&spec.spec)?;
         let parsed = driver
             .driver
             .parse(
                 ParseRequest {
                     request_id: rs.request_id().to_string(),
-                    target_spec: Arc::clone(&spec.spec),
+                    target_spec,
                 },
                 rs.ctoken(),
             )
@@ -9036,6 +9047,11 @@ impl Engine {
         // (deferred and credential edges carry no name and would read as
         // mixed). Defs are memoized: one scan per def.
         let parsed_def = res.target_def;
+        // Here, so that no def without the check is ever kept: each way to a
+        // def, a query's too, is through this function.
+        if parsed_def.strict_references {
+            crate::engine::references::check_unknown(&spec.spec.config).map_err(|e| e.of(addr))?;
+        }
         check_inputs(&parsed_def, &driver.name)?;
         let mut def = rewrite_query_inputs(parsed_def, addr, &spec.provider);
         // Expand the engine-baked `//@heph/introspect:outputs` magic input into
@@ -9114,11 +9130,13 @@ impl Engine {
         // driver that rebuilds its def in `apply_transitive` (a cdylib across
         // the ABI) must not drop the declaration or its lowered default. And
         // `timeout`: a driver that does not echo it back must not lift the
-        // limit, nor one that rewrites it move it.
+        // limit, nor one that rewrites it move it. `strict_references` was
+        // heard above; the def keeps saying what was.
         let mut def = match &all_transitive {
             Some(sb) if !sb.empty() => {
                 let parsed_resources = def.resources.clone();
                 let parsed_timeout = def.timeout;
+                let parsed_strict = def.strict_references;
                 let mut parsed_ids = rustc_hash::FxHashSet::default();
                 for Input { origin_id, .. } in &def.inputs {
                     if !parsed_ids.contains(origin_id) {
@@ -9151,6 +9169,7 @@ impl Engine {
                 }
                 transitive.resources = parsed_resources;
                 transitive.timeout = parsed_timeout;
+                transitive.strict_references = parsed_strict;
                 check_merged_inputs(&transitive, &driver.name, &parsed_ids, parsed_len)?;
                 merged_transitives.note_inputs(&parsed_ids, &transitive.inputs);
                 transitive
@@ -9648,6 +9667,9 @@ impl Engine {
                 Some(driver) => self.driver_not_found(&driver),
                 None => crate::engine::params::refused(e),
             })?;
+            let params = meta.as_deref().is_some_and(|m| !m.params.is_empty());
+            crate::engine::references::check_transitive(&spec.transitive, params)
+                .map_err(|e| e.of(&spec.addr))?;
 
             return anyhow::Ok(Arc::new(EngineTargetSpec {
                 spec: Arc::new(spec),
@@ -21663,7 +21685,8 @@ mod tests {
             ctoken: &(dyn Cancellable + Send + Sync),
         ) -> anyhow::Result<RunResponse> {
             self.runs.fetch_add(1, Ordering::SeqCst);
-            let labelled = |label: &str| req.target.labels.iter().any(|l| l == label);
+            let labels = &req.target.whole()?.labels;
+            let labelled = |label: &str| labels.iter().any(|l| l == label);
             if labelled(WAIT_LABEL) {
                 return Err(self.wait_for_stop(ctoken));
             }
@@ -21694,14 +21717,14 @@ mod tests {
                 }),
                 hashout: "feedface".to_string(),
             };
-            let artifacts = if req.target.labels.iter().any(|l| l == DUP_LABEL) {
+            let artifacts = if labelled(DUP_LABEL) {
                 vec![out.clone(), out]
             } else {
                 vec![out]
             };
             // A host path that does not exist: refused before the entry is
             // written, a failure past the run.
-            let host_paths = if req.target.labels.iter().any(|l| l == BADOUT_LABEL) {
+            let host_paths = if labelled(BADOUT_LABEL) {
                 vec![hplugin::driver::HostPath::new(
                     &req.sandbox_dir
                         .join("missing-host-path")
@@ -21723,7 +21746,8 @@ mod tests {
             ctoken: &(dyn Cancellable + Send + Sync),
         ) -> anyhow::Result<RunResponse> {
             self.shell_runs.fetch_add(1, Ordering::SeqCst);
-            if req.target.labels.iter().any(|l| l == WAIT_LABEL) {
+            let labels = &req.target.whole()?.labels;
+            if labels.iter().any(|l| l == WAIT_LABEL) {
                 return Err(self.wait_for_stop(ctoken));
             }
             Ok(RunResponse::default())

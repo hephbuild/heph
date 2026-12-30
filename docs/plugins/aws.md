@@ -1044,7 +1044,7 @@ fails are in
   OIDC token a web identity presents. Use a source that yields the key pair,
   as in [Who signs: a credential](#who-signs-a-credential).
   <!-- tested: crates/plugin-aws/src/backend/tests.rs::a_cache_kind_must_fit_its_scheme -->
-- `` unknown remote cache setting `HEPH_S3_…`: `HEPH_S3_` is heph's own namespace, and `…` is not a setting this store understands ``:
+- `` unknown remote cache setting `HEPH_S3_…`: `HEPH_S3_` is heph's own namespace, and `…` is not a setting this store understands; remove it, or see the store's documentation for its settings ``:
   a misspelt variable.
   <!-- tested: crates/plugin-aws/src/backend/tests.rs::an_unknown_scoped_setting_is_rejected_by_name -->
 - `` remote cache `shared` has `write: true` but no `credential:`, so its uploads would go out unsigned: … ``:

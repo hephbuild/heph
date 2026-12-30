@@ -680,7 +680,7 @@ mod tests {
         let request_id = "t".to_string();
         let mut req = RunRequest::new(&request_id, &def, "/tmp");
         req.tree_root_path = std::path::PathBuf::from("/");
-        req.hashin = "h";
+        req.hashin = Some("h");
         let res = Driver
             .run(req, &ctoken())
             .await

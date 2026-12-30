@@ -62,6 +62,16 @@ const UNMARKED: &[(&str, usize, &str)] = &[
         2,
         "the benchmark tool, not heph",
     ),
+    (
+        "tools/protogen/src/descriptor.rs",
+        1,
+        "`buf`, for the generator of the protocol's code, not heph",
+    ),
+    (
+        "tools/protogen/src/seal.rs",
+        1,
+        "`git`, for the generator of the protocol's code, not heph",
+    ),
 ];
 
 /// The code of `text` that a build without tests has: no comments, no contents

@@ -23,17 +23,16 @@
 use anyhow::Context;
 use async_trait::async_trait;
 use cache_objstore::{
-    MaterialCredential, NegotiatingConnector, NoCredential, ObjStoreBackend, SchemeEnv, Signing,
-    StatusConnector, env_prefixes, retry_config,
+    Endpoint, MaterialCredential, NegotiatingConnector, NoCredential, ObjStoreBackend, SchemeEnv,
+    Signing, StatusConnector, bucket_uri, env_prefixes, object_prefix, parse_uri, retry_config,
 };
 use hplugin::cache_backend::{
     BackendContext, BackendDecl, CacheBackendFactory, OpenRequest, Opened,
 };
 use hplugin::credential::Material;
+use object_store::RetryConfig;
 use object_store::gcp::{GcpCredential, GoogleCloudStorageBuilder, GoogleConfigKey};
-use object_store::path::Path as ObjPath;
 use std::sync::Arc;
-use url::Url;
 
 /// The backend component's local name: `gcp.gcs`.
 const COMPONENT: &str = "gcs";
@@ -107,8 +106,21 @@ impl CacheBackendFactory for GcsBackend {
 /// nothing here touches the network, so no credential is read until the first
 /// operation.
 pub fn build(req: &OpenRequest, ctx: Arc<dyn BackendContext>) -> anyhow::Result<ObjStoreBackend> {
-    let uri = req.uri.as_str();
-    let url = Url::parse(uri).with_context(|| format!("parse remote cache uri {uri}"))?;
+    build_retrying(req, ctx, retry_config())
+}
+
+/// [`build`], its requests retried as `retry` says.
+fn build_retrying(
+    req: &OpenRequest,
+    ctx: Arc<dyn BackendContext>,
+    retry: RetryConfig,
+) -> anyhow::Result<ObjStoreBackend> {
+    let url = parse_uri(&req.uri)?;
+    let bucket = bucket_uri(&url);
+    anyhow::ensure!(
+        url.host_str().is_some(),
+        "the gcp cache backend serves gs://bucket caches, not {bucket}"
+    );
     // No cache option: `endpoint` or `region` would point the cache
     // somewhere its config does not say.
     req.take_only_options(&[])?;
@@ -141,16 +153,24 @@ pub fn build(req: &OpenRequest, ctx: Arc<dyn BackendContext>) -> anyhow::Result<
             Err(_) => builder,
         },
     );
+    // The store's errors quote it.
+    let endpoint = builder
+        .get_config_value(&GoogleConfigKey::BaseUrl)
+        .map(|value| Endpoint::parse(&value))
+        .transpose()?;
+    let builder = match &endpoint {
+        Some(endpoint) => builder.with_base_url(endpoint.url()),
+        None => builder,
+    };
     // HTTP/2 (falling back to HTTP/1.1) instead of object_store's
     // connection-storming HTTP/1.1-only default.
     let builder = builder
-        .with_url(uri)
-        .with_retry(retry_config())
-        .with_http_connector(StatusConnector(NegotiatingConnector::new(uri)));
+        .with_url(bucket.as_str())
+        .with_retry(retry)
+        .with_http_connector(StatusConnector(NegotiatingConnector::new(bucket.as_str())));
     // The builder consumes only the bucket from the URL; the key prefix is the
     // path, as `parse_url_opts` would take it.
-    let prefix = ObjPath::from_url_path(url.path())
-        .with_context(|| format!("parse object prefix from {uri}"))?;
+    let prefix = object_prefix(&url)?;
     // Either way the store is handed its credential provider, so its build
     // resolves none of its own (it would read an ADC file under the
     // process's `$HOME`).
@@ -170,12 +190,8 @@ pub fn build(req: &OpenRequest, ctx: Arc<dyn BackendContext>) -> anyhow::Result<
     };
     let store = builder
         .build()
-        .with_context(|| format!("build GCS store for {uri}"))?;
-    Ok(ObjStoreBackend::new(
-        Box::new(store),
-        prefix,
-        req.concurrency.max(1),
-    ))
+        .with_context(|| format!("build GCS store for {bucket}"))?;
+    Ok(ObjStoreBackend::new(Box::new(store), prefix, req.concurrency.max(1)).hiding(endpoint))
 }
 
 /// A credentialed cache's signer: the cache credential's bearer `token`.

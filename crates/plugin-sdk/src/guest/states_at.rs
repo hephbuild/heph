@@ -13,7 +13,7 @@ use hmodel::htpkg::PkgBuf;
 use hplugin::eresult::EResult;
 use hplugin::provider::{ProviderExecutor, State};
 use hplugin_stabby::host::HostExecutor;
-use plugin_abi::convert::HostCapabilities;
+use plugin_abi::convert_stabby::HostCapabilities;
 use std::sync::{Arc, Mutex};
 
 /// A host executor where every package declares one state and has one package

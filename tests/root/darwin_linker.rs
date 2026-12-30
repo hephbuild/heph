@@ -79,6 +79,41 @@ fn this_binary_is_linked_by_ld_prime_or_lld() {
     );
 }
 
+/// A program linked with a plain `-lfuse`, as every crate that reaches `fuser` is, starts where there
+/// is no libfuse. The libfuse here is this test's own, so a machine with macFUSE notices too.
+#[test]
+fn a_program_that_links_libfuse_starts_without_it() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let run = |program: &str, args: &[&str]| {
+        let out = std::process::Command::new(program)
+            .args(args)
+            .current_dir(dir.path())
+            .output()
+            .expect("start the program");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{program} {args:?}: {stderr}");
+    };
+    let write = |name, source| std::fs::write(dir.path().join(name), source).expect("write");
+    write("fuse.c", "int heph_test_fuse(void) { return 0; }");
+    // It calls libfuse only if asked to, as heph does.
+    write(
+        "main.c",
+        "int heph_test_fuse(void); int main(int argc, char **argv) { return argc > 1 ? heph_test_fuse() : 0; }",
+    );
+    let lib = "libfuse.dylib";
+    // Not named libfuse: dyld looks for a library's file name in `/usr/local/lib` too.
+    let install_name = "-Wl,-install_name,/nonexistent/heph-test-fuse.dylib";
+    run("cc", &["-dynamiclib", install_name, "fuse.c", "-o", lib]);
+    let main = dir.path().join("main");
+    let link = ["-fuse-ld=heph", "main.c", "-L.", "-lfuse", "-o", "main"];
+    // The linker is passed more than 128 KiB of arguments in a file, as it is for every test binary.
+    let long = format!("-L/nonexistent/{}", "x".repeat(200));
+    for padding in [0, 1000] {
+        run("cc", &[&link[..], &vec![long.as_str(); padding]].concat());
+        run(main.to_str().expect("utf-8"), &[]);
+    }
+}
+
 #[test]
 fn ld64_is_refused_and_ld_prime_and_lld_are_accepted() {
     let v = |major: u32, minor: u32| major << 16 | minor << 8;

@@ -1,0 +1,102 @@
+//! An exec runner, as heph asks it.
+
+use super::call::{self, Stop};
+use super::components::Components;
+use super::drops::Held;
+use super::runtime::{self, Component};
+use hexecrunner::registry::{ExecRunner, RunnerCtx};
+use plugin_abi::ability::With;
+use plugin_abi::convert::runner as convert;
+use plugin_abi::protocol::ops::runner::{self, ability};
+use plugin_abi::protocol::pb;
+use plugin_abi::session::Cx;
+use std::sync::Arc;
+
+pub(super) fn serve(runner: Arc<dyn ExecRunner>, to: &mut Components<'_>) -> anyhow::Result<()> {
+    let (name, of) = to.named("runner", || Ok(runner.name().to_owned()))?;
+    let declared = of.declares(|| convert::Declared::of(&*runner))?;
+    // One that panics has a route, so that whoever asks for it sees that.
+    let has_route = of.says("host_route", || runner.host_route().is_some());
+    let has_route = has_route.unwrap_or(true);
+    let runner = Held::new(&of, "drop", runner);
+    let mut entry = runner::Entry::new(name, Served { runner, of });
+    if !has_route {
+        entry = entry.without_host_route();
+    }
+    let served = entry.serve(to.features());
+    to.add(
+        convert::runner_decl_to_pb(declared),
+        &runner::ABILITIES,
+        served,
+    )
+}
+
+struct Served {
+    runner: Held<Arc<dyn ExecRunner>>,
+    of: Component,
+}
+
+impl runner::Runner for Served {
+    type Abilities = With<ability::HostRoute>;
+
+    async fn prepare(
+        &self,
+        request: pb::RunnerPrepareRequest,
+        cx: Cx,
+    ) -> anyhow::Result<pb::RunnerPrepareReply> {
+        let convert::Prepare {
+            request_id,
+            environment,
+            command,
+            tty,
+        } = convert::prepare_from_pb(request)?;
+        let (runner, addr) = (self.runner.clone(), environment.addr.format());
+        let key = addr.clone();
+        // An environment that this starts is for the calls after it too, and no token ends it: once the
+        // call has its answer, nothing is cancelled.
+        let body = |stop: Stop| async move {
+            let mut ctx = ctx(&addr, &environment, &stop);
+            ctx.request_id = request_id.as_deref();
+            ctx.tty = tty;
+            convert::prepare_reply_to_pb(runner.prepare(&ctx, command).await?)
+        };
+        call::spawn(&self.of, "prepare", key, cx, body).await
+    }
+
+    async fn shutdown(&self, _: pb::ShutdownRequest, _: Cx) -> anyhow::Result<pb::ShutdownReply> {
+        let runner = self.runner.clone();
+        // The author's is no future and may wait, also on a runtime of its own.
+        let body = async move {
+            tokio::task::block_in_place(|| runner.shutdown());
+            Ok(pb::ShutdownReply::default())
+        };
+        runtime::spawn(&self.of, "shutdown", "", body).await
+    }
+}
+
+impl runner::HostRoute for Served {
+    async fn host_route(
+        &self,
+        request: pb::HostRouteRequest,
+        cx: Cx,
+    ) -> anyhow::Result<pb::HostRouteReply> {
+        let convert::HostRoute {
+            environment,
+            endpoint,
+        } = convert::host_route_from_pb(request)?;
+        let (runner, addr) = (self.runner.clone(), environment.addr.format());
+        let key = addr.clone();
+        let body = |stop: Stop| async move {
+            let ctx = ctx(&addr, &environment, &stop);
+            convert::host_route_reply_to_pb(runner.route_to_client(&ctx, &endpoint).await)
+        };
+        call::spawn(&self.of, "route_to_client", key, cx, body).await
+    }
+}
+
+/// `addr` is that of the environment, as a text.
+fn ctx<'a>(addr: &'a str, of: &'a convert::Environment, stop: &'a Stop) -> RunnerCtx<'a> {
+    let mut ctx = RunnerCtx::new(addr, &of.fingerprint, &of.config, stop);
+    ctx.visible_dirs = &of.visible_dirs;
+    ctx
+}

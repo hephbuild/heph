@@ -73,7 +73,7 @@ impl ManagedDriverFuse {
         // overlapping layer paths would otherwise silently shadow by
         // registration order. See `prepare_groups_blocking`.
         let groups =
-            prepare_groups_blocking(groups, lists.clone(), &req.target.addr, ctoken).await?;
+            prepare_groups_blocking(groups, lists.clone(), req.target.addr, ctoken).await?;
 
         let mut slot_guards: Vec<sandboxfuse::SlotGuard> = Vec::new();
         let mut inputs: Vec<ManagedRunInput> = Vec::new();
@@ -99,8 +99,9 @@ impl ManagedDriverFuse {
                         let list_path = lists.path_for(&input)?;
                         inputs.push(ManagedRunInput {
                             input,
-                            list_path,
+                            list_path: list_path.map(Into::into),
                             unpack_root: unpack_root.clone(),
+                            stage: None,
                         });
                     }
                 }
@@ -113,8 +114,9 @@ impl ManagedDriverFuse {
                         unpack_input(&input, &unpack_root, list_path.clone(), ctoken).await?;
                         inputs.push(ManagedRunInput {
                             input,
-                            list_path,
+                            list_path: list_path.map(Into::into),
                             unpack_root: unpack_root.clone(),
+                            stage: None,
                         });
                     }
                 }
@@ -130,7 +132,7 @@ impl ManagedDriverFuse {
         // that can park on that key's queued write.
         let inputs = write_source_map_blocking(inputs, &ws_dir, &sandbox_pkg_dir, ctoken).await?;
 
-        let target = req.target;
+        let target = req.target.whole()?;
         let hashin = req.hashin;
 
         let invoked = invoke_inner(
@@ -516,6 +518,7 @@ mod tests {
                 origin_id: format!("dep|{name}|0"),
                 content: Arc::new(content),
             },
+            hash: Default::default(),
             origin_id: format!("dep|{name}|0"),
             source_addr: hmodel::htaddr::parse_addr(&format!("//pkg:_{name}")).expect("addr"),
             filters: vec![],

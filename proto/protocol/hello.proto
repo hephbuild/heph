@@ -1,0 +1,110 @@
+edition = "2024";
+
+// How heph and a plugin find out what they can say to each other. Each side sends the other one `Hello`
+// when a connection opens, before anything else. From the two hellos each side then works out, on its
+// own, which protocol number holds and which features are on.
+//
+// Words used here. The protocol grows by numbers: 1, 2, 3 and so on. Each number holds everything the
+// numbers before it hold. A feature is a named part of the protocol that one of the two sides has. The
+// link is what carries the connection, for example the C functions of `heph_plugin.h`.
+//
+// FROZEN. Every heph and every plugin ever built reads this message by the rules of this file, whatever
+// protocol number it speaks. So no field changes and no rule here changes, and nothing in the file has
+// an annotation. The message is in a package of its own because it belongs to no protocol number.
+//
+// How it is encoded: as an ordinary protobuf message (the binary format), at most 1 MiB. Its fields
+// come in any order. An absent field is 0 or empty: a hello does not tell the two apart.
+//
+// Any bytes mean the same to every reader. Each rule is what the protobuf libraries do (Go, C++,
+// Java, Rust); where they differ, the hello is malformed, marked * here. A reader whose library lets
+// that pass looks for it before it decodes. No sender writes any of it.
+// - A field with a number other than 1 to 7 is skipped, whatever its wire type and whatever is in
+//   it. This is the opposite of what holds for every other message of the protocol (the rules for those
+//   are at the top of `value.proto`), and it is the only way a hello can grow. No later version of this
+//   file makes a hello malformed over such a field, because older readers skip it.
+// - A field 1 to 7 with another wire type than its own is malformed*. No field here can be packed, so
+//   a `min` sent as bytes is one of these.
+// - Of `min`, `max`, `digests`, `software` and `refusal`, the last one holds. `provides` and `needs` are
+//   lists: each time the field comes, it adds one name.
+// - A varint is at most 10 bytes long and has at most 64 bits*. It need not be the shortest. `min` and
+//   `max` are the low 32 bits of theirs.
+// - A key (the field number and wire type in front of a field) and a length are varints of at most 5
+//   bytes* and 32 bits*.
+// - A group is skipped with everything in it, as long as what is in it follows these rules for
+//   varints, keys, lengths and groups. Groups are at most 100 deep*.
+// - Malformed are also: field number 0; wire types 6 and 7; the end of a group that is not open, and
+//   a group that is not closed; a field that goes on behind the end of the message; a string that is
+//   not UTF-8 (surrogates and overlong forms are not), also one that a later field replaces.
+// A new field may add to what is agreed on only if a side that skips it still agrees on the same.
+//
+// Who sends it: heph sends its own first, and the plugin answers with its own, also when it refuses. Over
+// the C functions both cross in one call of the plugin's entry, `heph_plugin_connect`.
+//
+// A plugin's hello depends on its build alone, except for `refusal`. It is the same over every link, and
+// depends neither on the plugin's options nor on heph's hello: what depends on those is in the reply of
+// `create`, the first op of a connection (`plugin.proto`). heph's hello can differ from one connection to
+// the next, also between two of one heph: it leaves out what the link cannot carry, and a user can make
+// heph say less. So a plugin reads it anew for each connection and keeps no answer to it.
+//
+// The def hashes that a plugin gives are the same over every link too.
+//
+// Then each side applies these rules, in this order, to the two hellos as they crossed. Both reach one
+// result.
+// 1. Malformed. There is no connection when a hello is longer than 1 MiB or malformed by the rules
+//    above, or when, in either hello, `min` is 0 or above `max`; `digests` is not 8 bytes for each number
+//    from `min` to `max` (that length may not fit 32 bits, so work it out in 64); `provides` or `needs`
+//    has more than 4096 names; a name in them is longer than 64 bytes or is not
+//    `[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)*`, or is in one list twice.
+// 2. The pick. P is the highest number that is in both ranges and has the same digest in both
+//    hellos. There is no connection without one. It need not be the highest number they share.
+// 3. On. A feature is on when the side that provides it lists it in `provides` and a number up to P
+//    added it. `features.proto` has every feature: `side` is who provides it, `since` is the number that
+//    added it. Every other name is off, and off is no error: a name that this side has never heard of,
+//    one that a number above P added, and one that is a feature of the other side only.
+// 4. Needs. There is no connection when a name in one side's `needs` is not a feature of the other
+//    side that is on.
+// Without a connection the plugin refuses: its entry returns other than 0. heph looks for itself in any
+// case. Where the plugin did not refuse and heph finds no connection, heph closes it and calls nothing.
+//
+// What they agreed on, as text: the line `protocol <P>`, with P in decimal; then one line for each
+// feature that is on, `> <name>` for one of heph's and `< <name>` for one of the plugin's. The lines
+// after the first are sorted by their bytes, so the plugin's come first. Each line ends in one LF,
+// the last one too. The first 16 bytes of the SHA-256 of that text are what `create` carries both
+// ways, as field 1 of its request and of its reply, so that each side sees whether the other reached the
+// same result. With P = 1, `artifact.local_path` of heph and `driver` of the plugin on, the text is
+// "protocol 1\n< driver\n> artifact.local_path\n".
+package heph.hello;
+
+message Hello {
+  // The highest four field numbers there are. The recorded examples of the handshake use them as fields
+  // that nobody knows, to show that a reader skips those, so none of them ever gets a meaning.
+  reserved 536870908 to 536870911;
+
+  // The lowest protocol number this side speaks. It speaks every number from here to `max`. More
+  // than 1 only where the author of a plugin raised it, for a plugin that cannot do with less.
+  uint32 min = 1;
+  // The highest number it speaks.
+  uint32 max = 2;
+  // 8 bytes for each number from `min` to `max`, in that order. A number's digest covers what the
+  // number defines and every number before it, so two sides with the same one speak the same
+  // protocol up to there. A plugin does not work it out. It copies it from the ledger in heph's
+  // repository, a file with one line for each number: the number, its digest as 16 hex digits, and a
+  // title. The bytes are in the order of the digits: the first two digits are the first byte.
+  bytes digests = 3;
+  // The features this side has, in any order: for a plugin all that its SDK was built with, whether
+  // or not one of its components uses them. An SDK that does without a part of the protocol leaves
+  // that part's feature out. Only names whose `side` in `features.proto` is this side.
+  repeated string provides = 4;
+  // The features of the other side that this side cannot work without, in any order. Mostly empty.
+  repeated string needs = 5;
+  // Who is speaking, for messages and logs: "my-plugin 1.2.0". Never parsed, and no part of what is
+  // agreed on. Nobody has to show it. Whoever does shows at most 256 bytes of it, control characters
+  // escaped.
+  string software = 6;
+  // Only from a plugin whose entry returns other than 0: why, in words for the user. The other fields are
+  // filled as in any hello of this plugin: heph takes a hello with nothing but a reason for a malformed
+  // one, and the reason is lost. heph shows it, at most 4 KiB of it with control characters escaped, where
+  // the four rules do not already give heph a reason of its own. Never parsed. Everywhere else it is
+  // ignored.
+  string refusal = 7;
+}

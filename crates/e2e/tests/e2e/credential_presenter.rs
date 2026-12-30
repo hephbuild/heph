@@ -30,6 +30,7 @@ const COMPONENT: &str = "presenter_e2e.echo";
 /// rendering something it did or did not declare.
 struct Echo;
 
+#[async_trait::async_trait]
 impl CredentialPresenter for Echo {
     fn name(&self) -> &str {
         "echo"
@@ -44,7 +45,7 @@ impl CredentialPresenter for Echo {
         }
     }
 
-    fn present(&self, req: &PresentRequest) -> anyhow::Result<Rendered> {
+    async fn present(&self, req: &PresentRequest) -> anyhow::Result<Rendered> {
         // The config's fields over an empty render.
         let mut rendered = serde_json::to_value(Rendered::default())?;
         if let (Some(base), Some(over)) = (rendered.as_object_mut(), req.config.as_object()) {
@@ -61,7 +62,8 @@ fn present(
     req: &PresentRequest,
 ) -> anyhow::Result<heph::engine::credential_presenter::PresentedCall> {
     let presenter = engine.presenter(COMPONENT)?;
-    let rendered = presenter.render(engine.presenter_reservations(), req)?;
+    let rendered =
+        hcore::blocking::block_on(presenter.render(engine.presenter_reservations(), req))?;
     presenter.write_rendered(req, rendered)
 }
 
@@ -80,6 +82,7 @@ fn request(dir: &Path, rendered: &serde_json::Value) -> PresentRequest {
         files: BTreeMap::new(),
         helper: None,
         listener: None,
+        credential_shims: BTreeMap::new(),
     }
 }
 
@@ -455,6 +458,7 @@ struct Leaky {
     secret: Arc<std::sync::OnceLock<String>>,
 }
 
+#[async_trait::async_trait]
 impl CredentialPresenter for Leaky {
     fn name(&self) -> &str {
         "leaky"
@@ -467,7 +471,7 @@ impl CredentialPresenter for Leaky {
         }
     }
 
-    fn present(&self, req: &PresentRequest) -> anyhow::Result<Rendered> {
+    async fn present(&self, req: &PresentRequest) -> anyhow::Result<Rendered> {
         let secret = req
             .listener
             .as_ref()
@@ -547,6 +551,7 @@ const HINT: &str = "present it without the listener";
 /// A presenter that declares a listener, with a remedy, and renders nothing.
 struct Listening;
 
+#[async_trait::async_trait]
 impl CredentialPresenter for Listening {
     fn name(&self) -> &str {
         "listening"
@@ -562,7 +567,7 @@ impl CredentialPresenter for Listening {
         }
     }
 
-    fn present(&self, _req: &PresentRequest) -> anyhow::Result<Rendered> {
+    async fn present(&self, _req: &PresentRequest) -> anyhow::Result<Rendered> {
         Ok(Rendered::default())
     }
 }
@@ -573,6 +578,7 @@ impl CredentialPresenter for Listening {
 /// web identity registers a helper it never names.
 struct Calling;
 
+#[async_trait::async_trait]
 impl CredentialPresenter for Calling {
     fn name(&self) -> &str {
         "calling"
@@ -586,7 +592,7 @@ impl CredentialPresenter for Calling {
         }
     }
 
-    fn present(&self, req: &PresentRequest) -> anyhow::Result<Rendered> {
+    async fn present(&self, req: &PresentRequest) -> anyhow::Result<Rendered> {
         let mut out = Rendered::default();
         if req.config.get("hand").and_then(serde_json::Value::as_bool) == Some(true)
             && let Some(helper) = &req.helper
@@ -599,7 +605,7 @@ impl CredentialPresenter for Calling {
         Ok(out)
     }
 
-    fn respond(&self, _req: &hplugin::credential::RespondRequest) -> anyhow::Result<Vec<u8>> {
+    async fn respond(&self, _req: &hplugin::credential::RespondRequest) -> anyhow::Result<Vec<u8>> {
         Ok(b"{}".to_vec())
     }
 }
@@ -624,6 +630,13 @@ impl hexecrunner::registry::ExecRunner for Switched {
         Ok(rewrite)
     }
 
+    fn host_route(&self) -> Option<&dyn hexecrunner::registry::HostRoute> {
+        Some(self)
+    }
+}
+
+#[async_trait::async_trait]
+impl hexecrunner::registry::HostRoute for Switched {
     async fn route_to_client(
         &self,
         _ctx: &hexecrunner::registry::RunnerCtx<'_>,

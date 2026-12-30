@@ -114,6 +114,7 @@ struct AdcConfig {}
 #[derive(Debug)]
 pub struct GcpAdc;
 
+#[async_trait::async_trait]
 impl CredentialPresenter for GcpAdc {
     fn name(&self) -> &str {
         NAME
@@ -139,12 +140,12 @@ impl CredentialPresenter for GcpAdc {
 
     /// A process has one application default credential, and the presented
     /// document is one: it claims it ([`adc_claim`]).
-    fn check(&self, req: &CheckRequest) -> anyhow::Result<Vec<Claim>> {
+    async fn check(&self, req: &CheckRequest) -> anyhow::Result<Vec<Claim>> {
         decode_config::<AdcConfig>(PLUGIN, &req.config)?;
         Ok(vec![adc_claim()])
     }
 
-    fn present(&self, req: &PresentRequest) -> anyhow::Result<Rendered> {
+    async fn present(&self, req: &PresentRequest) -> anyhow::Result<Rendered> {
         decode_config::<AdcConfig>(PLUGIN, &req.config)?;
         let Some(listener) = &req.listener else {
             anyhow::bail!(
@@ -165,11 +166,11 @@ impl CredentialPresenter for GcpAdc {
     /// Everything but a refresh-token grant to `/token` carrying the
     /// listener's secret is refused here, before the host fetches the token,
     /// so a guess makes the run refresh nothing.
-    fn admit(&self, req: &ServeRequest) -> anyhow::Result<Admission> {
+    async fn admit(&self, req: &ServeRequest) -> anyhow::Result<Admission> {
         Ok(judge(req).map_or(Admission::Admit, Admission::Refuse))
     }
 
-    fn serve(&self, req: &ServeRequest) -> anyhow::Result<ServeResponse> {
+    async fn serve(&self, req: &ServeRequest) -> anyhow::Result<ServeResponse> {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())

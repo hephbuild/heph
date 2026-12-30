@@ -6,8 +6,8 @@
 use super::*;
 use crate::Kubernetes;
 use hplugin::credential::declare::testing::{assert_pure_across_environments, call, canonical};
-use hplugin::credential::kit::testing::{check, material, present_req};
-use hplugin::credential::{CredentialPresenter, HelperCall, MergePart, MergeRequest};
+use hplugin::credential::kit::testing::{PresenterNow, check, material, present_req};
+use hplugin::credential::{HelperCall, MergePart, MergeRequest};
 use serde_json::json;
 use std::path::PathBuf;
 

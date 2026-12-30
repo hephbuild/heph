@@ -49,6 +49,31 @@ target(name = "t", driver = "bash", deps = {deps}, {read_only} out = "out",
     Ok(())
 }
 
+/// Two outputs of one target that hold the same links are no clash. Whether they
+/// are is read from the headers of what the cache has, a link's included.
+#[tokio::test]
+async fn two_outputs_of_one_target_with_the_same_links_agree() -> anyhow::Result<()> {
+    for read_only in ["", r#"read_only_deps = ["a", "b"],"#] {
+        let ws = Workspace::new();
+        ws.write_build_file(
+            "p",
+            &format!(
+                r#"
+target(name = "tree", driver = "bash",
+       out = {{"a": ["tree/"], "b": ["tree/to", "tree/f", "tree/real/y"]}},
+       run = "mkdir -p tree/real && printf y > tree/real/y && printf z > tree/z && ln -s real tree/to && ln -s real/y tree/f")
+target(name = "t", driver = "bash", out = "out", {read_only}
+       deps = {{"a": [":tree|a"], "b": [":tree|b"]}},
+       run = "cat tree/real/y tree/to/y tree/f tree/z > out")
+"#
+            ),
+        );
+        let result = ws.run("//p:t").await?;
+        assert_eq!(common::artifact_string(&result), "yyyz", "{read_only}");
+    }
+    Ok(())
+}
+
 /// A file of the workspace reached through a linked directory by `file()`,
 /// beside a glob over the tree the link is in: the glob leaves the link out,
 /// so nothing is in the file's way. A linked script both bring has one mode.

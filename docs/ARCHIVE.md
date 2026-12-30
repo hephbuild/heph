@@ -114,20 +114,13 @@ worth knowing:
   does not descend through a symlinked directory either, so a `**` over a
   tree holding one fails, as an exec output glob does.
 
-Two known limits, both older than `support_files` and tracked in the engine:
-
-- **A swap of which files are output and which support is not seen by a
-  dependent's key.** A dependent keys on the bytes of each artifact it gets,
-  not on which is the output. Exchanging `include` and `support_files` over
-  the same tree re-runs the extract but leaves a dependent's key as it was,
-  so the dependent can serve its old result. Clean the dependent after such
-  a swap. Swapping exec's `out` and `support_files` has the same gap.
-- **On macOS's case-insensitive filesystem**, two directories differing
-  only by case (`include/`, `Include/`) unpack into one, and the patterns
-  are collected on the names as written to disk, so which files are
-  collected can differ from Linux's.
-  This is the sandbox case/NFC limit described under
-  [Cache keys](#cache-keys).
+One known limit, older than `support_files` and tracked in the engine: **a
+swap of which files are output and which support is not seen by a dependent's
+key.** A dependent keys on the bytes of each artifact it gets, not on which is
+the output. Exchanging `include` and `support_files` over the same tree re-runs
+the extract but leaves a dependent's key as it was, so the dependent can serve
+its old result. Clean the dependent after such a swap. Swapping exec's `out` and
+`support_files` has the same gap.
 
 To pick one file out of a dep that is not an extract, use a
 [`relocate`](RELOCATE.md):
@@ -173,8 +166,9 @@ with a unit test in `crates/archive`, not a nicety:
   through a symlink the archive created.
 - A symlink must stay inside the output: an absolute target is refused, and
   every link is resolved through the extracted tree, following the links it
-  meets, and refused if it climbs above it. A hard link becomes a copy of an
-  entry already extracted.
+  meets, and refused if it climbs above it. One resolution goes through at
+  most 32 links, itself included, as in every artifact: more, or a loop, is
+  refused. A hard link becomes a copy of an entry already extracted.
 - Device and fifo entries are refused. Paths must be UTF-8.
 - Modes are normalized: `0o755` when any execute bit is set, else `0o644`;
   directories `0o755`. Owners and mtimes are not applied.
@@ -301,11 +295,12 @@ Changing the gz naming rule or its mode rule changes the trees extracted
 from the same archive, and bumps `EXTRACT_FORMAT_VERSION`
 (`crates/plugin-archive/src/extract.rs`).
 
-One difference between platforms is the filesystem's: two entries whose names
-differ only by case (or Unicode normalization) both extract on Linux, while on
-macOS's case-insensitive APFS they are one file, and the second entry fails
-with an error saying it collides with the first on a case-insensitive
-filesystem.
+Two entries whose names differ only by case or Unicode normalization
+(`README` and `readme`, `Lib/x` and `lib/y`) are two files on Linux, and
+`archive.extract` extracts both there. On a Mac they are one file, so it
+refuses them, naming both. `include` can leave one of them out: only what is
+extracted counts. A Mac refuses the result too when Linux made it and a remote
+cache serves it.
 
 ## `archive.create`
 
@@ -438,6 +433,9 @@ and a dep moving files between groups does
   `include` keeps a symlink whose target (or a link on the way to it) was
   not extracted, or that dangles in the archive itself; add the target's
   path to `include`.
+- `` symlink "…": loops, or goes through more than 32 symlinks `` (extract):
+  the archive's links form a loop or too long a chain; leave them out with
+  `include`, or have the archive's maker shorten the chain.
 - `"bin/" matches no file; to take a directory's files write "bin/**"`
   (extract, at parse): the pattern can never match an entry path; write
   what the error suggests.

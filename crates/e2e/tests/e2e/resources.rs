@@ -1434,9 +1434,8 @@ target(name = "c_sr", driver = "bash", run = "echo x > $OUT", out = "c3.txt", de
         assert_has(
             &link_error(&engine, addr).await?,
             &[
-                &format!("transitive `env.{name}`"),
-                reference,
-                "does not accept one",
+                &format!("`transitive` has a reference in `env.{name}`, `{reference}`"),
+                "Put the value in the consumer's own options.",
             ],
         );
     }

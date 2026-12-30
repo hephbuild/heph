@@ -35,8 +35,13 @@ fn name(i: &str) -> R<'_, &str> {
     take_till1(|c: char| matches!(c, '@' | ':' | ' ' | '|')).parse(i)
 }
 
+/// Whether `c` ends the key of an arg, so that none can hold it.
+fn ends_key(c: char) -> bool {
+    matches!(c, '=' | ',' | '@' | ' ' | '|' | '"')
+}
+
 fn key(i: &str) -> R<'_, &str> {
-    take_till1(|c: char| matches!(c, '=' | ',' | '@' | ' ' | '|' | '"')).parse(i)
+    take_till1(ends_key).parse(i)
 }
 
 fn bare_value(i: &str) -> R<'_, &str> {
@@ -202,14 +207,35 @@ pub fn check_name(name: &str) -> anyhow::Result<()> {
         .bytes()
         .find(|b| matches!(b, b'@' | b':' | b'|' | b'/' | b' '))
     {
-        let what = if b == b' ' {
-            "a space".to_owned()
-        } else {
-            format!("`{}`", char::from(b))
-        };
+        let what = quoted(char::from(b));
         anyhow::bail!("target name `{name}` contains {what}; {NAME_FORBIDDEN}");
     }
     Ok(())
+}
+
+/// Refuse a key of [`Addr`]'s `args` that no address can be written with:
+/// empty, or holding a character that ends one ([`ends_key`]). For an address
+/// that was not parsed. A value has no such rule: it is written in quotes.
+pub fn check_arg_key(key: &str) -> anyhow::Result<()> {
+    if key.is_empty() {
+        anyhow::bail!("the key of an arg cannot be empty");
+    }
+    if let Some(c) = key.chars().find(|c| ends_key(*c)) {
+        anyhow::bail!(
+            "the arg key `{key}` contains {}; a key may not contain `=`, `,`, `@`, `|`, `\"` or \
+             a space",
+            quoted(c)
+        );
+    }
+    Ok(())
+}
+
+/// A forbidden character as a message shows it.
+fn quoted(c: char) -> String {
+    match c {
+        ' ' => "a space".to_owned(),
+        c => format!("`{c}`"),
+    }
 }
 
 /// An address the grammar refuses, pointing at where (GRAPH-03):
@@ -565,6 +591,38 @@ mod tests {
             let text = addr.to_string();
             let back = parse_addr(&text).unwrap_or_else(|e| panic!("{v:?} as {text:?}: {e:#}"));
             assert_eq!(back, addr, "{v:?} as {text:?}");
+        }
+    }
+
+    /// `check_arg_key` takes exactly the keys that an address reads back with.
+    #[test]
+    fn an_arg_key_is_one_that_parses_back() {
+        for (key, says) in [
+            ("a", None),
+            ("A.b-c", None),
+            ("é", None),
+            ("a:b/c", None),
+            ("a\nb", None),
+            ("", Some("the key of an arg cannot be empty")),
+            ("a=b", Some("contains `=`")),
+            ("a,b", Some("contains `,`")),
+            ("@", Some("contains `@`")),
+            ("a|", Some("contains `|`")),
+            ("\"a\"", Some("contains `\"`")),
+            (" a", Some("contains a space")),
+        ] {
+            let addr = Addr::new(
+                PkgBuf::from("p"),
+                "t".to_owned(),
+                BTreeMap::from([(key.to_owned(), "v".to_owned())]),
+            );
+            let back = parse_addr(&addr.to_string()).ok();
+            assert_eq!(back == Some(addr), says.is_none(), "{key:?}");
+            match (check_arg_key(key), says) {
+                (Ok(()), None) => {}
+                (Err(e), Some(says)) => assert!(e.to_string().contains(says), "{key:?}: {e}"),
+                (got, _) => panic!("{key:?}: {got:?}"),
+            }
         }
     }
 

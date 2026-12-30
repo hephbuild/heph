@@ -29,6 +29,7 @@ pub fn is_protocol(protocol: &str) -> bool {
 /// One endpoint as declared, before any check: the value of an `endpoints`
 /// entry, with its name.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub struct EndpointDecl {
     pub name: String,
     pub protocol: String,
@@ -40,8 +41,25 @@ pub struct EndpointDecl {
     pub program: Option<String>,
 }
 
+impl EndpointDecl {
+    pub fn new(name: impl Into<String>, protocol: impl Into<String>, port: i64) -> Self {
+        Self {
+            name: name.into(),
+            protocol: protocol.into(),
+            port,
+            program: None,
+        }
+    }
+
+    pub fn with_program(mut self, program: impl Into<String>) -> Self {
+        self.program = Some(program.into());
+        self
+    }
+}
+
 /// A checked endpoint.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub struct EndpointSpec {
     pub name: EndpointName,
     /// Carried unread (EP3): the client maps it to an attach configuration.
@@ -54,6 +72,15 @@ pub struct EndpointSpec {
 }
 
 impl EndpointSpec {
+    pub fn new(name: EndpointName, protocol: impl Into<Arc<str>>, port: NonZeroU16) -> Self {
+        Self {
+            name,
+            protocol: protocol.into(),
+            port,
+            program: None,
+        }
+    }
+
     /// The declaration [`EndpointSpec`] checks back into.
     pub fn to_decl(&self) -> EndpointDecl {
         EndpointDecl {

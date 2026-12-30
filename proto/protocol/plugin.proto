@@ -1,0 +1,149 @@
+edition = "2024";
+
+// The plugin itself: the first call on every connection, in which heph gives the plugin its
+// configuration and the plugin says what it has. The rules that hold for every message are at the top of
+// `value.proto`.
+package heph.protocol;
+
+import "protocol/backend.proto";
+import "protocol/common.proto";
+import "protocol/credential.proto";
+import "protocol/driver.proto";
+import "protocol/function.proto";
+import "protocol/hook.proto";
+import "protocol/options.proto";
+import "protocol/provider.proto";
+import "protocol/runner.proto";
+import "protocol/value.proto";
+
+// Object 0 of the plugin.
+service Plugin {
+  option (heph.object) = {
+    name: "plugin"
+    exported_by: PLUGIN
+  };
+
+  // The first op heph sends, once per connection; no other one starts before it has succeeded. If it
+  // fails, or if heph refuses what it answers, the plugin is not loaded and heph closes the
+  // connection.
+  //
+  // Until then the plugin fails every other op. It fails a second `create` too, and the connection goes
+  // on. After a `create` with another `agreed` it fails everything. The plugin itself may call heph's
+  // object 0 from the moment `create` arrives.
+  //
+  // FROZEN with number 1: that this is op 1 on object 0, that it is a `start`, and field 1 of its
+  // request and of its reply. Both sides write a message of the number they think was agreed on, so
+  // until `agreed` has been compared a receiver may not know how to read the rest.
+  // It therefore takes field 1 alone from the bytes first, skipping every other field whatever it is,
+  // and compares it. The last field 1 holds. It counts as missing when any field 1 is not
+  // length-delimited, and when the bytes break a rule of `hello.proto` for varints, keys, lengths,
+  // groups or the end of the message. Where it differs or is missing, the plugin fails the call and
+  // heph refuses the plugin, and neither reads anything else of the message.
+  rpc Create(CreateRequest) returns (CreateReply) {
+    option (heph.op) = {
+      id: 1
+      kind: START
+    };
+  }
+
+  // Which log events heph wants from now on. It replaces the filter of `CreateConfig`.
+  rpc SetLogFilter(SetLogFilterRequest) returns (heph.None) {
+    option (heph.op) = {
+      id: 2
+      kind: ONEWAY
+    };
+  }
+}
+
+message CreateRequest {
+  // What heph found the two sides to have agreed on: 16 bytes, made as `hello.proto` says.
+  bytes agreed = 1;
+  CreateConfig config = 2;
+}
+
+message CreateReply {
+  // The same, as the plugin found it.
+  bytes agreed = 1;
+  // Everything the plugin has. The order means nothing. A plugin may have none.
+  repeated Component components = 2;
+  // What it says about credentials beside its components. Absent: nothing.
+  CredentialDecl credentials = 3;
+}
+
+message CreateConfig {
+  // The name the plugin was loaded under. Its components are reached by it, and the addresses of
+  // the plugin's files are made of it. The plugin has no say in it.
+  string name = 1;
+  // SECRET, the values, since a user may write one there. The plugin's `options:` in the workspace's
+  // configuration, as written. Only the plugin knows which are valid: it fails the call for one it
+  // does not know.
+  //
+  // No cache key holds them. Where one can change an output, the driver hashes its value into
+  // `TargetDef.def_hash`.
+  map<string, Value> options = 2 [(heph.secret) = true];
+  string workspace_root = 3;
+  // A directory of the plugin's own that exists already and that heph never cleans. Every version
+  // of the plugin, and every heph process at work in the workspace, has the same one at the same
+  // time, so what is written there has to bear that.
+  string state_dir = 4;
+  // Directories that a walk of the workspace does not enter.
+  repeated string skip_dirs = 5;
+  // Nor does it enter a directory, at any depth, whose own name starts with one of these. Never
+  // empty strings.
+  repeated string skip_dir_prefixes = 6;
+  // Which log events heph wants, until `set_log_filter` says otherwise.
+  LogFilter log_filter = 7;
+  // Nor does a walk take what one of these patterns matches. A pattern has to match the whole path,
+  // relative to the workspace root. Never empty strings. Users write some of them. A plugin reads these
+  // parts:
+  // - a character that is none of those below stands for itself: `gen/a.go`. `A` is not `a`;
+  // - `?`: one character, but not `/`: `a?.go` matches `ab.go`;
+  // - `*`: any number of characters, also none, but no `/`: `*.go` matches `.go`;
+  // - `**`, as a whole name: any number of names, also none. `a/**/b` matches `a/b` too, and `a/**`
+  //   matches `a` and all below it;
+  // - `[ab]`, `[a-z]`: one of these characters. `[!ab]`: one that is none of them, and not `/`. `[^ab]` is
+  //   no such thing: it is one of the three. A `*`, `?` or `{` in a class stands for itself: `[*]`;
+  // - `{a,b/*.go}`: one of the alternatives. Each is a pattern of these parts, `{…}` included.
+  //
+  // A user can write more, which heph reads as Rust's `wax` does and passes on as it is: a `\` before a
+  // character that stands for itself, `$`, `(?i)`, `<a:1,3>`. A plugin that cannot read a pattern fails
+  // `create` and names it. If it went on without the pattern, it would take what the user left out.
+  //
+  // A file is left out if a pattern matches it. A directory is not entered if one matches it whose last
+  // part has none of `*?[]{}`, or if one that ends in `/**` or `/**/*` matches it without that end. So
+  // `**/.git/**` and `**/.git` both leave out every `.git` with all that is in it, and `gen/*.go` leaves
+  // out files only.
+  repeated string skip_globs = 8;
+}
+
+// One thing the plugin has: a driver, a function, …
+message Component {
+  // Its name within the plugin, `[a-z_][a-z0-9_]*`. Users reach it as `<plugin>.<name>`, or as
+  // `<plugin>` alone where it is absent or is the plugin's own name. Two components of one kind with
+  // one name are refused. A function always has one.
+  string name = 1;
+  // The object that the ops of its kind are sent to. It lasts as long as the connection.
+  uint32 object = 2 [(heph.ref) = "component"];
+  // The abilities this component has: the features of its kind that a component opts into, by name,
+  // sorted by their bytes, each once. heph calls the ops of an ability only where it is listed, and
+  // refuses the plugin for a name that is not an ability of this kind or that is off on this
+  // connection. A plugin that has an ability which is off leaves its name out.
+  repeated string implements = 3;
+  // What it is, with the facts about it that never change. A plugin leaves out a component whose
+  // kind is off on this connection, except a provider: `create` fails then.
+  oneof kind {
+    // A plugin has at most one: heph refuses it for a second, whatever their names.
+    ProviderDecl provider = 4 [(heph.feature) = "provider"];
+    DriverDecl driver = 5 [(heph.feature) = "driver"];
+    FunctionDecl function = 6 [(heph.feature) = "function"];
+    HookDecl hook = 7 [(heph.feature) = "hook"];
+    RunnerDecl runner = 8 [(heph.feature) = "runner"];
+    PresenterDecl presenter = 9 [(heph.feature) = "credential_presenter"];
+    SourceDecl source = 10 [(heph.feature) = "credential_source"];
+    BackendDecl backend = 11 [(heph.feature) = "cache_backend"];
+  }
+}
+
+message SetLogFilterRequest {
+  LogFilter filter = 1;
+}

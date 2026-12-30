@@ -49,19 +49,17 @@ pub fn is_scratch(annotations: &std::collections::BTreeMap<String, String>) -> b
 /// the annotation and the flags cannot drift between them.
 pub fn input(r#ref: hplugin::driver::TargetAddr, i: usize) -> hplugin::driver::targetdef::Input {
     use hplugin::driver::targetdef::{Input, InputMode, InputOrigin};
-    Input {
+    let annotations =
+        std::collections::BTreeMap::from([(SCRATCH_ANNOTATION.to_string(), "true".to_string())]);
+    Input::standard(
         r#ref,
-        mode: InputMode::Standard,
-        origin_id: format!("{SCRATCH_ORIGIN_PREFIX}|{i}"),
-        annotations: std::collections::BTreeMap::from([(
-            SCRATCH_ANNOTATION.to_string(),
-            "true".to_string(),
-        )]),
-        hashed: false,
-        runtime: false,
-        origin: InputOrigin::Scratch,
-        dep_name: String::new(),
-    }
+        InputMode::Standard,
+        format!("{SCRATCH_ORIGIN_PREFIX}|{i}"),
+        annotations,
+    )
+    .with_hashed(false)
+    .with_runtime(false)
+    .with_origin(InputOrigin::Scratch)
 }
 
 /// The dep edges for a target's `scratch` attribute, resolved against

@@ -1047,6 +1047,6 @@ command sees and how to read the warning when it still fails are in
 - `` `endpoint` is not a setting of the backend that serves gs://…: it takes none `` (or `` `region` ``):
   drop the option.
   <!-- tested: crates/plugin-gcp/src/backend/tests.rs::endpoint_or_region_on_gs_is_rejected -->
-- `` unknown remote cache setting `HEPH_GCS_…`: `HEPH_GCS_` is heph's own namespace, and `…` is not a setting this store understands ``:
+- `` unknown remote cache setting `HEPH_GCS_…`: `HEPH_GCS_` is heph's own namespace, and `…` is not a setting this store understands; remove it, or see the store's documentation for its settings ``:
   a misspelt variable.
   <!-- tested: crates/plugin-gcp/src/backend/tests.rs::an_unknown_scoped_setting_is_rejected_by_name -->

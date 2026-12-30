@@ -1,0 +1,61 @@
+# 1
+feature driver side=plugin scope=connection fallback=drop
+field Component.1 name=object type=ref:component label=optional gate=base
+field Component.2 name=driver type=message:DriverDecl label=oneof:kind gate=feature:driver
+field CreateReply.1 name=components type=message:Component label=repeated gate=base
+field CreateRequest.1 name=agreed type=bytes label=optional gate=base
+field Def.1 name=hash type=string label=optional gate=base
+field Def.2 name=labels type=string,string label=map gate=base
+field Def.3 name=pty type=bool label=optional gate=base
+field DriverDecl.1 name=shape type=message:Shape label=optional gate=base
+field Entry.1 name=path type=bytes label=optional gate=base
+field LogRequest.1 name=text type=string label=optional gate=base
+field ParseReply.1 name=def type=message:Def label=optional gate=base
+field ParseRequest.1 name=run type=ref:run label=optional gate=base
+field ParseRequest.2 name=entries_file type=string label=optional gate=base records=Entry
+field Shape.1 name=colour type=enum:Colour label=oneof:shape gate=base
+field Shape.2 name=name type=string label=oneof:shape gate=base
+field Stop.1 name=why type=enum:Why label=optional gate=base
+message Component
+message CreateReply
+message CreateRequest
+message Def
+message DriverDecl
+message Entry
+message LogRequest
+message ParseReply
+message ParseRequest
+message Shape unset=1
+message Stop cancel=1
+op 1 name=plugin.create to=plugin kind=start req=CreateRequest reply=CreateReply gate=base
+op 2 name=driver.parse to=plugin kind=start req=ParseRequest reply=ParseReply gate=feature:driver
+op 4 name=heph.log to=heph kind=oneway req=LogRequest reply=none gate=base
+op 5 name=run.stdout to=heph kind=start req=raw reply=LogRequest gate=base
+value Colour.0 name=COLOUR_UNSPECIFIED gate=base
+value Colour.1 name=COLOUR_RED gate=base
+value Why.0 name=WHY_UNSPECIFIED gate=base
+value Why.1 name=WHY_ASKED gate=base
+# 2
+feature driver.preflight side=plugin scope=component fallback=default:0801
+field PreflightReply.1 name=done type=bool label=optional gate=base
+field PreflightRequest.1 name=addr type=string label=optional gate=base
+message PreflightReply
+message PreflightRequest
+op 6 name=driver.preflight to=plugin kind=start req=PreflightRequest reply=PreflightReply gate=feature:driver.preflight
+# 3
+feature target.timeout side=heph scope=connection fallback=refuse
+field Def.4 name=timeout_ms type=uint64 label=optional gate=feature:target.timeout
+# 4
+feature def.note side=heph scope=connection fallback=drop
+field Def.5 name=note type=string label=optional gate=feature:def.note
+# 5
+converter sha256=abababababababababababababababababababababababababababababababab
+field Def.6 name=terminal type=message:Terminal label=optional gate=replaces:Def.3
+field Terminal.1 name=rows type=uint32 label=optional gate=base
+message Terminal
+retire field Def.3
+# 6
+feature stage.links side=plugin scope=connection fallback=marker
+# 7
+feature log.colour side=heph scope=connection fallback=drop link=1
+field LogRequest.2 name=colour type=enum:Colour label=optional gate=feature:log.colour

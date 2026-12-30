@@ -1,0 +1,363 @@
+//! A plugin's exec runner: what it makes of a command, and how what it keeps for a target's runs ends.
+
+use super::*;
+use hexecrunner::SpecRewrite;
+use hexecrunner::client::{ClientEndpoint, ClientRoute};
+use hexecrunner::registry::{ExecRunner, RunnerCtx};
+use serde_json::{Value as Json, json};
+use std::ffi::OsString;
+use std::os::unix::ffi::OsStringExt as _;
+
+/// The plugin's only runner, and what keeps its processes. No other component of the plugin is kept.
+fn runner() -> Held<Arc<dyn ExecRunner>> {
+    let loaded = loaded("runs_elsewhere").expect("a plugin");
+    let [runner] = <[_; 1]>::try_from(loaded.runners).ok().expect("one runner");
+    Held(runner, loaded.hold)
+}
+
+const ADDR: &str = "//tools:env";
+
+fn ctx<'a>(config: &'a Json, token: &'a StdCancellationToken) -> RunnerCtx<'a> {
+    RunnerCtx {
+        addr: ADDR,
+        fingerprint: "print",
+        config,
+        visible_dirs: &[],
+        request_id: Some("r1"),
+        ctoken: token,
+        tty: true,
+    }
+}
+
+fn command() -> SpecRewrite {
+    SpecRewrite {
+        program: "/bin/tool".into(),
+        args: vec!["".into(), OsString::from_vec(vec![0xff, 0]), SECRET.into()],
+        env: vec![
+            ("RAW".into(), OsString::from_vec(vec![0xfe])),
+            ("TOKEN".into(), SECRET.into()),
+        ],
+        cwd: "/work".into(),
+    }
+}
+
+/// Everything crosses to the byte, but for the variables that no process can be given.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_runner_rewrites_a_command() {
+    let (runner, token) = (runner(), StdCancellationToken::new());
+    // Not `runs_elsewhere.elsewhere`: a `runner.json` names it as the plugin does.
+    assert_eq!(runner.name(), "elsewhere");
+    assert!(runner.supplies_environment());
+    assert!(!runner.pins_presented_files());
+
+    let config = json!({"do": "wraps"});
+    let dirs = ["/h".into(), "/w w".into()];
+    let ctx = RunnerCtx {
+        visible_dirs: &dirs,
+        ..ctx(&config, &token)
+    };
+    let mut asked = command();
+    asked.env.push(("=a".into(), "lost".into()));
+    let got = runner.prepare(&ctx, asked).await.expect("a command");
+    let wanted = command();
+    let mut args: Vec<OsString> = vec![
+        r#"ASKED=//tools:env Some("r1") true ["/h", "/w w"]"#.into(),
+        "MARK=print".into(),
+        "/bin/tool".into(),
+    ];
+    args.extend(wanted.args);
+    assert_eq!(
+        got,
+        SpecRewrite {
+            program: "/usr/bin/env".into(),
+            args,
+            ..command()
+        }
+    );
+}
+
+/// Only a runner that says so has a way to heph. A failure of any kind is none.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_a_direct_route_is_one() {
+    let (runner, token) = (runner(), StdCancellationToken::new());
+    let v4 = ClientEndpoint::Loopback("127.0.0.1:80".parse().expect("an address"));
+    let v6 = ClientEndpoint::Loopback("[::1]:80".parse().expect("an address"));
+    let none = "the exec runner `elsewhere` could not say how its target reaches this host: ";
+    for (route, endpoint, wanted) in [
+        ("direct", &v4, None),
+        ("no way in", &v4, Some("no way in".to_owned())),
+        ("", &v4, Some(String::new())),
+        (
+            "panics",
+            &v4,
+            Some(format!(
+                "{none}plugin `runs_elsewhere` panicked in runner `runs_elsewhere.elsewhere` \
+                 during route_to_client(//tools:env): a panic in route_to_client \
+                 (HEPH_LOG=info,plugin_sdk::seam_panic=debug logs where it panicked)"
+            )),
+        ),
+        (
+            "direct",
+            &v6,
+            Some(format!(
+                "{none}HostRouteRequest.endpoint: Loopback.ip is ::1, and it is 127.0.0.1"
+            )),
+        ),
+    ] {
+        let config = json!({"route": route});
+        let ctx = ctx(&config, &token);
+        let reason = match runner.route_to_client(&ctx, endpoint).await {
+            ClientRoute::Unreachable { reason } => Some(reason),
+            _ => None,
+        };
+        assert_eq!(reason, wanted, "{route:?} of {endpoint}");
+    }
+}
+
+/// A file that the runner writes to, and what it wrote.
+struct Says(tempfile::TempDir);
+
+impl Says {
+    fn new() -> Self {
+        Self(tempfile::tempdir().expect("a directory"))
+    }
+
+    fn config(&self, how: &str) -> Json {
+        json!({"do": how, "says": self.0.path().join("says")})
+    }
+
+    fn lines(&self) -> Vec<String> {
+        let text = std::fs::read_to_string(self.0.path().join("says")).unwrap_or_default();
+        text.lines().map(str::to_owned).collect()
+    }
+
+    async fn until(&self, line: &str) {
+        let waits = async {
+            while !self.lines().iter().any(|has| has == line) {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        };
+        let waited = tokio::time::timeout(LONG, waits).await;
+        assert!(waited.is_ok(), "no {line:?} in {:?}", self.lines());
+    }
+}
+
+/// A runner hears that heph wants its call to stop, and has two seconds to end it. The target is then
+/// cancelled, and not failed, whatever the runner did.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stopped_prepare_ends() {
+    let runner = runner();
+    for (how, last) in [("waits", "stopped"), ("ignores", "dropped")] {
+        let (says, token) = (Says::new(), StdCancellationToken::new());
+        let config = says.config(how);
+        let ctx = ctx(&config, &token);
+        let stops = async {
+            says.until("waits").await;
+            token.cancel();
+        };
+        let both = futures::future::join(runner.prepare(&ctx, command()), stops);
+        let (ended, ()) = tokio::time::timeout(LONG, both).await.expect("it ends");
+        let why = ended.expect_err("it was stopped");
+        assert!(is_cancelled(&why), "{how}: {why:#}");
+        says.until(last).await;
+    }
+}
+
+/// The same for the other thing that heph asks a runner in a run: a container engine that doesn't answer
+/// would hold a target that nobody wants any more. There is no route then.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stopped_route_question_ends() {
+    let runner = runner();
+    let endpoint = ClientEndpoint::Loopback("127.0.0.1:80".parse().expect("an address"));
+    let nobody_said = "the exec runner `elsewhere` could not say how its target reaches this host: \
+                       cancelled";
+    for (how, last, wanted) in [
+        ("waits", "stopped", "it was stopped"),
+        ("ignores", "dropped", nobody_said),
+    ] {
+        let (says, token) = (Says::new(), StdCancellationToken::new());
+        let mut config = says.config("wraps");
+        config["route"] = how.into();
+        let ctx = ctx(&config, &token);
+        let stops = async {
+            says.until("waits").await;
+            token.cancel();
+        };
+        let both = futures::future::join(runner.route_to_client(&ctx, &endpoint), stops);
+        let (route, ()) = tokio::time::timeout(LONG, both).await.expect("it ends");
+        let ClientRoute::Unreachable { reason } = route else {
+            panic!("{how}: a route");
+        };
+        assert_eq!(reason, wanted, "{how}");
+        says.until(last).await;
+    }
+}
+
+/// The process that a call starts lives until the call's token is cancelled. After its answer nothing
+/// does that, not even heph's own cancel of the target that asked; a call dropped before is over.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_environment_outlives_the_call_that_started_it() {
+    init_with_sink(Box::new(Supervisor));
+    let (runner, says, token) = (runner(), Says::new(), StdCancellationToken::new());
+    let starts = says.config("starts");
+    let first = runner.prepare(&ctx(&starts, &token), command()).await;
+    let first = first.expect("a command");
+    token.cancel();
+    let lines = says.lines();
+    assert_eq!(lines.len(), 1, "one process: {lines:?}");
+
+    // Long enough for the runner to hear of a cancel, which the dropped call beside it shows.
+    let slow = Says::new();
+    let (is_slow, live) = (slow.config("is_slow"), StdCancellationToken::new());
+    let ctx_slow = ctx(&is_slow, &live);
+    let pid = async {
+        loop {
+            if let Some(line) = slow.lines().first() {
+                break line.strip_prefix("started ").expect("a pid").to_owned();
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    };
+    let pid = tokio::select! {
+        _ = runner.prepare(&ctx_slow, command()) => panic!("it never answers"),
+        pid = tokio::time::timeout(LONG, pid) => pid.expect("it starts"),
+    };
+    slow.until(&format!("ended {pid}")).await;
+
+    let again = runner.prepare(&ctx(&starts, &live), command()).await;
+    assert_eq!(again.expect("a command"), first);
+    assert_eq!(says.lines(), lines);
+}
+
+/// How a target's environment ends. What a call did to the runner before is no reason for a process to
+/// go early, nor for one to stay.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_a_runner_keeps_is_gone_at_the_end() {
+    // Without one nothing is tracked, and heph kills nothing.
+    init_with_sink(Box::new(Supervisor));
+    for (before, shut_down) in [
+        ("nothing", true),
+        ("a dropped call", true),
+        ("a stopped call", true),
+        ("a panic", true),
+        // The panic is in `shutdown`, which then ends nothing: heph kills what was tracked.
+        ("dies_at_the_end", true),
+        ("nothing", false),
+    ] {
+        let (runner, says) = (runner(), Says::new());
+        let token = StdCancellationToken::new();
+        let starts = says.config("starts");
+        let pid = |got: SpecRewrite| {
+            let mark = got.args.get(1).expect("a mark").to_str().expect("UTF-8");
+            mark.strip_prefix("MARK=").expect("a mark").to_owned()
+        };
+        let base = ctx(&starts, &token);
+        let ask = |ctx| {
+            let runner = &runner;
+            async move {
+                let got = runner.prepare(&ctx, command()).await;
+                pid(got.expect("a command"))
+            }
+        };
+        let dirs = ["/w".into()];
+        let first = ask(RunnerCtx { ..base }).await;
+        let others = [
+            ask(RunnerCtx {
+                addr: "//tools:other",
+                ..base
+            })
+            .await,
+            ask(RunnerCtx {
+                fingerprint: "other",
+                ..base
+            })
+            .await,
+            ask(RunnerCtx {
+                visible_dirs: &dirs,
+                ..base
+            })
+            .await,
+        ];
+
+        let waits = says.config("waits");
+        match before {
+            "nothing" => {}
+            "a dropped call" => {
+                let ctx = ctx(&waits, &token);
+                let call = runner.prepare(&ctx, command());
+                tokio::select! {
+                    _ = call => panic!("it waits"),
+                    () = says.until("waits") => {}
+                }
+            }
+            "a stopped call" => {
+                let stopped = StdCancellationToken::new();
+                stopped.cancel();
+                let ended = runner.prepare(&ctx(&waits, &stopped), command()).await;
+                assert!(is_cancelled(&ended.expect_err("stopped")));
+            }
+            "a panic" => {
+                let config = says.config("panics");
+                let ended = runner.prepare(&ctx(&config, &token), command()).await;
+                let why = format!("{:#}", ended.expect_err("a panic"));
+                assert!(why.contains(": a panic in prepare"), "{why}");
+                hides(&why);
+            }
+            how => {
+                let config = says.config(how);
+                let ended = runner.prepare(&ctx(&config, &token), command()).await;
+                ended.expect("a command");
+            }
+        }
+        assert_eq!(ask(RunnerCtx { ..base }).await, first, "{before}");
+        let ended = |lines: Vec<String>| lines.iter().any(|line| line.starts_with("ended"));
+        assert!(!ended(says.lines()), "{before}: {:?}", says.lines());
+
+        if shut_down {
+            let ends = runner.clone();
+            let twice = move || {
+                ends.shutdown();
+                ends.shutdown();
+            };
+            let done = tokio::task::spawn_blocking(twice);
+            let done = tokio::time::timeout(LONG, done).await.expect("it returns");
+            done.expect("no panic of the plugin's in heph");
+        }
+        drop(runner);
+        let mut all = others.to_vec();
+        all.push(first);
+        for pid in &all {
+            says.until(&format!("ended {pid}")).await;
+        }
+        let mut lines = says.lines();
+        lines.retain(|line| line.starts_with("started") || line.starts_with("ended"));
+        lines.sort_unstable();
+        lines.dedup();
+        assert_eq!(lines.len(), 8, "{before}: one process each: {lines:?}");
+    }
+}
+
+/// What a command holds is in no error of the runner's, nor in a line of heph's log.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_secret_of_a_command_is_shown() {
+    listen();
+    let (runner, token) = (runner(), StdCancellationToken::new());
+    for (how, says) in [
+        ("empties", "Command.program is empty"),
+        ("panics", "a panic in prepare"),
+        ("nothing", "no such way: \"nothing\""),
+    ] {
+        let config = json!({"do": how});
+        let ended = runner.prepare(&ctx(&config, &token), command()).await;
+        let why = ended.expect_err("it fails");
+        let text = format!("{why:#}");
+        assert!(
+            text.starts_with("exec runner //tools:env: preparing: "),
+            "{text}"
+        );
+        assert!(text.contains(says), "{text}");
+        assert!(!is_cancelled(&why), "{text}");
+        error_hides(&why);
+    }
+    log_hides();
+}

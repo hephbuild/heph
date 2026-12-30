@@ -4,7 +4,7 @@
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 
 /// Producer-side handle for the in-process shutdown signal. Both the SIGINT
 /// listener and the TUI's Ctrl+C key handler call `trigger()` on this; a single
@@ -24,8 +24,9 @@ pub struct ShutdownTrigger {
     /// Set by the first press that got through: a stop is under way.
     fired: Arc<AtomicBool>,
     /// Set by every press that got through before a tool heph handed the
-    /// terminal to exited ([`ShutdownTrigger::recording`]).
-    cancel: Option<&'static AtomicBool>,
+    /// terminal to exited, and before the command was over
+    /// ([`ShutdownTrigger::recording`]).
+    cancel: Option<(&'static AtomicBool, &'static CommandOver)>,
 }
 
 impl ShutdownTrigger {
@@ -40,13 +41,19 @@ impl ShutdownTrigger {
     /// not when the consumer reads it. A press accepted before an
     /// entrypoint's handover is heph's, a cancel, even when the consumer
     /// only gets to it after the tool exited (R27 would take it as late).
+    /// A press once the command is `over` does not set it.
     /// A trigger whose press means something else (a detach) is a plain
     /// [`ShutdownTrigger::new`].
-    pub fn recording(cancel: &'static AtomicBool) -> (Self, mpsc::UnboundedReceiver<()>) {
-        Self::with_cancel(Some(cancel))
+    pub fn recording(
+        cancel: &'static AtomicBool,
+        over: &'static CommandOver,
+    ) -> (Self, mpsc::UnboundedReceiver<()>) {
+        Self::with_cancel(Some((cancel, over)))
     }
 
-    fn with_cancel(cancel: Option<&'static AtomicBool>) -> (Self, mpsc::UnboundedReceiver<()>) {
+    fn with_cancel(
+        cancel: Option<(&'static AtomicBool, &'static CommandOver)>,
+    ) -> (Self, mpsc::UnboundedReceiver<()>) {
         let (tx, rx) = mpsc::unbounded_channel();
         (
             Self {
@@ -63,8 +70,9 @@ impl ShutdownTrigger {
         if self.suppressed.load(Ordering::Acquire) || is_transparent() {
             return;
         }
-        if let Some(cancel) = self.cancel
+        if let Some((cancel, over)) = self.cancel
             && !is_after_tool()
+            && !over.is_set()
         {
             cancel.store(true, Ordering::Release);
         }
@@ -158,11 +166,50 @@ pub fn is_after_tool() -> bool {
     AFTER_TOOL.load(Ordering::Acquire)
 }
 
+/// Whether a command has returned. From then on how heph exits is settled, and
+/// a press cancels nothing: all it can do is end what heph still waits for.
+///
+/// Never unset, so it is handed to whoever asks rather than being a global of
+/// this module: each test has its own, whatever ran before it in its process.
+#[derive(Debug, Default)]
+pub struct CommandOver {
+    over: AtomicBool,
+    pressed: Notify,
+}
+
+impl CommandOver {
+    pub const fn new() -> Self {
+        Self {
+            over: AtomicBool::new(false),
+            pressed: Notify::const_new(),
+        }
+    }
+
+    /// The command has returned.
+    pub fn set(&self) {
+        self.over.store(true, Ordering::Release);
+    }
+
+    pub fn is_set(&self) -> bool {
+        self.over.load(Ordering::Acquire)
+    }
+
+    /// A press came once the command was over.
+    pub fn press(&self) {
+        self.pressed.notify_one();
+    }
+
+    /// Resolves at such a press, also at one that came before this was asked.
+    pub async fn pressed(&self) {
+        self.pressed.notified().await;
+    }
+}
+
 type RestoreFn = Arc<dyn Fn() + Send + Sync>;
 
 /// Closure that puts the terminal back into cooked mode, registered by
 /// whichever raw-mode session (the TUI) is currently active. The second
-/// Ctrl-C hard-exits via `process::exit`, which runs no destructors — the
+/// Ctrl-C hard-exits via `_exit`, which runs no destructors — the
 /// registered closure is the only thing that still runs on that path, so it
 /// must be self-contained: no crossterm (whose own raw-mode mutex it may
 /// already be holding), no writes when nothing was ever recorded (a
@@ -215,7 +262,7 @@ pub fn clear_terminal_restore() {
 
 /// Invoke the registered restore closure, if any. A no-op when no raw-mode
 /// session is active — safe to call unconditionally right before a hard
-/// `process::exit`.
+/// `_exit`.
 ///
 /// Clones the `Arc` and drops the lock before calling `f()`: `Mutex` is
 /// non-reentrant, so invoking the closure while still holding the guard
@@ -228,6 +275,24 @@ pub fn restore_terminal() {
         .clone();
     if let Some(f) = f {
         f();
+    }
+}
+
+/// The process is about to run its exit handlers: say what it waits for if they
+/// take longer than a second.
+///
+/// Each plugin's library has one, which waits up to 10 seconds for the `Drop`s
+/// its author's code has begun. Only the library knows of them, so the line
+/// names no plugin. A thread of its own says it: the one that ends the process
+/// is inside those handlers. It ends with the process.
+pub fn say_if_exit_waits() {
+    let named = std::thread::Builder::new().name("heph-exit-notice".to_owned());
+    let started = named.spawn(|| {
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        tracing::info!("waiting for plugins to finish, up to 10s each; press Ctrl-C to exit now");
+    });
+    if let Err(error) = started {
+        tracing::debug!(%error, "no thread to say what the exit waits for");
     }
 }
 
@@ -290,9 +355,10 @@ mod tests {
     fn a_press_before_the_handover_cancels_when_read_after_the_exit() {
         let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         static CANCEL: AtomicBool = AtomicBool::new(false);
+        static OVER: CommandOver = CommandOver::new();
         AFTER_TOOL.store(false, Ordering::Release);
 
-        let (trigger, mut rx) = ShutdownTrigger::recording(&CANCEL);
+        let (trigger, mut rx) = ShutdownTrigger::recording(&CANCEL, &OVER);
         trigger.trigger();
         // The handover, and the tool's exit (`ToolExited`'s hook), before
         // the consumer ran.
@@ -306,6 +372,26 @@ mod tests {
         assert!(rx.try_recv().is_ok());
         assert!(!CANCEL.load(Ordering::Acquire), "a press after the exit");
         AFTER_TOOL.store(false, Ordering::Release);
+    }
+
+    /// A press cancels the trigger's own command, and once that is over it
+    /// reaches the consumer but cancels nothing.
+    #[test]
+    fn a_press_once_the_command_is_over_cancels_nothing() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        static CANCEL: AtomicBool = AtomicBool::new(false);
+        static OVER: CommandOver = CommandOver::new();
+        AFTER_TOOL.store(false, Ordering::Release);
+
+        let (trigger, mut rx) = ShutdownTrigger::recording(&CANCEL, &OVER);
+        trigger.trigger();
+        assert!(rx.try_recv().is_ok());
+        assert!(CANCEL.swap(false, Ordering::AcqRel), "a command that runs");
+
+        OVER.set();
+        trigger.trigger();
+        assert!(rx.try_recv().is_ok(), "the press reaches the consumer");
+        assert!(!CANCEL.load(Ordering::Acquire), "one that is over");
     }
 
     /// While a scope holds it, the abort runs its closure. Afterwards the TUI's

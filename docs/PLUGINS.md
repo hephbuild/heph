@@ -107,6 +107,9 @@ one zip per platform from its upstream release.
 | `entries` | Which plugin path serves each component kind, and on which host: `providers`, `drivers`, `functions`, `hooks`, `runners`, `presenters` and `sources` (credentials, see [CREDENTIALS.md](CREDENTIALS.md)), `cache_backends` (remote cache backends) | At least one. A key this heph does not know is skipped (below). A plain path runs on the default `host`; an object `{ "host": {…}, "path": "…" }` runs on its own host. |
 | `assets` | The files the plugin ships: asset name → variants | At most 1,000. See [Assets](#assets). |
 
+A plugin has at most one provider, and needs none: one with only a driver, or
+any other kind alone, is a whole plugin.
+
 An `entries` key this heph does not know is skipped, whatever its value: a
 later heph may add a kind of component, and the rest of the plugin still
 works on this one. A plugin with no kind this heph knows loads and provides
@@ -807,6 +810,10 @@ It writes the manifest's checksum to `<out>.sha256` and to stderr.
 `scripts/install-release-plugins.py` downloads this platform's variant beside
 the installed manifest, so a `path:` install resolves its relative urls on
 disk.
+
+A new major version of the SDK may change its source surface: an author who
+chooses to upgrade may have to edit code. No plugin that is already built is
+affected (see [PLUGIN_PROTOCOL.md](PLUGIN_PROTOCOL.md)).
 
 ## Trust and hermeticity
 

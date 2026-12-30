@@ -34,8 +34,15 @@ xxhash-rust = { version = "0.8.21", features = ["xxh3", "std"] }
 [features]
 # `credential::kit::testing`: fixtures for a presenter's unit tests.
 test-support = []
+# What plugin authors see is `#[non_exhaustive]`, so a new field breaks none of them. heph's own crates
+# turn this on, which takes that away: the compiler then shows them each place that a new field concerns.
+# `plugin-sdk` and what it depends on never do (`tests/root/author_types_gate.rs`).
+in-tree = ["hattach/in-tree", "hcore/in-tree", "hmodel/in-tree"]
 
 [dev-dependencies]
+hattach = { package = "attach", path = "../attach", features = ["in-tree"] }
+hcore = { package = "core", path = "../core", features = ["in-tree"] }
+hmodel = { package = "model", path = "../model", features = ["in-tree"] }
 tokio = { version = "1.54.1", features = ["io-util", "sync", "rt", "macros"] }
 serde_json = "1.0"
 tempfile = "3"

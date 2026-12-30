@@ -152,11 +152,42 @@ const ALLOWED: &[(&str, &str, usize, &str)] = &[
         3,
         NETRC,
     ),
-    ("crates/plugin/src/credential.rs", "netrc", 3, NETRC),
+    // One is in `HEPH_FILE_NAMES`, the names that heph's builtins had when
+    // plugins were first built for good. Nothing may be added to that list, so
+    // it brings no further word here.
+    ("crates/plugin/src/credential.rs", "netrc", 7, NETRC),
     ("crates/plugin/src/credential/kit.rs", "netrc", 12, NETRC),
     ("crates/plugin/src/credential/declare.rs", "netrc", 1, NETRC),
-    ("crates/plugin/src/driver.rs", "netrc", 1, NETRC),
-    ("crates/plugin-abi/src/convert.rs", "netrc", 4, NETRC),
+    ("crates/plugin/src/driver.rs", "netrc", 4, NETRC),
+    ("crates/plugin-abi/src/convert_stabby.rs", "netrc", 4, NETRC),
+    // The same field of a run's mount and of what a presenter renders, as the
+    // schema calls it.
+    ("crates/plugin-abi/src/convert/run.rs", "netrc", 8, NETRC),
+    (
+        "crates/plugin-abi/src/convert/credential/present.rs",
+        "netrc",
+        4,
+        NETRC,
+    ),
+    // Two fields of the plugin protocol: the same file, on its way to a plugin.
+    (
+        "crates/plugin-abi/src/protocol/generated/pb.rs",
+        "netrc",
+        18,
+        NETRC,
+    ),
+    (
+        "crates/plugin-abi/src/protocol/generated/wire.rs",
+        "netrc",
+        18,
+        NETRC,
+    ),
+    (
+        "crates/plugin-abi/src/protocol/generated/codec.rs",
+        "netrc",
+        8,
+        NETRC,
+    ),
     (
         "crates/builtins/src/plugincredential/functions.rs",
         "netrc",
@@ -440,6 +471,7 @@ fn generic_crates_name_no_vendor() {
         let rel_s = rel.to_string_lossy().replace('\\', "/");
         scanned += 1;
         let mut check = |n: usize, what: &str, text: &str| {
+            let text = &*without_type_url(&rel_s, text);
             for w in named_words(text) {
                 if ALLOWED.iter().any(|(f, a, ..)| *f == rel_s && *a == w) {
                     *used_words.entry((rel_s.clone(), w)).or_default() += mentions(text, w);
@@ -682,13 +714,32 @@ fn generic_files(root: &std::path::Path) -> Vec<std::path::PathBuf> {
     files
 }
 
+/// The generated code of the plugin protocol and of the toy one, and what
+/// protobuf's own format puts in front of every message's name
+/// (`Any.type_url`): `buffa` writes it once and again per message, and it names
+/// no vendor heph knows. That text passes in those folders and nowhere else.
+const GENERATED: [&str; 2] = [
+    "crates/plugin-abi/src/protocol/generated/",
+    "crates/plugin-abi/tests/toy/generated/",
+];
+const TYPE_URL: &str = "type.googleapis.com/";
+
+/// `text` of the file `rel`, without [`TYPE_URL`] if the file is in [`GENERATED`].
+fn without_type_url<'a>(rel: &str, text: &'a str) -> std::borrow::Cow<'a, str> {
+    if text.contains(TYPE_URL) && GENERATED.iter().any(|dir| rel.starts_with(dir)) {
+        text.replace(TYPE_URL, "").into()
+    } else {
+        text.into()
+    }
+}
+
 /// Every line of `text` that names a word outside [`STANDARDS`] and the
 /// words [`ALLOWED`] and [`ALLOWED_FIXTURES`] list for `rel`, as
-/// `rel:line: names `word`: line`.
+/// `rel:line: names `word`: line`. In [`GENERATED`], [`TYPE_URL`] is not read.
 fn lines_naming_a_vendor(rel: &str, text: &str) -> Vec<String> {
     let mut out = Vec::new();
     for (i, line) in text.lines().enumerate() {
-        for w in named_words(line) {
+        for w in named_words(&without_type_url(rel, line)) {
             let allowed = STANDARDS.contains(&w)
                 || ALLOWED
                     .iter()
@@ -768,6 +819,19 @@ fn every_line_check_reads_comments_and_honours_allowances() {
     );
     // `src/log.rs` may name `oci` in its code, so in its comments too.
     assert!(lines_naming_a_vendor("src/log.rs", "// oci_client=error\n").is_empty());
+    // Protobuf's type URL passes in the protocols' generated code, not beside
+    // it, and it lets no other mention through.
+    let url = "const TYPE_URL: &str = \"type.googleapis.com/heph.toy.Addr\";\n";
+    let host = "// storage.googleapis.com\n";
+    for dir in GENERATED {
+        let generated = format!("{dir}pb.rs");
+        assert!(lines_naming_a_vendor(&generated, url).is_empty());
+        assert_eq!(lines_naming_a_vendor(&generated, host).len(), 1);
+    }
+    assert_eq!(
+        lines_naming_a_vendor("crates/plugin-abi/tests/toy.rs", url).len(),
+        1
+    );
 }
 
 /// Whether a `Cargo.toml` table header (without its brackets) is one of the

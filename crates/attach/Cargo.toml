@@ -6,6 +6,10 @@ edition = "2024"
 [lints]
 workspace = true
 
+[features]
+# See `plugin`'s.
+in-tree = []
+
 [dependencies]
 hmodel = { package = "model", path = "../model" }
 # The glob dialect `heph.fs.glob` uses (`hwalk::check_glob`).

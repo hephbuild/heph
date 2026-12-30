@@ -1,3 +1,5 @@
+//! What the command prints for each kind of plugin, as text and as JSON.
+
 use super::*;
 use crate::engine::plugin_listing::describe;
 use crate::engine::plugin_manifest::{

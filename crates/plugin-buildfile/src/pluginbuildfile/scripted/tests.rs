@@ -1,3 +1,6 @@
+//! What is known of a Starlark plugin from parsing it alone: its exports, their signatures, and what
+//! is refused.
+
 use super::*;
 use std::collections::HashMap;
 

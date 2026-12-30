@@ -41,7 +41,7 @@ fn request<T: Serialize + ?Sized>(value: &T) -> anyhow::Result<SVec<u8>> {
 
 /// The error a failure reply carries, its kind re-attached as the marker.
 fn failure(kind: u32, error: &[u8], plugin: Option<&str>) -> anyhow::Error {
-    let err = plugin_abi::convert::error_from_bytes(error, Stage::Run, plugin, None);
+    let err = plugin_abi::convert_stabby::error_from_bytes(error, Stage::Run, plugin, None);
     match kind {
         KIND_AUTH => BackendFailure::auth(err),
         KIND_SKIP => BackendFailure::skip(err),
@@ -78,7 +78,7 @@ fn host_reply<T: Serialize>(out: anyhow::Result<T>) -> SVec<u8> {
                 FailureKind::Skip => KIND_SKIP,
                 FailureKind::Other => KIND_OTHER,
             };
-            backend_wire::err(kind, &plugin_abi::convert::callback_error_bytes(&e))
+            backend_wire::err(kind, &plugin_abi::convert_stabby::callback_error_bytes(&e))
         }
     }
 }
@@ -176,7 +176,13 @@ impl CacheBackendFactory for PluginBackend {
         // it lives until the plugin unloads. `OpenReply` reads a missing
         // field as its default, so only a malformed reply gets here.
         let OpenReply { id, remedy } = answer(&reply, &self.shared.plugin, &component)
-            .with_context(|| format!("cache backend `{component}` opening {}", req.uri))?;
+            // Of the address only the scheme: the rest may hold a password.
+            .with_context(|| {
+                format!(
+                    "cache backend `{component}` opening a `{}://` cache",
+                    req.scheme()
+                )
+            })?;
         unopened.0 = None;
         Ok(Opened {
             backend: Arc::new(PluginInstance {

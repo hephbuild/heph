@@ -234,6 +234,8 @@ enum Variants {
     Host,
     /// `host`, `linux_amd64` and `linux_amd64_pie`.
     All,
+    /// `linux_amd64` only, with `ldflags` whose order decides what is linked.
+    LinuxAmd64,
 }
 
 /// A minimal provider that injects the Go build *variants* every e2e workspace
@@ -276,6 +278,18 @@ impl VariantInjector {
                     ("linux_amd64".to_string(), variant("linux", "amd64")),
                     ("linux_amd64_pie".to_string(), linux_amd64_pie),
                 ]);
+            }
+            Variants::LinuxAmd64 => {
+                let flags = ["-X=main.who=nobody", "-X=main.who=world"];
+                let flags = flags.map(|f| Value::String(f.to_string()));
+                variants = std::collections::HashMap::from([(
+                    "linux_amd64".to_string(),
+                    Value::Map(std::collections::HashMap::from([
+                        ("goos".to_string(), Value::String("linux".to_string())),
+                        ("goarch".to_string(), Value::String("amd64".to_string())),
+                        ("ldflags".to_string(), Value::List(flags.to_vec())),
+                    ])),
+                )]);
             }
         }
         hplugin::provider::State {
@@ -661,6 +675,8 @@ struct Tools {
     variants: Variants,
     /// Whether std comes from the cache lint tests share ([`shared_std`]).
     shared_std: bool,
+    /// How the workspace reaches the go plugin.
+    seam: Seam,
 }
 
 impl Tools {
@@ -670,6 +686,7 @@ impl Tools {
         dlv: false,
         variants: Variants::All,
         shared_std: false,
+        seam: linked,
     };
     /// For a workspace that lints, with an empty cache.
     const TREE_GOVET: Self = Self {
@@ -677,7 +694,41 @@ impl Tools {
         dlv: false,
         variants: Variants::Host,
         shared_std: false,
+        seam: linked,
     };
+}
+
+/// What stands between heph and the go plugin: from what the plugin is made of
+/// to what the engine registers. Only `tests/seams.rs` has one that is not
+/// [`linked`], and it keeps those itself, so that no other test binary links a
+/// plugin interface.
+pub type Seam = fn(&heph::engine::PluginInit, PluginParts) -> anyhow::Result<PluginParts>;
+
+/// The plugin as it is, with no interface in between.
+pub fn linked(_init: &heph::engine::PluginInit, parts: PluginParts) -> anyhow::Result<PluginParts> {
+    Ok(parts)
+}
+
+/// The one variant of a [`make_workspace_over`] workspace.
+pub const SEAM_VARIANT: &str = "linux_amd64";
+
+/// A workspace that builds for linux/amd64 whatever this machine is, lints with
+/// the tree's heph-govet, and reaches the go plugin over `seam`. `caches` are
+/// its remote caches.
+pub fn make_workspace_over(
+    seam: Seam,
+    dir: TempDir,
+    caches: Vec<heph::engine::RemoteCacheDef>,
+) -> anyhow::Result<Workspace> {
+    let tools = Tools {
+        variants: Variants::LinuxAmd64,
+        seam,
+        ..Tools::TREE_GOVET
+    };
+    workspace_builder(dir, false, true, &[], HOST_GO, None, tools)?
+        .with_remote_caches(caches)
+        .build()
+        .context("build plugingo workspace")
 }
 
 /// The delve a debug workspace runs: as a real workspace would name the host's
@@ -733,6 +784,7 @@ fn workspace_builder(
         dlv,
         variants,
         shared_std,
+        seam,
     } = tools;
     let dlv_bin = dlv.then(dlv_bin_path).transpose()?;
     let dlv = dlv.then(|| HOST_DLV.to_string());
@@ -788,9 +840,10 @@ fn workspace_builder(
             .with_functions(provider.functions())
             .with_provider(Box::new(provider));
         // The drivers are the list the cdylib exports, not a copy of it.
-        Ok(plugingo::managed_drivers(r.clone())
+        let parts = plugingo::managed_drivers(r.clone())
             .into_iter()
-            .fold(parts, PluginParts::with_managed_driver))
+            .fold(parts, PluginParts::with_managed_driver);
+        seam(init, parts)
     };
     let mut go_plugin = Some(go_plugin);
 

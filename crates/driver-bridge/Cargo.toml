@@ -11,7 +11,7 @@ hcore = { package = "core", path = "../core" }
 hconfig = { package = "config", path = "../config" }
 hplugin = { package = "plugin", path = "../plugin" }
 hmodel = { package = "model", path = "../model" }
-hdriver-support = { package = "driver-support", path = "../driver-support" }
+hdriver-support = { package = "driver-support", path = "../driver-support", features = ["in-tree"] }
 htelemetry = { package = "telemetry", path = "../telemetry" }
 # The FUSE machinery (and its `fuser`/libfuse link) lives behind this crate so
 # the contract-level `driver-support` — and therefore every plugin — stays

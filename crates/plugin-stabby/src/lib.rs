@@ -40,7 +40,7 @@ pub mod credential;
 #[cfg(feature = "host")]
 pub mod host;
 #[cfg(feature = "host")]
-mod hostlog;
+pub mod library;
 #[cfg(feature = "host")]
 pub mod load_stable;
 #[cfg(feature = "host")]

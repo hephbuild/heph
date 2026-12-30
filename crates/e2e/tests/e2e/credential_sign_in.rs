@@ -107,12 +107,13 @@ pub(crate) async fn login(
 pub(crate) async fn state_dir(ws: &Workspace, name: &str) -> PathBuf {
     let rs = ws.engine.new_state();
     let spec = Arc::clone(&ws.engine)
-        .get_spec(rs, &addr(name))
+        .get_spec(Arc::clone(&rs), &addr(name))
         .await
         .expect("spec");
     let def = parse_for_fetch(&spec).expect("def");
     ws.engine
-        .source_sign_in(def.sources.first().expect("source"))
+        .source_sign_in(&rs, def.sources.first().expect("source"))
+        .await
         .expect("sign-in")
         .expect("a sign-in")
         .state
@@ -1038,7 +1039,8 @@ target(name = "kcb", driver = "auth.credential", sources = ["//kube:mint"],
     let def = parse_for_fetch(&spec)?;
     let state = ws
         .engine
-        .source_sign_in(def.sources.first().expect("source"))?
+        .source_sign_in(&rs, def.sources.first().expect("source"))
+        .await?
         .expect("a sign-in")
         .state;
     assert!(ws.engine.logout_sign_in_state(&rs, &state, || {}).await?);
@@ -1718,7 +1720,8 @@ async fn generic_component_key_folds_the_generation() -> anyhow::Result<()> {
     let def = parse_for_fetch(&spec)?;
     let source = def.sources.first().expect("source");
     let config = heph::engine::credential::source_config_key_for_tests(source, ws.dir.path())?;
-    let state = ws.engine.source_sign_in(source)?.expect("a sign-in").state;
+    let sign_in = ws.engine.source_sign_in(&rs, source).await?;
+    let state = sign_in.expect("a sign-in").state;
     let generations = state.generations()?.expect("signed in");
     let account = generations.scopes.get("111").expect("the login moved 111");
     assert_eq!(

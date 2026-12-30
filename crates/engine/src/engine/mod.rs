@@ -90,6 +90,8 @@ pub use hplugin::driver;
 pub use hplugin::error;
 pub use hplugin::hook;
 mod cache_codec;
+mod engine_end;
+pub use engine_end::EngineEnding;
 pub mod event;
 mod labels;
 pub use labels::LabelSource;
@@ -111,6 +113,9 @@ mod local_cache_tmp;
 mod not_found;
 pub use not_found::MissingTarget;
 mod packages;
+mod plugin_claims;
+pub use plugin_claims::{Claim as ClaimedName, ReservedClaim};
+pub mod references;
 mod remote_cache;
 mod remote_cache_credential;
 mod states;
@@ -161,6 +166,9 @@ pub use log_api::{
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use plugin_files::PluginFileCounters;
+mod output_case;
+#[cfg(feature = "test-support")]
+pub use output_case::fail_on_clash as fail_on_clash_for_tests;
 pub mod output_listing;
 pub use output_listing::{FailureOutputs, ListedFile, ListedGroup, ListedKind, OutputListing};
 pub(crate) mod run_log;

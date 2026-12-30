@@ -47,8 +47,10 @@ impl RunnerHost for HostForwarder {
     /// Every request. A cdylib has exactly one upstream — the host that loaded
     /// it — so there is nothing to route between here; the routing by request
     /// id happens on the far side, against the engines that side knows about.
-    fn owns(&self, _request_id: &str) -> bool {
-        true
+    ///
+    /// Except the runs of the new interface, if the library is loaded over both.
+    fn owns(&self, request_id: &str) -> bool {
+        !crate::serve::runs::has(request_id)
     }
 
     /// The handle lives as long as the cdylib, which is the process. There is
@@ -87,9 +89,9 @@ impl RunnerHost for HostForwarder {
             // The host's wire error, decoded as any is: a cancel or a cycle
             // as itself and its chain rebuilt frame for frame. The host sends
             // no diagnostic of its own typed
-            // (`convert::callback_error_bytes`): the run fails with this, and
+            // (`convert_stabby::callback_error_bytes`): the run fails with this, and
             // the host must not read its diagnostic back as the plugin's.
-            PrepareReply::Err(error) => Err(plugin_abi::convert::error_from_bytes(
+            PrepareReply::Err(error) => Err(plugin_abi::convert_stabby::error_from_bytes(
                 &error,
                 hplugin::diagnostic::Stage::Run,
                 None,
@@ -132,7 +134,7 @@ impl hplugin_stabby::abi::StableRunner for GuestRunner {
         let fut = async move {
             let reply = match run_guest_prepare(runner.as_ref(), &req).await {
                 Ok(rewrite) => RunnerReply::Ok(rewrite),
-                Err(e) => RunnerReply::Err(plugin_abi::convert::error_bytes(&e)),
+                Err(e) => RunnerReply::Err(plugin_abi::convert_stabby::error_bytes(&e)),
             };
             SVec::from(reply.encode().as_slice())
         };
@@ -187,6 +189,8 @@ async fn run_guest_prepare(
         addr: &req.addr,
         fingerprint: &req.fingerprint,
         config: &config,
+        visible_dirs: &[],
+        request_id: None,
         ctoken: &ctoken,
         tty: req.tty,
     };
@@ -206,6 +210,8 @@ async fn run_guest_route(
         addr: &req.addr,
         fingerprint: &req.fingerprint,
         config: &config,
+        visible_dirs: &[],
+        request_id: None,
         ctoken: &ctoken,
         tty: false,
     };
@@ -217,7 +223,7 @@ mod tests {
     use super::{RunnerImpl, make_dyn_runner};
     use hexecrunner::SpecRewrite;
     use hexecrunner::client::{ClientEndpoint, ClientRoute};
-    use hexecrunner::registry::RunnerCtx;
+    use hexecrunner::registry::{HostRoute, RunnerCtx};
     use hplugin_stabby::runner::PluginRunner;
     use std::sync::Arc;
 
@@ -271,6 +277,13 @@ mod tests {
         ) -> anyhow::Result<SpecRewrite> {
             Ok(rewrite)
         }
+        fn host_route(&self) -> Option<&dyn HostRoute> {
+            Some(self)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl HostRoute for ByConfig {
         async fn route_to_client(
             &self,
             ctx: &RunnerCtx<'_>,
@@ -300,12 +313,13 @@ mod tests {
                 addr: "//r:r",
                 fingerprint: "f",
                 config: &config,
+                visible_dirs: &[],
+                request_id: None,
                 ctoken: &ctoken,
                 tty: false,
             };
-            futures::executor::block_on(hexecrunner::registry::ExecRunner::route_to_client(
-                &host, &ctx, e,
-            ))
+            let host: &dyn hexecrunner::registry::ExecRunner = &host;
+            futures::executor::block_on(host.route_to_client(&ctx, e))
         };
         let host = serde_json::json!({"host": true});
         assert_eq!(

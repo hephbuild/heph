@@ -1,0 +1,16 @@
+{
+  "config": {
+    "cwd": "<root>/p",
+    "launch": [
+      "<bin>/devenv",
+      "--profile",
+      "ci",
+      "shell",
+      "--"
+    ],
+    "launch_env": {}
+  },
+  "fingerprint": "devenv:0da8be7981f03826",
+  "runner": "session",
+  "version": 1
+}

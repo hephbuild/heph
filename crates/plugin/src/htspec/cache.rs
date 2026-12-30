@@ -24,6 +24,7 @@ pub const KEY_ON_INPUTS: &str = "inputs";
 /// `cache.remote`, which says whether its files are shared.
 impl FromSpecValue for DependentsKey {
     fn from_spec_value(v: &Value) -> anyhow::Result<Self> {
+        crate::htspec::reject_deferred_value(v)?;
         match v {
             Value::String(s) if s == KEY_ON_OUTPUT => Ok(Self::Hashout),
             Value::String(s) if s == KEY_ON_INPUTS => Ok(Self::Hashin),

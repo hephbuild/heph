@@ -39,7 +39,8 @@ pub enum CacheCommands {
 pub struct LatencyRow<'a> {
     /// The cache's name in the config.
     name: &'a str,
-    /// Where it lives.
+    /// Where it lives: its `uri` in the config, without a user part, a query
+    /// or a fragment, which may hold a password.
     uri: &'a str,
     /// Whether the cache is configured to be read from.
     readable: bool,

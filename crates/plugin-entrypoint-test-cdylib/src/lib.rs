@@ -7,7 +7,7 @@
 //! `allotment.txt` — every granted pool as `<pool>=<rendered amount>`, in
 //! name order and space-separated, or `told-nothing`. It is
 //! what lets `allotment_crosses_the_plugin_seam` see the field across a real
-//! `dlopen`, which a `convert.rs` round-trip cannot.
+//! `dlopen`, which a `convert_stabby.rs` round-trip cannot.
 //!
 //! The third, `stream`, writes its log through the writers of a run handed
 //! `log_capture` in gated phases, for `run_log.rs`'s `log_capture_streams_live`.
@@ -29,6 +29,10 @@
 //! The sixth, `assets`, reads the plugin's own files through `ctx.asset`
 //! (ABI 0.28.0), for `plugin_dylib.rs`'s `native_plugin_reads_an_asset`;
 //! [`ABI_0_27_ENV`] makes the cdylib report ABI 0.27.1, from before it.
+//!
+//! It also exports an exec runner, `gated` ([`Gated`]), whose shutdown
+//! [`SHUTDOWN_GATE_ENV`] holds up, for `tui_pty.rs`'s rows on what heph shows
+//! while it waits for one.
 //!
 //! The first driver, `tool`: its own `parse` declares the entrypoint (no exec
 //! underneath), and its `run` spawns `/bin/sh -c SCRIPT sh <args>` through the
@@ -66,9 +70,9 @@ use hplugin::provider::{
     ProbeRequest, ProbeResponse, Provider,
 };
 use plugin_sdk::foreground::{ForegroundCommand, PathPolicy, RunnerRef, spawn_foreground};
-use plugin_sdk::stabby::abi::{DynFunctionRegistry, PluginComponents};
+use plugin_sdk::stabby::abi::{DynFunctionRegistry, NamedRunner, PluginComponents};
 use plugin_sdk::stabby::{
-    create_entry, make_dyn_plugin_provider, named_managed_driver, named_presenters,
+    create_entry, make_dyn_plugin_provider, make_dyn_runner, named_managed_driver, named_presenters,
 };
 use std::ffi::OsString;
 use std::future::Future;
@@ -545,6 +549,7 @@ const VAULT_ENV: &str = "HEPH_TEST_PLUGIN_VAULT";
 /// presents a token as `VAULT_TOKEN`, and declares just that.
 struct Vault;
 
+#[async_trait::async_trait]
 impl hplugin::credential::CredentialPresenter for Vault {
     fn name(&self) -> &str {
         "vault"
@@ -565,7 +570,7 @@ impl hplugin::credential::CredentialPresenter for Vault {
         }
     }
 
-    fn present(
+    async fn present(
         &self,
         req: &hplugin::credential::PresentRequest,
     ) -> anyhow::Result<hplugin::credential::Rendered> {
@@ -870,6 +875,44 @@ impl ManagedDriver for Assets {
     }
 }
 
+/// Set in heph's environment to a path, the `gated` runner's shutdown returns
+/// only once that file exists. Read like [`OLD_ABI_ENV`].
+const SHUTDOWN_GATE_ENV: &str = "HEPH_TEST_PLUGIN_SHUTDOWN_GATE";
+
+/// How long [`Gated`]'s shutdown waits for its file: well past the 10 seconds
+/// the engine waits for it, so that the limit seen is the engine's.
+const SHUTDOWN_GATE_LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// A runner that changes nothing, and whose shutdown [`SHUTDOWN_GATE_ENV`] can
+/// hold up. The engine shuts it down whether or not a target used it.
+struct Gated;
+
+#[async_trait::async_trait]
+impl hexecrunner::registry::ExecRunner for Gated {
+    fn name(&self) -> &str {
+        "gated"
+    }
+
+    async fn prepare(
+        &self,
+        _ctx: &hexecrunner::registry::RunnerCtx<'_>,
+        rewrite: hexecrunner::SpecRewrite,
+    ) -> anyhow::Result<hexecrunner::SpecRewrite> {
+        Ok(rewrite)
+    }
+
+    fn shutdown(&self) {
+        let Some(gate) = std::env::var_os(SHUTDOWN_GATE_ENV) else {
+            return;
+        };
+        let gate = std::path::Path::new(&gate);
+        let started = std::time::Instant::now();
+        while !gate.exists() && started.elapsed() < SHUTDOWN_GATE_LIMIT {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+}
+
 /// Stable ABI create entry. The create config also records the host's
 /// capabilities for the SDK, which refuses an entrypoint on a host without
 /// them. A driver that fails to export (a `fault` whose `config()` panics)
@@ -905,9 +948,15 @@ pub extern "C" fn heph_plugin_create(
         };
         let presenters: Vec<Arc<dyn hplugin::credential::CredentialPresenter>> =
             vec![Arc::new(Vault)];
+        let mut runners = stabby::vec::Vec::new();
+        runners.push(NamedRunner {
+            name: "gated".into(),
+            runner: make_dyn_runner(Arc::new(Gated)),
+        });
         Ok(PluginComponents {
             provider,
             drivers,
+            runners,
             presenters: named_presenters(presenters),
             ..PluginComponents::empty()
         })

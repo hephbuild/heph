@@ -1,0 +1,40 @@
+[package]
+name = "plugin-link-native"
+version = "0.1.0"
+edition = "2024"
+# A link is how heph and a plugin are connected. This one opens a plugin's library file.
+
+[lints]
+workspace = true
+
+[dependencies]
+plugin-abi = { path = "../plugin-abi" }
+libloading = "0.9"
+
+[dev-dependencies]
+anyhow = "1.0.104"
+futures = "0.3.34"
+# heph's typed errors, for the plugin that fails with them.
+hcore = { package = "core", path = "../core" }
+hplugin = { package = "plugin", path = "../plugin", features = ["in-tree"] }
+tempfile = "3"
+
+# Plugins that the tests load for real. Cargo builds examples with the tests
+# of the whole crate, not with `--lib`; `tests::fixtures` notices a stale one.
+[[example]]
+name = "native_first"
+path = "fixture/first.rs"
+crate-type = ["cdylib"]
+
+[[example]]
+name = "native_second"
+path = "fixture/second.rs"
+crate-type = ["cdylib"]
+
+[[example]]
+name = "native_number1"
+path = "fixture/number1.rs"
+crate-type = ["cdylib"]
+
+[features]
+plugin-protocol = []

@@ -4,7 +4,7 @@
 use super::*;
 use crate::plugincredential::source::SourceDecl;
 use hcore::htvalue::Value;
-use hplugin::credential::source::{CommandOutput, CommandRequest};
+use hplugin::credential::source::{CommandOutput, CommandRequest, EnvLookup};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -22,8 +22,9 @@ impl SourceContext for FakeCtx {
     fn root(&self) -> &Path {
         &self.root
     }
-    fn env(&self, name: &str) -> Option<String> {
-        self.env.get(name).cloned()
+    fn env_lookup(&self) -> Arc<dyn EnvLookup> {
+        let env = self.env.clone();
+        Arc::new(move |name: &str| env.get(name).cloned())
     }
     fn kinds(&self) -> &[MaterialKindDecl] {
         static KINDS: std::sync::LazyLock<Vec<MaterialKindDecl>> =

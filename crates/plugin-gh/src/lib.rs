@@ -1789,8 +1789,8 @@ impl Inner {
     /// Start live updates, once, on the build's first event.
     ///
     /// Not at construction: the hook is loaded for every command, and one that
-    /// runs no build emits no event and gets no `on_close`, so a comment posted
-    /// up front stays "⏳" forever. A plain thread (no async runtime) keeps the
+    /// runs no build emits no event, so a comment posted up front would tell of
+    /// a build that never was. A plain thread (no async runtime) keeps the
     /// hook free of runtime entanglement; it posts the comment, then PATCHes it
     /// every `refreshSecs` until `on_close` sets `stop`.
     fn start(self: &Arc<Self>) {
@@ -1838,18 +1838,20 @@ impl Hook for GhaHook {
         // summary once — all synchronously, so they complete before the plugin
         // acks the host (which is the host's drain barrier before process exit).
         self.inner.stop.store(true, Ordering::Release);
+        // No event, no build: a command that builds nothing is closed too, and
+        // must leave no comment, no summary and no file behind.
+        if !self.inner.started.load(Ordering::Acquire) {
+            return;
+        }
         // Settle the status before the final render: the build is over.
         self.inner
             .tally
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .set_closed();
-        // No event, no build: nothing was posted, and nothing should be now.
         // An ordinary sync: it re-reads the comment like every other, so the
         // last write carries the other kind's block as it is now.
-        if self.inner.started.load(Ordering::Acquire) {
-            self.inner.sync_comment(Some(CLOSE_SYNC_BUDGET));
-        }
+        self.inner.sync_comment(Some(CLOSE_SYNC_BUDGET));
         // The summary is the durable report; the comment is only a notification.
         self.inner.write_summary();
         self.inner.write_machine_surfaces();
@@ -2575,9 +2577,32 @@ mod tests {
         std::fs::create_dir(&path).expect("mkdir");
 
         let hook = hook_writing_to(&path);
+        hook.on_event(&ev(0, BuildEventKind::Unknown));
         hook.on_close();
 
         assert!(path.is_dir(), "still a directory, nothing clobbered");
+    }
+
+    /// heph closes a hook at the end of every command, one that built nothing
+    /// included.
+    #[test]
+    fn a_close_without_a_build_writes_nothing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (summary, json) = (dir.path().join("summary.md"), dir.path().join("heph.json"));
+        let hook = || {
+            GhaHook::new(HookOptions {
+                summary_path: Some(summary.clone()),
+                json_path: Some(json.clone()),
+                ..HookOptions::default()
+            })
+        };
+        hook().on_close();
+        assert!(!summary.exists() && !json.exists());
+
+        let built = hook();
+        built.on_event(&ev(0, BuildEventKind::Unknown));
+        built.on_close();
+        assert!(summary.exists() && json.exists());
     }
 
     #[test]

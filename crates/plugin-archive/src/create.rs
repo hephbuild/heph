@@ -21,7 +21,7 @@ use harchive::{Format, Member, WriteOptions};
 use hcore::hasync::Cancellable;
 use hcore::htvalue::signature::ParamType;
 use hdriver_support::driver_managed::{
-    ManagedDriver, ManagedRunRequest, ManagedRunResponse, dep_inputs, read_listed_paths,
+    InputList, ManagedDriver, ManagedRunRequest, ManagedRunResponse, dep_inputs,
 };
 use hplugin::driver::targetdef::path::{CodegenMode, Content, Path};
 use hplugin::driver::targetdef::{Input, InputMode, InputOrigin, Output, TargetDef};
@@ -30,7 +30,7 @@ use hplugin::driver::{
     ParseResponse, TargetAddr,
 };
 use hplugin::htspec::{FromSpecValue as _, Spec, TargetSpecCache};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::Write as _;
 use std::path::PathBuf;
@@ -322,12 +322,18 @@ impl ManagedDriver for Driver {
     ) -> anyhow::Result<ManagedRunResponse> {
         let def = req.request.target.def_de::<CreateDef>().clone();
         let addr = req.request.target.addr.format();
-        // Several deps may share one list file (a group expands into inputs
-        // with its origin), so each list is read once.
-        let lists: BTreeSet<(PathBuf, PathBuf)> = dep_inputs(&req.inputs, DEPS_ORIGIN)
-            .map(|m| Ok((m.require_list_path()?.to_path_buf(), m.unpack_root.clone())))
-            .collect::<anyhow::Result<_>>()
-            .with_context(|| format!("{addr}: `deps`"))?;
+        // Several deps may share one list (a group expands into inputs with
+        // its origin), so each list is read once.
+        let mut lists: Vec<(InputList, PathBuf)> = Vec::new();
+        for m in dep_inputs(&req.inputs, DEPS_ORIGIN) {
+            let list = m
+                .require_list_path()
+                .with_context(|| format!("{addr}: `deps`"))?;
+            let known = |(l, root): &(InputList, PathBuf)| l.same(list) && *root == m.unpack_root;
+            if !lists.iter().any(known) {
+                lists.push((list.clone(), m.unpack_root.clone()));
+            }
+        }
         let dest = req.sandbox_pkg_dir.join(&def.out);
         let format = def.format;
 
@@ -359,12 +365,12 @@ impl ManagedDriver for Driver {
 /// Each list is a dep input's: absolute paths under its `unpack_root` (the
 /// sandbox workspace), which a path is made relative to. A file two lists
 /// both name (two deps staging one source file) is packed once.
-fn members(lists: &BTreeSet<(PathBuf, PathBuf)>, layout: &Layout) -> anyhow::Result<Vec<Member>> {
+fn members(lists: &[(InputList, PathBuf)], layout: &Layout) -> anyhow::Result<Vec<Member>> {
     // Workspace-relative path → source, every staged file once. One path
     // staged from two different sources (two roots) is ambiguous and refused.
     let mut staged: BTreeMap<String, PathBuf> = BTreeMap::new();
     for (list, root) in lists {
-        for source in read_listed_paths(list)? {
+        for source in list.paths()? {
             let ws_rel = source
                 .strip_prefix(root)
                 .ok()
@@ -907,38 +913,43 @@ mod tests {
                 .collect();
             let p = dir.path().join(name);
             std::fs::write(&p, body).unwrap();
-            (p, root.clone())
+            (InputList::from(p), root.clone())
         };
-        let lists: BTreeSet<_> = [
+        let lists = [
             write_list("one.list", &["pkg/out/b", "pkg/out/a"]),
             // The same file staged by a second dep is packed once.
             write_list("two.list", &["pkg/out/a", "pkg/out/sub/c"]),
-        ]
-        .into();
+        ];
         let strip = Layout {
             strip_prefix: Some("pkg/out".to_string()),
             prefix: None,
         };
-        let got: Vec<(String, PathBuf)> = members(&lists, &strip)
-            .unwrap()
-            .into_iter()
-            .map(|m| (m.name.to_string_lossy().into_owned(), m.source))
-            .collect();
-        assert_eq!(
-            got,
-            [
-                ("a".to_string(), root.join("pkg/out/a")),
-                ("b".to_string(), root.join("pkg/out/b")),
-                ("sub/c".to_string(), root.join("pkg/out/sub/c")),
-            ]
-        );
+        // As a plugin on the numbered protocol lists them.
+        let by_file = lists
+            .each_ref()
+            .map(|(list, root)| (list.by_file().unwrap(), root.clone()));
+        for lists in [&lists, &by_file] {
+            let got: Vec<(String, PathBuf)> = members(lists, &strip)
+                .unwrap()
+                .into_iter()
+                .map(|m| (m.name.to_string_lossy().into_owned(), m.source))
+                .collect();
+            assert_eq!(
+                got,
+                [
+                    ("a".to_string(), root.join("pkg/out/a")),
+                    ("b".to_string(), root.join("pkg/out/b")),
+                    ("sub/c".to_string(), root.join("pkg/out/sub/c")),
+                ]
+            );
+        }
 
-        let outside: BTreeSet<_> = [write_list("three.list", &["pkg/out/a", "pkg/x"])].into();
+        let outside = [write_list("three.list", &["pkg/out/a", "pkg/x"])];
         let msg = format!("{:#}", members(&outside, &strip).unwrap_err());
         assert!(msg.contains("1 of the staged files is not under"), "{msg}");
         assert!(msg.contains("\n  pkg/x"), "{msg}");
 
-        let empty: BTreeSet<_> = [write_list("four.list", &[])].into();
+        let empty = [write_list("four.list", &[])];
         let msg = format!("{:#}", members(&empty, &Layout::default()).unwrap_err());
         assert!(msg.contains("nothing to pack"), "{msg}");
     }
@@ -953,13 +964,12 @@ mod tests {
             let root = dir.path().join(root);
             let p = dir.path().join(name);
             std::fs::write(&p, format!("{}\n", root.join(rel).display())).unwrap();
-            (p, root)
+            (InputList::from(p), root)
         };
-        let lists: BTreeSet<_> = [
+        let lists = [
             write_list("one.list", "ws1", "pkg/out/a"),
             write_list("two.list", "ws2", "pkg/out/a"),
-        ]
-        .into();
+        ];
         let msg = format!("{:#}", members(&lists, &Layout::default()).unwrap_err());
         assert!(msg.contains("were both staged as \"pkg/out/a\""), "{msg}");
         let first = dir.path().join("ws1/pkg/out/a");

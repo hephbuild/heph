@@ -11,7 +11,7 @@
 use super::{
     AcquireFailed, Acquired, AuthRequiredError, Chain, CommandRun, CredentialDef, EngineSourceCtx,
     FlightEngine, GenerationKey, Origin, Resolution, Skip, SourceDecl, WalkRunners,
-    acquire_base_env, has_tools, set_tools_path, source_login,
+    acquire_base_env, has_tools, set_tools_path, source_login, unless_cancelled,
 };
 use crate::engine::Engine;
 use crate::engine::credential_flight::NestedAnswers;
@@ -24,10 +24,11 @@ use crate::engine::request_state::RequestState;
 use anyhow::Context as _;
 use hcore::hasync::{Cancellable as _, StdCancellationToken};
 use hmodel::htaddr::Addr;
+use hplugin::credential::guarded_source;
 use hplugin::credential::source::{
-    ChoiceFrom, ChoiceRequest, Chosen, CommandExit, CommandOutput, CommandRequest, HostRefusal,
-    LoginContext, LoginRequest, MaterialKindDecl, SessionStatus, SignInDecl, SignInReport,
-    SourceContext,
+    ChoiceFrom, ChoiceRequest, Chosen, CommandExit, CommandOutput, CommandRequest,
+    CredentialSource, EnvLookup, HostRefusal, LoginContext, LoginRequest, MaterialKindDecl,
+    SessionStatus, SignInDecl, SignInReport, SourceContext,
 };
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
@@ -52,6 +53,58 @@ impl SignInGenerations {
     /// just moved it.
     fn forget(&self, digest: &str) {
         self.0.lock().remove(digest);
+    }
+}
+
+/// One source's answer: `None` is no sign-in.
+type SignInCell = Arc<tokio::sync::OnceCell<Option<SignInDecl>>>;
+
+/// What each source answered when asked for its sign-in, by component and
+/// config: the answer is a function of the two, so an engine asks once, and
+/// everybody who wants it meanwhile waits on that one question. An asker that
+/// is dropped hands the question to the next one waiting. An error is not an
+/// answer, and is asked for again.
+#[derive(Debug, Default)]
+pub(crate) struct DeclaredSignIns(parking_lot::Mutex<HashMap<(String, String), SignInCell>>);
+
+impl DeclaredSignIns {
+    fn cell(&self, key: (String, String)) -> SignInCell {
+        Arc::clone(self.0.lock().entry(key).or_default())
+    }
+
+    /// `None`: no answer yet, or its last one was an error.
+    fn known(&self, key: &(String, String)) -> Option<Option<SignInDecl>> {
+        self.0.lock().get(key).and_then(|cell| cell.get().cloned())
+    }
+}
+
+/// The sign-in question for one declared source, put to its component by
+/// [`ask`](Self::ask).
+struct SignInQuestion<'e> {
+    component: &'e str,
+    kind: &'e dyn CredentialSource,
+    config: serde_json::Value,
+    cell: SignInCell,
+}
+
+impl SignInQuestion<'_> {
+    /// The answer: the known one at once, else the source's. The source gets
+    /// no context, so it cannot come back for the answer it is giving.
+    async fn ask(&self) -> anyhow::Result<Option<SignInDecl>> {
+        let component = self.component;
+        let answer = self
+            .cell
+            .get_or_try_init(|| async {
+                let decl = guarded_source(component, || self.kind.sign_in_decl(&self.config))
+                    .await
+                    .with_context(|| format!("the sign-in of credential source `{component}`"))?;
+                if let Some(decl) = &decl {
+                    check_decl(component, decl)?;
+                }
+                anyhow::Ok(decl)
+            })
+            .await?;
+        Ok(answer.clone())
     }
 }
 
@@ -152,6 +205,15 @@ const DISPLAY_VARS: &[&str] = &[
 /// The exit code a program reports for its own death by Ctrl-C: 128 +
 /// SIGINT, the same number on Linux and macOS.
 const SIGINT_EXIT: i32 = 128 + libc::SIGINT;
+
+/// Whether a sign-in's command ended by the user's Ctrl-C: by the signal, or
+/// by the shell's convention for it.
+pub(super) fn ended_by_ctrl_c(exit: CommandExit) -> bool {
+    matches!(
+        exit,
+        CommandExit::Signal(libc::SIGINT) | CommandExit::Code(SIGINT_EXIT)
+    )
+}
 
 /// What a sign-in adds to a store resolution key, beside the parents' keys:
 /// prefixed, so it never reads as a parent's. The session's generation, then
@@ -268,29 +330,86 @@ impl Engine {
     /// The sign-in `src` declares, from its config alone (no state read):
     /// `None` for every source but a registered component whose kind signs
     /// in itself. An error is the declaration's, raised at parse by
-    /// [`check_declared_kinds`](Self::check_declared_kinds).
-    pub fn sign_in_decl(&self, src: &SourceDecl) -> anyhow::Result<Option<SignInDecl>> {
+    /// [`check_declared_kinds`](Self::check_declared_kinds). The source is
+    /// asked once per config ([`DeclaredSignIns`]); a cancel of `rs` ends the
+    /// wait for it. An answer already known is `rs`'s even once cancelled.
+    pub async fn sign_in_decl(
+        &self,
+        rs: &RequestState,
+        src: &SourceDecl,
+    ) -> anyhow::Result<Option<SignInDecl>> {
+        let Some(question) = self.sign_in_question(src)? else {
+            return Ok(None);
+        };
+        if let Some(answer) = question.cell.get() {
+            return Ok(answer.clone());
+        }
+        unless_cancelled(rs.ctoken(), question.ask()).await
+    }
+
+    /// [`sign_in_decl`](Self::sign_in_decl) for a caller whose own caller
+    /// ends the wait: the parse-time check.
+    pub(super) async fn ask_sign_in(&self, src: &SourceDecl) -> anyhow::Result<Option<SignInDecl>> {
+        match self.sign_in_question(src)? {
+            Some(question) => question.ask().await,
+            None => Ok(None),
+        }
+    }
+
+    /// `None` for a source that has nobody to ask: a target, or a component
+    /// that is not registered.
+    fn sign_in_question<'s>(
+        &'s self,
+        src: &'s SourceDecl,
+    ) -> anyhow::Result<Option<SignInQuestion<'s>>> {
         let Some(component) = src.component() else {
             return Ok(None);
         };
         let Some(kind) = self.credential_sources.get(component) else {
             return Ok(None);
         };
-        let Some(decl) = kind
-            .sign_in_decl(&src.config()?)
-            .with_context(|| format!("the sign-in of credential source `{component}`"))?
-        else {
-            return Ok(None);
+        let config = src.config()?;
+        let cell = self
+            .declared_sign_ins
+            .cell((component.to_owned(), config.to_string()));
+        Ok(Some(SignInQuestion {
+            component,
+            kind: kind.as_ref(),
+            config,
+            cell,
+        }))
+    }
+
+    /// [`has_sign_in`](Self::has_sign_in) as already answered, asking and
+    /// waiting for nothing: for a source of a declaration that the parse-time
+    /// check ([`check_declared_kinds`](Self::check_declared_kinds)) accepted,
+    /// or that a walk of its chain probed, both of which asked it. `false`
+    /// for a component source nobody asked.
+    pub fn known_sign_in(&self, src: &SourceDecl) -> bool {
+        if !source_login(src).is_empty() {
+            return true;
+        }
+        let (Some(component), Ok(config)) = (src.component(), src.config()) else {
+            return false;
         };
-        check_decl(component, &decl)?;
-        Ok(Some(decl))
+        let key = (component.to_owned(), config.to_string());
+        matches!(self.declared_sign_ins.known(&key), Some(Some(_)))
     }
 
     /// Whether `heph auth login` can repair `src`: it declares `login`
     /// commands, or it signs in itself. Every "does this source have a
-    /// sign-in" decision asks this.
-    pub fn has_sign_in(&self, src: &SourceDecl) -> bool {
-        !source_login(src).is_empty() || matches!(self.sign_in_decl(src), Ok(Some(_)))
+    /// sign-in" decision asks this, or
+    /// [`known_sign_in`](Self::known_sign_in) once it is answered. `Err` only
+    /// for a cancel of `rs`, which says nothing about the source.
+    pub async fn has_sign_in(&self, rs: &RequestState, src: &SourceDecl) -> anyhow::Result<bool> {
+        if !source_login(src).is_empty() {
+            return Ok(true);
+        }
+        match self.sign_in_decl(rs, src).await {
+            Ok(decl) => Ok(decl.is_some()),
+            Err(e) if hplugin::error::is_cancelled(&e) => Err(e),
+            Err(_) => Ok(false),
+        }
     }
 
     /// `~/.heph/auth-state`, from the configured home or else `HOME`.
@@ -321,8 +440,12 @@ impl Engine {
 
     /// `src`'s sign-in and the state it keys, or `None` for a source that
     /// does not sign in itself.
-    pub fn source_sign_in(&self, src: &SourceDecl) -> anyhow::Result<Option<SourceSignIn>> {
-        let Some(decl) = self.sign_in_decl(src)? else {
+    pub async fn source_sign_in(
+        &self,
+        rs: &RequestState,
+        src: &SourceDecl,
+    ) -> anyhow::Result<Option<SourceSignIn>> {
+        let Some(decl) = self.sign_in_decl(rs, src).await? else {
             return Ok(None);
         };
         let component = src.component().unwrap_or_default();
@@ -371,14 +494,15 @@ impl Engine {
     /// session's, and names its choices; the host answers each choice from
     /// the declaration or `choices.json`, so a credential reports its own
     /// answer, never the one the last sign-in to the shared state made.
-    /// Bounded as a probe is; it runs no command.
+    /// Bounded as a probe is, and dropped when `rs` is cancelled; it runs no
+    /// command.
     pub async fn sign_in_status(
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
         addr: &Addr,
         src: &SourceDecl,
     ) -> anyhow::Result<Option<CredentialSignInStatus>> {
-        let Some(sign_in) = self.source_sign_in(src)? else {
+        let Some(sign_in) = self.source_sign_in(rs, src).await? else {
             return Ok(None);
         };
         if self.sign_in_generation(rs, &sign_in.state).await?.is_none() {
@@ -404,15 +528,19 @@ impl Engine {
             sign_in: Some(&sign_in),
         };
         let bound = super::PROBE_BOUND;
-        let status = tokio::time::timeout(bound, signer.status(&ctx, &config))
-            .await
-            .map_err(|_elapsed| {
-                anyhow::anyhow!(
-                    "credential source `{component}` did not report its sign-in within {}s",
-                    bound.as_secs()
-                )
-            })?
-            .with_context(|| format!("the sign-in status of `{component}`"))?;
+        let asked = guarded_source(component, || signer.status(&ctx, &config));
+        let asked = async {
+            tokio::time::timeout(bound, asked)
+                .await
+                .map_err(|_elapsed| {
+                    anyhow::anyhow!(
+                        "credential source `{component}` did not report its sign-in within {}s",
+                        bound.as_secs()
+                    )
+                })?
+                .with_context(|| format!("the sign-in status of `{component}`"))
+        };
+        let status = unless_cancelled(rs.ctoken(), asked).await?;
 
         let state = sign_in.state.clone();
         let slots = status.choices;
@@ -575,7 +703,7 @@ impl Engine {
         let Some((component, kind)) = self.source_component(source)? else {
             anyhow::bail!("credential {addr}: source {label} is not a component source");
         };
-        let sign_in = self.source_sign_in(source)?.ok_or_else(|| {
+        let sign_in = self.source_sign_in(rs, source).await?.ok_or_else(|| {
             anyhow::anyhow!("credential {addr}: source {label} does not sign in itself")
         })?;
         let signer = kind.sign_in().ok_or_else(|| {
@@ -731,7 +859,7 @@ impl Engine {
             refused: parking_lot::Mutex::new(None),
             interactive: AtomicBool::new(false),
         };
-        let outcome = signer.login(&ctx, &config, req).await;
+        let outcome = guarded_source(component, || signer.login(&ctx, &config, req)).await;
         // I-S10 on either transport: a refusal the source swallowed (in
         // process; across the seam the call already ended with it) is still
         // how the login ends.
@@ -868,8 +996,8 @@ impl Engine {
     /// a task of its own (a browser sign-in takes as long as the human).
     /// `cancel` stops it.
     pub(super) async fn spawn_login(
-        &self,
-        rs: &RequestState,
+        self: &Arc<Self>,
+        rs: &Arc<RequestState>,
         program: &str,
         spec: hproc::proc_exec::Spec,
         runner_addr: Option<&Addr>,
@@ -883,17 +1011,27 @@ impl Engine {
 
     /// Spawn a sign-in command; the task that waits for it (and kills it
     /// once `cancel` is), which outlives the caller if it is dropped.
+    ///
+    /// The runner is resolved on `rs` and prepared here: a sign-in belongs to
+    /// no target's run, so there is no run to ask for one by.
     async fn start_login(
-        &self,
-        rs: &RequestState,
+        self: &Arc<Self>,
+        rs: &Arc<RequestState>,
         program: &str,
         spec: hproc::proc_exec::Spec,
         runner_addr: Option<&Addr>,
         cancel: Arc<StdCancellationToken>,
     ) -> anyhow::Result<LoginWait> {
-        let runner_target = runner_addr.map(|a| crate::engine::driver::TargetAddr::from(a.clone()));
-        let runner_ref = match &runner_target {
-            Some(a) => hexecrunner::RunnerRef::target(rs.request_id(), a),
+        let prepared = match runner_addr {
+            Some(a) => Some(
+                self.prepare_runner(Arc::clone(rs), a)
+                    .await
+                    .with_context(|| format!("run {program}"))?,
+            ),
+            None => None,
+        };
+        let runner_ref = match &prepared {
+            Some(p) => hexecrunner::RunnerRef::prepared(p),
             None => hexecrunner::RunnerRef::local(),
         };
         let handle = hexecrunner::spawn(runner_ref, spec, rs.ctoken())
@@ -1141,8 +1279,8 @@ impl SourceContext for EngineLoginCtx<'_> {
         self.inner.root()
     }
 
-    fn env(&self, name: &str) -> Option<String> {
-        self.inner.env(name)
+    fn env_lookup(&self) -> Arc<dyn EnvLookup> {
+        self.inner.env_lookup()
     }
 
     fn kinds(&self) -> &[MaterialKindDecl] {
@@ -1312,10 +1450,7 @@ impl LoginContext for EngineLoginCtx<'_> {
         // interrupt ends it, by the signal or by the shell's convention of
         // exiting 128 + SIGINT. That is the login cancelled (exit 130), not a
         // failed command.
-        if matches!(
-            exit,
-            CommandExit::Signal(libc::SIGINT) | CommandExit::Code(SIGINT_EXIT)
-        ) {
+        if ended_by_ctrl_c(exit) {
             return Err(anyhow::Error::new(CancelledError));
         }
         Ok(exit)

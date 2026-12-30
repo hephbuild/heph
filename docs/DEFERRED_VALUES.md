@@ -196,8 +196,38 @@ it from the merge. Take the artifact as an ordinary `deps` entry when you do wan
 the environment.
 
 
-An **unknown kind is left untouched**, so `${FOO:-default}`, `${OUT}` and every
-other shell construct survives being written in a deferrable field.
+**A form that is not heph's is left untouched**, so `${FOO:-default}`, `${OUT}`
+and every other shell construct survives being written in a deferrable field.
+
+**So is a `${word://…}` whose word heph does not know, unless the target's driver
+says otherwise.** heph cannot tell a misspelled reference from text that a
+program means, so a typo such as `${raed://a:b}`, or a kind only a newer heph
+has, reaches the command as it stands. A driver that knows better answers
+`strict_references` for the target, and heph then refuses the target once it is
+parsed, before anything runs: in a run, in `heph validate`, and in a query that
+needs its def.
+
+- **`bash` always says it.** To bash `${raed://a:b}` is the substring of `raed`
+  at the offset `//a:b`, an arithmetic error whenever `raed` is set, so no script
+  that expands it loses anything. Every other builtin driver, `exec` included,
+  leaves the text alone.
+- **The rule** is a word of letters, digits and `_`, and `://` directly after it,
+  in any value or key of the target's options, inside another `${…}` too.
+  `resource` and `endpoint` count as unknown there: they have no form with `://`.
+  A shell's own forms have something else in that place and are never refused:
+  `${v}`, `${v:-a}`, `${v/a/b}`, `${v//a/b}`, `${v:1:2}`, `${#v}`,
+  `${v:-http://x}`, `${v:-${w}}`.
+- **heph knows no quotes**, so the text is refused in single quotes, in a comment,
+  in a quoted heredoc and behind a backslash as well. To write it in a script,
+  keep the `$` and the `{` apart: `'$''{raed://a:b}'` prints `${raed://a:b}`. An
+  option that is no script, such as an `env` value, has no such way: set the
+  variable in the script.
+- It is in no hash: `strict_references` only refuses. `heph inspect def --json`
+  shows it. Over the older plugin interface a driver cannot say it, and heph
+  leaves the text alone.
+
+An escape is an odd number of `$` before the `${`, and a driver keeps the escape
+as written, both dollars.
 
 A template may mix literals and references, and may name more than one producer:
 `"${read://infra:registry}/app:${read://infra:version}"`.
@@ -251,6 +281,28 @@ reproduced verbatim as `FOO`'s, so the inner reference would silently never
 resolve. `${VAR:-default}` is the commonest bash brace form there is, so this
 one is loud. A missing outer `}` (`${FOO:-${BAR}`) is unterminated, as it is to
 bash.
+
+## What heph refuses, and where
+
+heph reads the references of a target itself, in one walk over its options
+before the driver parses them, and hands the driver the strings already split
+(`hcore::references`, `engine/deferred.rs`). `transitive` is checked when the
+spec is taken, for every provider and driver (`engine/references.rs`).
+
+| Where | A reference there |
+|---|---|
+| A value of the target's options, at any depth | resolved, if the driver's field takes one; refused by the field otherwise |
+| A map's key, or an option's own name | refused: ``//a:b: `env` has a reference in a key, `${read://a:c}`; heph resolves references in values only.`` |
+| Anywhere in `transitive`: an `env` name or value, an address's argument, a filter | refused: ``//a:b: `transitive` has a reference in `env.VER`, `${read://ver:v}`; a consumer has no edge to its target. Put the value in the consumer's own options.`` |
+| `${param:<name>}` in `transitive` of a target with params | refused: heph fills params into the target's own options only |
+| Any of these, not closed or inside another `${…}` | refused: ``//a:b: `env.X` has `${read://` where heph cannot read it: the reference is not closed, or is inside another `${…}`. Give it a value of its own.`` |
+
+Only a reference of a kind heph resolves is refused. A word heph does not know
+is text in all of these, inside another `${…}` too, but in the options of a
+target whose driver says `strict_references`, as `bash` does. A `${` that never closes and
+in which no reference begins (`sed 's/${/X/'`) is refused in a value and is
+plain text in a key and in `transitive`. A credential's `present` is a document
+heph writes, not a shell's text: a word it does not know is refused there.
 
 ## The refusal
 
@@ -526,8 +578,8 @@ anywhere else, so a runtime-only variable fed by `${read:}` still moves the key
 when the producer's content does — "runtime only" describes the literal, not a
 computed value. An `env` handed down through a dep's `transitive` is never
 resolved (the walk covers the target's own config), so a reference of any kind
-there — `${read:}`, `${src:}` or `${resource:}` — is refused at
-`apply_transitive`, naming ``transitive `env.<name>` ``.
+there — `${read:}`, `${src:}` or `${resource:}` — is refused when heph takes
+the spec of the target that declares it.
 
 **Does not ship yet:** `heph.core.read()` as a Starlark function, which is
 discoverability rather than capability; `inspect deps` "via" lines and

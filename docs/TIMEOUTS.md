@@ -80,8 +80,8 @@ The driver marks the two moments: it says it does
 (`Driver::arms_run_clock`), starts the run's `RunClock` right after the spawn,
 and stops it when the process exits. `exec` and `bash` do. A driver that does
 not is timed over its whole `run`, preparation and collection included; that
-is every cdylib driver, since the clock does not cross the plugin ABI. A
-driver that arms the clock and never starts it (its spawn failed) is never
+is every cdylib driver of the stabby ABI, which the clock does not cross. Over
+the plugin protocol (`proto/protocol`, not in a release yet) it does. A driver that arms the clock and never starts it (its spawn failed) is never
 timed out; the run returns with its own error.
 
 Heph's own staging and collection stop within one chunk once the run is

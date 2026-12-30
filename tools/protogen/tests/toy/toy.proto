@@ -1,0 +1,104 @@
+edition = "2024";
+
+// A small protocol that has every form the schema can take: each kind of fallback, a marker, a
+// reshape, a retired op, and an element of every type. The tests change one piece of it at a time.
+package heph.toy;
+
+import "protocol/options.proto";
+
+option (heph.declare) = { name: "driver" since: 1 side: PLUGIN absent { drop {} } effect: "its drivers are not registered" };
+option (heph.declare) = { name: "driver.preflight" since: 2 side: PLUGIN scope: COMPONENT absent { default { reply: "{\"done\": true}" } } effect: "inputs are always fetched" };
+option (heph.declare) = { name: "target.timeout" since: 3 side: HEPH absent { refuse {} } effect: "a target cannot set a timeout" };
+option (heph.declare) = { name: "def.note" since: 4 side: HEPH absent { drop { old_meaning: "no note was shown" } } effect: "notes are not shown" };
+option (heph.declare) = { name: "stage.links" since: 6 side: PLUGIN absent { marker {} } effect: "the old links are kept" };
+option (heph.declare) = { name: "log.colour" since: 7 side: HEPH link: true absent { drop {} } effect: "logs have no colour" };
+option (heph.unused_op) = 3;
+
+message CreateRequest {
+  bytes agreed = 1;
+}
+message CreateReply {
+  repeated Component components = 1;
+}
+message Component {
+  uint32 object = 1 [(heph.ref) = "component"];
+  oneof kind {
+    DriverDecl driver = 2 [(heph.feature) = "driver"];
+  }
+}
+message DriverDecl {
+  Shape shape = 1;
+}
+// No arm is any shape.
+message Shape {
+  option (heph.unset) = true;
+  oneof shape {
+    Colour colour = 1;
+    string name = 2;
+  }
+}
+enum Colour {
+  COLOUR_UNSPECIFIED = 0;
+  COLOUR_RED = 1;
+}
+
+message ParseRequest {
+  uint32 run = 1 [(heph.ref) = "run"];
+  string entries_file = 2 [(heph.records) = "Entry"];
+}
+message Entry {
+  option (heph.file) = true;
+  bytes path = 1;
+}
+message ParseReply {
+  Def def = 1;
+}
+message Def {
+  string hash = 1;
+  map<string, string> labels = 2;
+  bool pty = 3 [(heph.until) = 5];
+  uint64 timeout_ms = 4 [(heph.feature) = "target.timeout"];
+  string note = 5 [(heph.feature) = "def.note"];
+  Terminal terminal = 6 [(heph.since) = 5];
+}
+message Terminal {
+  uint32 rows = 1;
+}
+message PreflightRequest {
+  string addr = 1;
+}
+message PreflightReply {
+  bool done = 1;
+}
+message LogRequest {
+  option (heph.view) = true;
+  string text = 1;
+  Colour colour = 2 [(heph.feature) = "log.colour"];
+}
+
+message Stop {
+  option (heph.cancel) = true;
+  Why why = 1;
+}
+enum Why {
+  WHY_UNSPECIFIED = 0;
+  WHY_ASKED = 1;
+}
+
+service Plugin {
+  option (heph.object) = { name: "plugin" exported_by: PLUGIN };
+  rpc Create(CreateRequest) returns (CreateReply) { option (heph.op) = { id: 1 kind: START }; }
+}
+service Driver {
+  option (heph.object) = { name: "driver" exported_by: PLUGIN kind: "driver" component: true };
+  rpc Parse(ParseRequest) returns (ParseReply) { option (heph.op) = { id: 2 kind: START feature: "driver" }; }
+  rpc Preflight(PreflightRequest) returns (PreflightReply) { option (heph.op) = { id: 6 kind: START feature: "driver.preflight" }; }
+}
+service Heph {
+  option (heph.object) = { name: "heph" exported_by: HEPH };
+  rpc Log(LogRequest) returns (heph.None) { option (heph.op) = { id: 4 kind: ONEWAY }; }
+}
+service Run {
+  option (heph.object) = { name: "run" exported_by: HEPH };
+  rpc Stdout(heph.Raw) returns (LogRequest) { option (heph.op) = { id: 5 kind: START }; }
+}

@@ -1125,6 +1125,133 @@ fn cancel_exits_130_tui() {
     );
 }
 
+/// The exec runner of the test cdylib, as heph names it when it waits for it.
+const GATED_RUNNER: &str = "runners=gated";
+
+/// heph says that it waits for [`GATED_RUNNER`], on the main screen.
+fn waits_for_the_runner(s: &vt100::Screen) -> bool {
+    !s.alternate_screen()
+        && rows_of(s).any(|r| r.contains("waiting for exec runners") && r.contains(GATED_RUNNER))
+}
+
+/// A plugin's exec runner that takes long to shut down holds up heph's exit,
+/// and nothing else: the terminal is back by then, one line says what heph
+/// waits for, one ctrl-c ends the wait, and the exit code stays the build's
+/// either way. No target names the runner: loading its plugin is enough.
+#[test]
+fn a_slow_runner_shutdown_is_waited_for_after_the_terminal_is_back() {
+    struct Case {
+        name: &'static str,
+        target: &'static str,
+        /// What happens to the build.
+        build: &'static [Step<'static>],
+        /// Ctrl-c during the wait, instead of letting the runner go.
+        abort: bool,
+        code: u32,
+    }
+    let cases = [
+        Case {
+            name: "a build that passes",
+            target: "//pkg:ok",
+            build: &[Step::OpenGate],
+            abort: false,
+            code: 0,
+        },
+        Case {
+            name: "a build that fails",
+            target: "//pkg:bad",
+            build: &[Step::OpenGate],
+            abort: false,
+            code: 1,
+        },
+        Case {
+            name: "a cancelled build",
+            target: "//pkg:ok",
+            build: &[
+                Step::GateHeld,
+                Step::Keys(CTRL_C),
+                Step::Settle,
+                Step::OpenGate,
+            ],
+            abort: false,
+            code: 130,
+        },
+        Case {
+            name: "a ctrl-c during the wait",
+            target: "//pkg:ok",
+            build: &[Step::OpenGate],
+            abort: true,
+            code: 0,
+        },
+    ];
+    let run = |case: &Case| {
+        let dist = Dist::locate();
+        let ws = common::Workspace::new().expect("workspace");
+        let dylib = dist.test_plugin("entrypoint");
+        let sum = common::sha256_file(&dylib).expect("hash the test cdylib");
+        let manifest = ws.root().join("test-entrypoint-plugin.json");
+        common::write_manifest(&manifest, "entrypoint_test", &dylib, Some(&sum))
+            .expect("write manifest");
+        let plugins = format!("{}  - path: {}\n", common::BASE_CONFIG, manifest.display());
+        ws.config(&plugins).expect("write config");
+        let gate = ws.root().join("gate-open");
+        ws.write("pkg/BUILD", &gated_build(&gate))
+            .expect("write BUILD");
+        let runner_gate = ws.root().join("runner-gate-open");
+        let pty = common::pty::Pty::script_at_cursor(
+            &dist,
+            ws.root(),
+            &format!("exec \"$HEPH\" run {}", case.target),
+            &[(
+                "HEPH_TEST_PLUGIN_SHUTDOWN_GATE",
+                &runner_gate.to_string_lossy(),
+            )],
+        );
+        let mut g = Gated { pty, gate, ws };
+        g.play(&[Step::Until("the line", on_line)]);
+        g.play(case.build);
+
+        g.play(&[Step::Until("what heph waits for", waits_for_the_runner)]);
+        // heph still runs, and the terminal is the shell's again.
+        assert_restored(&g.pty, case.name);
+        assert!(
+            g.pty.termios().is_cooked(),
+            "{}: left raw\n{}",
+            case.name,
+            g.pty.screen()
+        );
+
+        let started = Instant::now();
+        if case.abort {
+            // A terminal that is back sends a signal for it, not a key.
+            g.play(&[Step::Keys(CTRL_C)]);
+        } else {
+            std::fs::write(&runner_gate, b"").expect("let the runner go");
+        }
+        assert_eq!(
+            g.exit(),
+            common::pty::Ended::Code(case.code),
+            "{}\n{}",
+            case.name,
+            g.pty.seen()
+        );
+        // The engine gives its runners 10 seconds, one of which is over.
+        assert!(
+            started.elapsed() < Duration::from_secs(7),
+            "{}: heph waited for the limit",
+            case.name
+        );
+        assert_eq!(
+            g.pty.with_screen(|s| count_rows(s, "did not shut down")),
+            0,
+            "{}\n{}",
+            case.name,
+            g.pty.screen()
+        );
+    };
+    each_case(&cases, |c| c.name, run);
+}
+
 /// `--dashboard`: the alternate screen is up on the first frame, and the
 /// finished build holds until q — on the dashboard, and on the line Esc
 /// steps back to (mid-run or after the end) — then exits with the build's

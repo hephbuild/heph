@@ -186,6 +186,21 @@ impl Engine {
         }))
     }
 
+    /// Test-only: the outputs and support files of `addr`'s newest cache entry,
+    /// each under the name its driver gave it, in the driver's order. Empty
+    /// for a target that is not cached.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn named_artifacts(
+        &self,
+        addr: &Addr,
+    ) -> anyhow::Result<Vec<(String, hplugin::eresult::ArtifactMeta)>> {
+        let manifest = self.listed_manifest(addr, None)?;
+        let artifacts = manifest.into_iter().flat_map(|m| m.artifacts);
+        Ok(artifacts
+            .filter_map(|a| Some((a.name, a.r#type.meta(a.hashout, a.group)?)))
+            .collect())
+    }
+
     /// The manifest of `addr`'s entry at `hashin`, or its newest one.
     fn listed_manifest(
         &self,
