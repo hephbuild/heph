@@ -11,7 +11,7 @@ mod missing;
 mod places;
 
 use crate::SCENARIOS;
-use crate::harness::UPDATE;
+use crate::recordings::{Recordings, UPDATE};
 use anyhow::{Context as _, bail, ensure};
 use plugin_test_fixture::errors;
 use plugin_test_fixture::shape::{Fields, Shape};
@@ -22,16 +22,14 @@ use std::path::Path;
 /// What was found, or could be: a place, and what it has there.
 type Found = BTreeSet<(String, String)>;
 
-/// Each recording, by its scenario.
+/// Each recording, by its scenario, as it is at the newest number.
 fn recorded() -> anyhow::Result<BTreeMap<String, Json>> {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/conformance/recorded");
+    let recordings = Recordings::here()?;
     let mut all = BTreeMap::new();
-    for file in std::fs::read_dir(&dir).context("the recordings")? {
-        let path = file.context("a recording")?.path();
-        let name = path.file_stem().context("a recording's name")?;
-        let text = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
-        let json = serde_json::from_slice(&text).with_context(|| path.display().to_string())?;
-        all.insert(name.to_string_lossy().into_owned(), json);
+    for name in recordings.scenarios()? {
+        let text = recordings.at(&name, recordings.newest)?;
+        let text = text.with_context(|| format!("{name} has no recording"))?;
+        all.insert(name, serde_json::from_str(&text)?);
     }
     Ok(all)
 }

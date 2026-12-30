@@ -5803,6 +5803,7 @@ dependencies = [
  "rustix",
  "serde_json",
  "serde_yaml",
+ "similar",
  "tokio",
  "tracing",
  "tracing-subscriber",

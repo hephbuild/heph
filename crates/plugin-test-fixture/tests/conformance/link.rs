@@ -12,9 +12,12 @@ use hplugin::credential::{CredentialPresenter, PluginCredentialDecl};
 use hplugin::function::{FunctionSlot, PluginFnDef};
 use hplugin::hook::Hook;
 use hplugin::provider::Provider;
+use plugin_abi::agree::Switches;
+use plugin_abi::protocol::heph_hello;
 use plugin_runtime::assets::{HostAssetFile, HostAssetTree, HostAssets};
 use serde_json::Value as Json;
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use tracing_subscriber::filter::LevelFilter;
@@ -64,6 +67,8 @@ pub struct Loaded {
 pub trait Link: Sync {
     /// The module `main.rs` has its tests in.
     fn tests(&self) -> &'static str;
+    /// The newest protocol number that heph speaks over it.
+    fn number(&self) -> u32;
     fn load(&self, load: Load) -> anyhow::Result<Loaded>;
     /// What heph's log shows from now on, as `HEPH_LOG` says it, and the most
     /// verbose level in it. The whole process has one, as it has all below.
@@ -81,9 +86,16 @@ pub trait Link: Sync {
     }
 }
 
-/// The fixture's shared library, opened by heph's loader. It writes the
-/// recordings.
-pub struct Protocol;
+/// The fixture's shared library, opened by the loader of a heph that speaks up
+/// to `number`. It writes the recordings.
+pub struct Protocol {
+    pub number: u32,
+}
+
+/// The newest protocol number there is.
+pub fn newest() -> anyhow::Result<u32> {
+    Ok(heph_hello("the conformance suite")?.max)
+}
 
 /// The fixture's shared library, which cargo built as a dev-dependency before
 /// this test. Cargo tells nobody where. Each set of features has a unit
@@ -179,6 +191,10 @@ impl Link for Protocol {
         "protocol"
     }
 
+    fn number(&self) -> u32 {
+        self.number
+    }
+
     fn load(&self, load: Load) -> anyhow::Result<Loaded> {
         let runtime = tokio::runtime::Handle::current();
         self.load_from(&library_of(self.tests())?, load, runtime)
@@ -201,6 +217,8 @@ impl Protocol {
             functions,
             assets,
         } = load;
+        let full = heph_hello("the conformance suite")?;
+        let held = (self.number != full.max).then(|| self.number.to_string());
         let load = plugin_runtime::load::Load {
             assets: assets.map(|a| Arc::new(OfScenario(a)) as _),
             name,
@@ -212,7 +230,7 @@ impl Protocol {
             skip_dirs: Vec::new(),
             skip_globs: Vec::new(),
             functions,
-            switches: Default::default(),
+            switches: Switches::parse(held.as_deref().map(OsStr::new), None, &full)?,
         };
         let c = plugin_runtime::load::load(library, &load, runtime)?;
         anyhow::ensure!(c.off.is_empty(), "no kind is off for the fixture: {c:?}");

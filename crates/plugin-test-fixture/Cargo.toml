@@ -37,6 +37,8 @@ plugin-abi = { path = "../plugin-abi", features = ["test-support"] }
 # Tells the library to hold its answers back (`late.rs`).
 libloading = "0.9"
 serde_yaml = "0.9"
+# The lines by which a protocol number's recording differs.
+similar = "3"
 tracing-subscriber = "0.3"
 tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "process"] }
 

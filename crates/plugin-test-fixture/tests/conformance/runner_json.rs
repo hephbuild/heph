@@ -13,7 +13,7 @@
 )]
 
 use crate::driver::def;
-use crate::link::{Link as _, Load, Protocol};
+use crate::link::{Link as _, Load, Protocol, newest};
 use crate::timeout::engine;
 use anyhow::Context as _;
 use hcore::hartifactcontent::WalkEntryKind;
@@ -82,7 +82,8 @@ async fn made(dir: &Path, runner: &Runner, checkout: &str) -> anyhow::Result<Mad
     ];
     let options = files.map(|(key, file)| (key.to_owned(), json!(dir.join(file))));
 
-    let loaded = Protocol.load(Load {
+    let number = newest()?;
+    let loaded = Protocol { number }.load(Load {
         name: "fixture".to_owned(),
         root: root.clone(),
         home: root.join(".heph"),

@@ -1,9 +1,11 @@
 //! What crosses the plugin interface, recorded: for each scenario, the requests
 //! the fixture plugin received and the answers heph ended up with, compared
-//! with a file in `recorded/`. The library is opened with a real `dlopen`. A
+//! with what is in `recorded/`. The library is opened with a real `dlopen`. A
 //! scenario ends by closing the plugin, and fails if an object is left.
 //!
-//! To record a change that is meant:
+//! Each is played at every protocol number, with a heph that speaks up to that
+//! one: see `recordings.rs`. To record a change that is meant, which only the
+//! newest number can have:
 //! `HEPH_FIXTURE_UPDATE=1 cargo test -p plugin-test-fixture --test conformance`,
 //! then read the diff of `recorded/`.
 
@@ -24,6 +26,7 @@ mod logs;
 mod materials;
 mod presenter;
 mod provider;
+mod recordings;
 mod run;
 mod runner;
 mod runner_json;
@@ -62,15 +65,17 @@ macro_rules! names {
     };
 }
 
-/// Each scenario over one link, in a module of its own.
+/// Each scenario over one link, in a module of its own, at every number.
 macro_rules! over {
     ($link:ident as $over:ident: $($scenario:ident,)*) => {
         mod $over {
             $(
                 #[tokio::test(flavor = "multi_thread")]
                 async fn $scenario() -> anyhow::Result<()> {
-                    let link = &super::$link;
-                    super::$scenario(link).await?;
+                    for number in super::harness::numbers(stringify!($scenario))? {
+                        let played = super::$scenario(&super::$link { number }).await;
+                        anyhow::Context::with_context(played, || super::at(number))?;
+                    }
                     super::every_op::tell()
                 }
             )*
@@ -147,11 +152,14 @@ scenarios!(over! Protocol as protocol:);
 macro_rules! at_once {
     ($($scenario:ident,)*) => {
         /// Every scenario over `link`, all at once in this process, each with a
-        /// thread and a `runtime` of its own.
-        fn all_over(link: &dyn Link, runtime: fn() -> std::io::Result<Runtime>) -> anyhow::Result<()> {
+        /// thread and a `runtime` of its own; all that are played at its number.
+        fn all_at(link: &dyn Link, runtime: fn() -> std::io::Result<Runtime>) -> anyhow::Result<()> {
             std::thread::scope(|threads| {
                 let all = [$(
                     (stringify!($scenario), threads.spawn(move || {
+                        if !harness::numbers(stringify!($scenario))?.contains(&link.number()) {
+                            return Ok(());
+                        }
                         let runtime = runtime().context("a runtime")?;
                         runtime.block_on($scenario(link))
                     })),
@@ -166,3 +174,18 @@ macro_rules! at_once {
     };
 }
 scenarios!(at_once!);
+
+/// [`all_at`] every number, one after the other.
+fn all_over<L: Link>(
+    link: fn(u32) -> L,
+    runtime: fn() -> std::io::Result<Runtime>,
+) -> anyhow::Result<()> {
+    for number in (1..=link::newest()?).rev() {
+        all_at(&link(number), runtime).with_context(|| at(number))?;
+    }
+    Ok(())
+}
+
+fn at(number: u32) -> String {
+    format!("with a heph that speaks up to protocol {number}")
+}

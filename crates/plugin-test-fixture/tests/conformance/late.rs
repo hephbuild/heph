@@ -7,7 +7,7 @@
 
 use crate::all_over;
 use crate::harness::{PATIENCE, Scenario};
-use crate::link::{Link, Load, Loaded, Protocol, library_of};
+use crate::link::{Link, Load, Loaded, Protocol, library_of, newest};
 use crate::provider::of;
 use anyhow::{Context as _, bail, ensure};
 use hcore::hasync::StdCancellationToken;
@@ -89,7 +89,16 @@ extern "C" fn held(op: u32, answer: u64) {
 }
 
 /// [`Protocol`] with a plugin that holds every answer back until `held` lets it go.
-struct Late;
+struct Late {
+    number: u32,
+}
+
+impl Late {
+    fn protocol(&self) -> Protocol {
+        let number = self.number;
+        Protocol { number }
+    }
+}
 
 /// The library of [`Late`], which it has to itself.
 fn library() -> anyhow::Result<PathBuf> {
@@ -114,7 +123,11 @@ fn library() -> anyhow::Result<PathBuf> {
 
 impl Link for Late {
     fn tests(&self) -> &'static str {
-        Protocol.tests()
+        self.protocol().tests()
+    }
+
+    fn number(&self) -> u32 {
+        self.number
     }
 
     fn load(&self, load: Load) -> anyhow::Result<Loaded> {
@@ -123,7 +136,7 @@ impl Link for Late {
             RuntimeFlavor::CurrentThread => beside()?,
             _ => here,
         };
-        Protocol.load_from(&library()?, load, heph)
+        self.protocol().load_from(&library()?, load, heph)
     }
 }
 
@@ -188,7 +201,10 @@ fn ends(work: impl FnOnce() -> anyhow::Result<()> + Send + 'static) -> anyhow::R
 /// thread has other work.
 #[test]
 fn every_plugin_op_may_pend() -> anyhow::Result<()> {
-    let late = ends(|| all_over(&Late, || Builder::new_current_thread().enable_all().build()))?;
+    let late = ends(|| {
+        let one_thread = || Builder::new_current_thread().enable_all().build();
+        all_over(|number| Late { number }, one_thread)
+    })?;
     let started = EVERY.iter();
     let started = started.filter(|op| op.to == Side::Plugin && op.sent == Sent::Start);
     let not = started.map(|op| op.name);
@@ -222,7 +238,8 @@ fn two_pages() -> anyhow::Result<Loaded> {
         "list": {"p": many("//p:t")},
         "list_packages": {"": many("p/")},
     }});
-    Scenario::new("late")?.load(&Late, &script, json!({}))
+    let number = newest()?;
+    Scenario::new("late")?.load(&Late { number }, &script, json!({}))
 }
 
 /// heph waits for a plugin's start on the thread that loads it, and its runtime works on, also if that

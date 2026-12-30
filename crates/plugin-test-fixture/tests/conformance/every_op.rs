@@ -55,7 +55,7 @@ fn here() -> impl Iterator<Item = &'static str> {
 fn every_op_is_exercised() -> anyhow::Result<()> {
     let dir = hcore::fsutil::tempdir().context("a directory")?;
     let dir = TOLD.get_or_init(|| dir.path().to_owned());
-    all_over(&Protocol, Runtime::new)?;
+    all_over(|number| Protocol { number }, Runtime::new)?;
     let mut crossed: BTreeSet<String> = here().map(ToOwned::to_owned).collect();
     for told in std::fs::read_dir(dir).context("what the other processes told")? {
         let told = std::fs::read_to_string(told?.path())?;

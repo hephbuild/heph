@@ -45,7 +45,7 @@ use hplugin::function::{FnArgs, FnCallContext, FunctionSlot, PluginFn};
 use hplugin::provider::{
     GetError, GetRequest, ListRequest, ProbeRequest, Provider, ProviderExecutor, TargetSpec,
 };
-use link::{Link, Load, Loaded, Protocol};
+use link::{Link, Load, Loaded, Protocol, newest};
 use plugin_test_fixture::cost::{
     self, COUNTERS, Cost, Counters, Counting, Drives, Provides, cloud,
 };
@@ -849,7 +849,8 @@ async fn allocations() -> anyhow::Result<()> {
     };
     // Each is printed, whichever fails.
     let direct = hold("direct", &direct, DIRECT).await;
-    over(&Protocol, "protocol", PROTOCOL, TOLD).await?;
+    let number = newest()?;
+    over(&Protocol { number }, "protocol", PROTOCOL, TOLD).await?;
     direct
 }
 
@@ -865,12 +866,13 @@ async fn times() -> anyhow::Result<()> {
     const ROUNDS: usize = 40;
     const EACH: Duration = Duration::from_millis(10);
     let dir = hcore::fsutil::tempdir().context("tempdir")?;
+    let number = newest()?;
     let mut least = Duration::MAX;
     let mut loaded = Vec::new();
     // The first load of a process pays for the library itself.
     for _ in 0..10 {
         let start = Instant::now();
-        let one = load(&Protocol, dir.path())?;
+        let one = load(&Protocol { number }, dir.path())?;
         plugins(&one).await?;
         least = start.elapsed().min(least);
         loaded.push(one);

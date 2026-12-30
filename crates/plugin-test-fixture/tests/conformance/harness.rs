@@ -2,6 +2,7 @@
 //! ended up with, and the recorded file both are held against.
 
 use crate::link::{Assets, Link, Load, Loaded};
+use crate::recordings::{Recordings, UPDATE, text};
 use anyhow::Context as _;
 use hplugin::function::FunctionSlot;
 use plugin_test_fixture::errors;
@@ -9,12 +10,9 @@ use plugin_test_fixture::script::GONE;
 use serde_json::{Value as Json, json};
 use std::collections::BTreeMap;
 use std::os::unix::process::ExitStatusExt as _;
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
-
-/// Rewrites the recorded files instead of comparing with them.
-pub const UPDATE: &str = "HEPH_FIXTURE_UPDATE";
 
 /// How long something that must happen may take. Nothing recorded depends on
 /// it: a scenario that waits this long fails.
@@ -30,9 +28,21 @@ pub fn alone(link: &dyn Link, scenario: &str) -> anyhow::Result<tokio::process::
     let mut test = tokio::process::Command::new(exe);
     test.arg(format!("{}::{scenario}", link.tests()))
         .args(["--exact", "--nocapture"])
+        .env(NUMBER, link.number().to_string())
         .kill_on_drop(true);
     crate::every_op::is_to_tell(&mut test);
     Ok(test)
+}
+
+/// Set in a process of [`alone`]: the one protocol number to play the scenario at.
+const NUMBER: &str = "HEPH_REFLECTOR_NUMBER";
+
+/// The protocol numbers to play `scenario` at in this process, the newest one first.
+pub fn numbers(scenario: &str) -> anyhow::Result<Vec<u32>> {
+    match std::env::var(NUMBER) {
+        Ok(one) => Ok(vec![one.parse().context(NUMBER)?]),
+        Err(_) => Ok(Recordings::here()?.numbers(scenario)),
+    }
 }
 
 /// The text of a panic on heph's side.
@@ -119,6 +129,8 @@ pub struct Here(usize);
 
 pub struct Scenario {
     name: &'static str,
+    /// The protocol number of what it loaded.
+    number: OnceLock<u32>,
     dir: hcore::fsutil::TempDir,
     /// Where the plugin finds every plugin's functions, once a scenario seals it
     /// with a registry. That one is held by the scenario, as by an engine.
@@ -145,6 +157,7 @@ impl Scenario {
         }
         Ok(Self {
             name,
+            number: OnceLock::new(),
             dir,
             functions: FunctionSlot::new(),
             assets: None,
@@ -172,6 +185,8 @@ impl Scenario {
     /// Loads the fixture with `script`, and `more` options of its own. If that fails, the plugin is
     /// gone when this returns.
     pub fn load(&self, link: &dyn Link, script: &Json, more: Json) -> anyhow::Result<Loaded> {
+        let number = *self.number.get_or_init(|| link.number());
+        anyhow::ensure!(number == link.number(), "a scenario is of one number");
         std::fs::write(self.path("script.json"), script.to_string()).context("the script")?;
         let mut options: BTreeMap<String, Json> = more
             .as_object()
@@ -403,8 +418,8 @@ impl Scenario {
         Ok(())
     }
 
-    /// Closes the plugin and compares both sides with `recorded/<name>.json`,
-    /// or rewrites it under [`UPDATE`]. The scenario's directory reads `<dir>`.
+    /// Closes the plugin and holds both sides against the scenario's [`Recordings`]
+    /// at this number. The scenario's directory reads `<dir>`.
     /// Fails if either side still holds an object of the other's. `loaded` is
     /// what holds the plugin: a [`Loaded`], or an engine that was given one.
     pub async fn check<T>(mut self, loaded: T) -> anyhow::Result<()> {
@@ -429,73 +444,8 @@ impl Scenario {
         for dir in [real.as_path(), self.dir.path()] {
             now = now.replace(&*dir.to_string_lossy(), "<dir>");
         }
-        let file = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/conformance/recorded")
-            .join(format!("{}.json", self.name));
-        if std::env::var_os(UPDATE).is_some() {
-            return write(&file, &now);
-        }
-        let recorded = std::fs::read_to_string(&file)
-            .with_context(|| format!("{}: run with {UPDATE}=1 to record it", file.display()))?;
-        let line = recorded.lines().zip(now.lines()).position(|(a, b)| a != b);
-        let differs =
-            line.and_then(|l| Some((l + 1, recorded.lines().nth(l)?, now.lines().nth(l)?)));
-        anyhow::ensure!(
-            recorded == now,
-            "{} is not what happens. First: {}. If that is meant, record it with {UPDATE}=1.\n\
-             --- now ---\n{now}",
-            file.display(),
-            differs.map_or_else(
-                || "one ends before the other".to_owned(),
-                |(at, recorded, now)| {
-                    let (recorded, now) = where_they_differ(recorded, now);
-                    format!("line {at}, `{recorded}`, is now `{now}`")
-                }
-            ),
-        );
-        Ok(())
+        let number = *self.number.get().context("nothing was loaded")?;
+        let update = std::env::var_os(UPDATE).is_some();
+        Recordings::here()?.hold(self.name, number, &now, update)
     }
-}
-
-/// Writes the recording `file` at once: another test may read it, or write it too, since some
-/// scenarios are run a second time in a process of their own.
-fn write(file: &Path, text: &str) -> anyhow::Result<()> {
-    // The name beside it is this process's, so one writes at a time.
-    static ONE: Mutex<()> = Mutex::new(());
-    let _one = ONE.lock().unwrap_or_else(PoisonError::into_inner);
-    // Not in `recorded/`, of which every file is read.
-    let name = file.file_name().context("a recording's name")?;
-    let mut new = name.to_owned();
-    new.push(format!(".{}", std::process::id()));
-    let beside = file.parent().and_then(Path::parent);
-    let new = beside.context("the recordings' directory")?.join(new);
-    std::fs::write(&new, text)
-        .and_then(|()| std::fs::rename(&new, file))
-        .with_context(|| format!("writing {}", file.display()))
-}
-
-/// A recording, `{"got": …, "sent": …}`, as its file has it: one line for each
-/// thing that crossed, so that a call that changes is one line of a diff.
-fn text(recording: &Json) -> String {
-    let lines = |of: &str| {
-        let of = recording[of].as_array().into_iter().flatten();
-        let of: Vec<_> = of.map(|line| format!("\n    {line}")).collect();
-        let end = if of.is_empty() { "" } else { "\n  " };
-        format!("[{}{end}]", of.join(","))
-    };
-    let (got, sent) = (lines("got"), lines("sent"));
-    format!("{{\n  \"got\": {got},\n  \"sent\": {sent}\n}}\n")
-}
-
-/// The part of two lines around the first character that differs: a line may
-/// have thousands.
-fn where_they_differ(a: &str, b: &str) -> (String, String) {
-    let same = a.chars().zip(b.chars()).take_while(|(a, b)| a == b).count();
-    let part = |line: &str| {
-        line.chars()
-            .skip(same.saturating_sub(80))
-            .take(240)
-            .collect()
-    };
-    (part(a), part(b))
 }
