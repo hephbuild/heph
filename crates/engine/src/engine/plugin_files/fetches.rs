@@ -5,9 +5,13 @@
 //! - **Keyed by store key**, not by plugin or name: the same variant named by
 //!   two plugins is one fetch and one hold.
 //! - **Shared:** a caller arriving while a fetch runs waits on that fetch.
-//! - **Off the async workers:** the store's sync path runs inside
-//!   [`hcore::blocking::run`], under the store's download gate (8 at once,
-//!   start-up and lazy together).
+//! - **Off the async workers, and off the pool the build shares:** an asset
+//!   the store has is held at once, in a short [`hcore::blocking::run`] job.
+//!   Any other fetch waits for one of [`TURNS`] without a thread, then has a
+//!   thread of its own until it ends: for the entry's lock (another heph may
+//!   be fetching it), the download and the unpacking. So a slow download
+//!   delays only who needs it, and the fetches queued behind it. The store's
+//!   download gate (8 at once, start-up and lazy together) still holds.
 //! - **Cancellable:** a caller stops waiting by dropping its future. The fetch
 //!   goes on while another caller waits on it, and is aborted once none does;
 //!   a caller arriving after that starts it again. The last waiter's drop
@@ -23,9 +27,11 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+use anyhow::Context as _;
 use futures::FutureExt as _;
 use futures::future::{BoxFuture, Shared};
-use hplugin_store::{HeldAsset, Source, Store, StoreKey, Variant};
+use hplugin_store::{HeldAsset, MAX_CONCURRENT_DOWNLOADS, Source, Store, StoreKey, Variant};
+use tokio::sync::Semaphore;
 
 type FetchResult = Result<Arc<HeldAsset>, SharedError>;
 
@@ -33,7 +39,7 @@ type FetchResult = Result<Arc<HeldAsset>, SharedError>;
 #[derive(Default)]
 pub(crate) struct AssetFetches {
     slots: Mutex<HashMap<StoreKey, Slot>>,
-    /// How many fetches were started (each a `store.ensure`), for `Debug`
+    /// How many fetches were started (each reaching the store), for `Debug`
     /// and the counter tests.
     started: AtomicUsize,
 }
@@ -173,11 +179,21 @@ impl AssetFetches {
             let (store, source, waiters) =
                 (store.clone(), Arc::clone(source), Arc::clone(&waiters));
             async move {
+                let stored = {
+                    let store = store.clone();
+                    // Cancelled from the start: it tries the entry's lock once
+                    // and never waits for it here.
+                    move || store.hold(&variant, &|| true)
+                };
+                // An error is left to `ensure`, whose message names the asset.
+                if let Ok(Some(held)) = hcore::blocking::run(stored).await {
+                    return Ok(Arc::new(held));
+                }
                 let job = move || {
                     let abandoned = || waiters.load(Ordering::SeqCst) == 0;
                     store.ensure(&variant, source.as_ref(), &abandoned)
                 };
-                hcore::blocking::run(job)
+                on_own_thread(job)
                     .await
                     .map(Arc::new)
                     .map_err(SharedError::new)
@@ -194,6 +210,37 @@ impl AssetFetches {
         );
         Joined::Wait(fetch, waiter(&waiters))
     }
+}
+
+/// The lazy fetches that may have a thread at once, in the whole process: as
+/// many as may download, so that hardly any thread waits at the download gate.
+static TURNS: Semaphore = Semaphore::const_new(MAX_CONCURRENT_DOWNLOADS);
+
+/// Waits for a turn, holding no thread, then runs `job` on a thread of its
+/// own. A plain thread, not `spawn_blocking`: dropping a tokio runtime waits
+/// for its blocking threads, and a download may take minutes. Once started,
+/// `job` keeps its turn until it ends, whether or not anyone still waits.
+async fn on_own_thread<T: Send + 'static>(
+    job: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
+) -> anyhow::Result<T> {
+    let turn = TURNS.acquire().await.context("wait to start a fetch")?;
+    // A caller's scoped log rides along, as in `hcore::blocking::run`.
+    let dispatch = hcore::blocking::has_scoped_default()
+        .then(|| tracing::dispatcher::get_default(Clone::clone));
+    let (done, result) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("heph-plugin-file".to_owned())
+        .spawn(move || {
+            let _turn = turn;
+            let got = match &dispatch {
+                Some(dispatch) => hcore::blocking::with_default(dispatch, job),
+                None => job(),
+            };
+            // Unheard once every caller has given up.
+            _ = done.send(got);
+        })
+        .context("start a thread for a fetch")?;
+    result.await.context("the fetch panicked")?
 }
 
 enum Joined {
@@ -226,3 +273,7 @@ impl std::error::Error for SharedError {
         (**self.err).source()
     }
 }
+
+#[cfg(test)]
+#[path = "fetches_tests.rs"]
+mod tests;
