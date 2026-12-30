@@ -7,6 +7,7 @@ use crate::engine::local_cache::LocalCache;
 use crate::engine::local_cache_mem::LocalCacheMem;
 use crate::engine::local_cache_sqlite::LocalCacheSQLite;
 use crate::engine::plugin_claims::Claimant;
+use crate::engine::plugin_listing::ProvidedHost;
 use crate::engine::provider::Provider as SDKProvider;
 use crate::engine::request_state::RequestState;
 use crate::engine::result_lock::ResultLock;
@@ -92,8 +93,8 @@ pub struct PluginInfo {
     pub presenters: Vec<String>,
     /// The full name of each credential source it contributed.
     pub sources: Vec<String>,
-    /// The hosts it registered, as manifests name them: `<plugin>.<local>`.
-    pub hosts: Vec<String>,
+    /// The hosts it registered, sorted by name.
+    pub hosts: Vec<ProvidedHost>,
     /// As [`PluginParts::connections`]. Whoever prints them says them in its
     /// own form.
     #[serde(skip)]
@@ -148,7 +149,11 @@ use hplugin::function::is_valid_name_segment;
 /// The full name of a component `kind` ("provider"/"driver") reporting the
 /// local name `local`, inside plugin `plugin`. A local name follows the same
 /// character rule as a plugin name, so `<plugin>.<local>` stays unambiguous.
-fn resolve_component_name(plugin: &str, local: &str, kind: &str) -> anyhow::Result<String> {
+pub(super) fn resolve_component_name(
+    plugin: &str,
+    local: &str,
+    kind: &str,
+) -> anyhow::Result<String> {
     if !local.is_empty() && !is_valid_name_segment(local) {
         anyhow::bail!(
             "plugin {plugin:?} has a {kind} with local name {local:?}; a local name must match \
@@ -161,18 +166,13 @@ fn resolve_component_name(plugin: &str, local: &str, kind: &str) -> anyhow::Resu
 /// Names no plugin may take that are not `heph.<name>` namespaces of a BUILD
 /// file, so they stay out of [`RESERVED_PLUGIN_NAMES`] (which the LSP offers
 /// as completions and the function-ref check skips), each with its reason:
-/// `plugin` is a plugin module's own handle, `heph.plugin`; `heph` keeps a
-/// packed plugin's files apart from heph's own `heph-<name>-plugin…`
-/// release files.
+/// `plugin` is a plugin module's own handle, `heph.plugin`; `heph` is heph.
 const RESERVED_OTHER_PLUGIN_NAMES: &[(&str, &str)] = &[
     (
         "plugin",
         "it is `heph.plugin`, a plugin module's handle on its own plugin",
     ),
-    (
-        "heph",
-        "a packed plugin's files would collide with heph's own `heph-<name>-plugin` release files",
-    ),
+    ("heph", "it is heph's own name"),
 ];
 
 /// Checks a plugin name against the naming rule and the reserved set.
@@ -263,8 +263,9 @@ pub struct Engine {
         HashMap<String, Arc<dyn hplugin::credential::source::CredentialSource>>,
     /// Plugin → why it is loaded without its drivers, and its sources
     /// ([`PluginParts::left_out`]).
-    drivers_left_out: HashMap<String, String>,
-    sources_left_out: HashMap<String, String>,
+    pub(super) drivers_left_out: HashMap<String, String>,
+    pub(super) sources_left_out: HashMap<String, String>,
+    pub(crate) hosts_left_out: HashMap<String, String>,
     /// What each of them answered when asked for its sign-in.
     pub(crate) declared_sign_ins: crate::engine::credential::DeclaredSignIns,
     /// The locks on per-user sign-in states, made on first use: one
@@ -1145,6 +1146,7 @@ impl Engine {
             credential_sources: HashMap::new(),
             drivers_left_out: HashMap::new(),
             sources_left_out: HashMap::new(),
+            hosts_left_out: HashMap::new(),
             declared_sign_ins: Default::default(),
             sign_in_locks: std::sync::OnceLock::new(),
             sign_in_generation_reads: std::sync::atomic::AtomicUsize::new(0),
@@ -1634,270 +1636,10 @@ impl Engine {
         source: String,
         parts: PluginParts,
     ) -> anyhow::Result<()> {
-        let name = by.plugin;
-        if self.function_slot.is_sealed() {
-            anyhow::bail!(
-                "{source} registered after the engine sealed its function registry; every \
-                 plugin must be registered before a provider first evaluates its sources"
-            );
-        }
-        let PluginParts {
-            provider,
-            drivers,
-            functions,
-            hooks,
-            runners,
-            presenters,
-            credential_decl,
-            sources,
-            cache_backends,
-            hosts,
-            holds,
-            left_out,
-            connections,
-        } = parts;
-        if !cache_backends.is_empty() && self.remote_caches.is_finished() {
-            anyhow::bail!(
-                "{source} registered a cache backend after the engine built its remote caches; \
-                 every plugin must be registered before the first remote cache use"
-            );
-        }
-        let cache_backends = self
-            .remote_caches
-            .cache_backends
-            .prepare(by, cache_backends, |local| {
-                resolve_component_name(name, local, "cache backend")
-            })
-            .with_context(|| format!("registering the cache backends of {source}"))?;
-        let presenters = self
-            .presenters
-            .prepare(by, presenters, credential_decl, |local| {
-                resolve_component_name(name, local, "credential presenter")
-            })
-            .with_context(|| format!("registering the credential presenters of {source}"))?;
-        let mut credential_sources = Vec::with_capacity(sources.len());
-        for s in sources {
-            let component = resolve_component_name(name, s.name(), "credential source")
-                .with_context(|| format!("registering the credential sources of {source}"))?;
-            if self.credential_sources.contains_key(&component)
-                || credential_sources.iter().any(|(c, _)| *c == component)
-            {
-                anyhow::bail!(
-                    "plugin {name:?} registers the credential source `{component}`, which is \
-                     already registered"
-                );
-            }
-            credential_sources.push((component, s));
-        }
-
-        let mut host_names: Vec<String> = Vec::with_capacity(hosts.len());
-        for def in &hosts {
-            let full = resolve_component_name(name, &def.local, "host")?;
-            if host_names.contains(&full) || self.hosts.get(&full).is_some() {
-                anyhow::bail!(
-                    "plugin {name:?} registers host {full:?} twice; give each host of one \
-                     plugin its own local name"
-                );
-            }
-            host_names.push(full);
-        }
-
-        let provider = match provider {
-            Some(provider) => {
-                let local = provider
-                    .config(provider::ConfigRequest {})
-                    .with_context(|| format!("reading the provider config of plugin {name:?}"))?
-                    .name;
-                let mut address_args: Vec<Box<str>> = provider
-                    .address_args()
-                    .into_iter()
-                    .map(String::into_boxed_str)
-                    .collect();
-                address_args.sort_unstable();
-                address_args.dedup();
-                Some(Arc::new(Provider {
-                    name: resolve_component_name(name, &local, "provider")?,
-                    provider,
-                    address_args: address_args.into_boxed_slice(),
-                }))
-            }
-            None => None,
-        };
-
-        let mut resolved: Vec<Arc<Driver>> = Vec::with_capacity(drivers.len());
-        for driver in drivers {
-            let (driver, managed): (Box<dyn SDKDriver>, bool) = match driver {
-                PluginDriver::Plain(d) => (d, false),
-                PluginDriver::Managed(m) => (Box::new(self.new_managed_driver(m)), true),
-            };
-            let local = driver
-                .config(driver::ConfigRequest {})
-                .with_context(|| format!("reading a driver config of plugin {name:?}"))?
-                .name;
-            let full = resolve_component_name(name, &local, "driver")?;
-            // Every driver registers here, a cdylib's included: an option
-            // named like a target's metadata could never be set (I1).
-            if let Some(field) = driver
-                .schema()
-                .fields
-                .into_iter()
-                .find(|f| hplugin::provider::META_KEYS.contains(&f.name.as_str()))
-            {
-                return Err(hplugin::error::ReservedDriverOption {
-                    driver: full,
-                    option: field.name,
-                }
-                .into());
-            }
-            if resolved.iter().any(|d| d.name == full) {
-                anyhow::bail!(
-                    "plugin {name:?} has two drivers named {full:?}; give each driver of one \
-                     plugin its own local name (at most one may omit it)"
-                );
-            }
-            resolved.push(Arc::new(Driver {
-                name: full,
-                driver,
-                managed,
-            }));
-        }
-
-        // Plugin names are unique and a component name always starts with its
-        // plugin's, so these only fire for a test-only bare registration racing
-        // a component of the same name — kept as a guard, not a rule.
-        if let Some(p) = &provider
-            && self.providers_by_name.contains_key(&p.name)
-        {
-            anyhow::bail!("provider with name '{}' already registered", p.name);
-        }
-        if let Some(d) = resolved
-            .iter()
-            .find(|d| self.drivers_by_name.contains_key(&d.name))
-        {
-            anyhow::bail!("driver with name '{}' already registered", d.name);
-        }
-
-        let mut info = PluginInfo {
-            name: name.to_string(),
-            source: source.clone(),
-            provider: provider.as_ref().map(|p| p.name.clone()),
-            drivers: resolved.iter().map(|d| d.name.clone()).collect(),
-            functions: functions
-                .iter()
-                .map(|f| format!("heph.{name}.{}", f.name))
-                .collect(),
-            runners: runners.iter().map(|r| r.name().to_string()).collect(),
-            hooks: hooks.len(),
-            cache_backends: cache_backends
-                .iter()
-                .map(|b| CacheBackendInfo {
-                    name: b.component.clone(),
-                    schemes: b.decl.schemes.clone(),
-                    https_hosts: b
-                        .decl
-                        .https_hosts
-                        .iter()
-                        .map(|h| HttpsHostInfo {
-                            suffix: h.suffix.clone(),
-                            hosts: h.rewrites.iter().map(|r| r.host.clone()).collect(),
-                        })
-                        .collect(),
-                })
-                .collect(),
-            presenters: presenters.components().map(str::to_owned).collect(),
-            sources: credential_sources.iter().map(|(c, _)| c.clone()).collect(),
-            hosts: host_names.clone(),
-            connections,
-        };
-        info.drivers.sort();
-        info.functions.sort();
-        info.runners.sort();
-        info.cache_backends.sort_by(|a, b| a.name.cmp(&b.name));
-        info.presenters.sort();
-        info.sources.sort();
-        info.hosts.sort();
-
-        // All or nothing, and refused before any other part lands. `get_mut`
-        // fails only once the registry has been handed out, which sealing does.
-        let registry = Arc::get_mut(&mut self.functions).ok_or_else(|| {
-            anyhow::anyhow!("{source} registered after the engine handed out its function registry")
-        })?;
-        registry
-            .insert_with(name, functions, presenters.id_token_providers())
-            .with_context(|| format!("registering the functions of {source}"))?;
-        // A presentation's `helper` is typed by every registered presenter's
-        // settings, so each plugin adding presenters redefines it.
-        if !presenters.is_empty() {
-            registry.define_type(
-                hplugin::credential::HELPER_TYPE,
-                self.presenters.helper_ty_with(&presenters),
-            );
-        }
-
-        for runner in runners {
-            self.register_exec_runner(runner)
-                .with_context(|| format!("registering an exec runner of plugin {name:?}"))?;
-        }
-        if let Some(provider) = provider {
-            self.providers.push(Arc::clone(&provider));
-            self.providers_by_name
-                .insert(provider.name.clone(), provider);
-        }
-        for driver in resolved {
-            self.drivers.push(Arc::clone(&driver));
-            self.drivers_by_name.insert(driver.name.clone(), driver);
-        }
-        self.hooks.extend(hooks);
-        self.end.hold(holds);
-        for (full, def) in host_names.into_iter().zip(hosts) {
-            self.hosts.insert(full, def.host)?;
-        }
-        Arc::make_mut(&mut self.presenters).insert(presenters);
-        self.remote_caches.kinds = self.presenters.kinds().to_vec();
-        self.remote_caches.cache_backends.insert(cache_backends);
-        self.credential_sources.extend(credential_sources);
-        self.plugins.insert(name.to_string(), info);
-        for (kind, why) in left_out {
-            self.leave_out(name, kind, &why)?;
-        }
-        Ok(())
-    }
-
-    /// Keeps why `plugin` is loaded without its components of `kind`, where
-    /// one of them is looked up.
-    fn leave_out(
-        &mut self,
-        plugin: &str,
-        kind: crate::engine::plugin_host::ComponentKind,
-        why: &str,
-    ) -> anyhow::Result<()> {
-        use crate::engine::plugin_host::ComponentKind;
-        let of = kind.key().replace('_', " ");
-        let why = format!("plugin `{plugin}` is loaded without its {of}: {why}");
-        let handed_out = || anyhow::anyhow!("{why}, and it is registered too late to say so");
-        match kind {
-            ComponentKind::Drivers => {
-                self.drivers_left_out.insert(plugin.to_owned(), why);
-            }
-            ComponentKind::Sources => {
-                self.sources_left_out.insert(plugin.to_owned(), why);
-            }
-            ComponentKind::Functions => {
-                let functions = Arc::get_mut(&mut self.functions).ok_or_else(handed_out)?;
-                functions.leave_out(plugin, why);
-            }
-            ComponentKind::Runners => {
-                let runners = Arc::get_mut(&mut self.exec_runners).ok_or_else(handed_out)?;
-                runners.leave_out(why);
-            }
-            ComponentKind::Presenters => {
-                Arc::make_mut(&mut self.presenters).leave_out(plugin, why);
-            }
-            ComponentKind::CacheBackends => self.remote_caches.cache_backends.leave_out(why),
-            // Nobody names a hook, and no plugin is loaded without its provider.
-            ComponentKind::Hooks | ComponentKind::Providers => {}
-        }
-        Ok(())
+        let hosts = crate::engine::plugin_host::named_hosts(by.plugin, &parts.hosts)?;
+        let mut shared = self.shared_names();
+        let prepared = self.prepare_plugin(by, source, parts, hosts, &mut shared)?;
+        self.insert_prepared(prepared)
     }
 
     /// The error for a credential naming the source `component`, which no
@@ -2554,14 +2296,14 @@ mod tests {
             let err = e
                 .insert_plugin(
                     Claimant::loaded("fs"),
-                    "cdylib plugin /p/libfs.so (manifest /p/heph-fs-plugin.json)".to_string(),
+                    "cdylib plugin /p/libfs.so (manifest /p/plugin-fs.json)".to_string(),
                     PluginParts::default().with_driver(Box::new(NamedDriver(""))),
                 )
                 .expect_err("cdylib fs");
             let msg = format!("{err:#}");
             assert!(msg.contains("by builtin plugin \"fs\""), "{msg}");
             assert!(
-                msg.contains("by cdylib plugin /p/libfs.so (manifest /p/heph-fs-plugin.json)"),
+                msg.contains("by cdylib plugin /p/libfs.so (manifest /p/plugin-fs.json)"),
                 "{msg}"
             );
 

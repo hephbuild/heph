@@ -24,11 +24,10 @@ import (
 	"strings"
 )
 
-// platforms are the GOOS/GOARCH pairs heph-govet is released for
-// (.github/workflows/heph.yml, `govet-build.sh`), all built CGO_ENABLED=0.
-// The notices cover the modules any of them links.
+// platforms are the GOOS/GOARCH pairs heph-govet is released for (the asset
+// `govet` in crates/plugin-go-cdylib/plugin.json), all built CGO_ENABLED=0 by
+// package.sh. The notices cover the modules any of them links.
 var platforms = [][2]string{
-	{"darwin", "amd64"},
 	{"darwin", "arm64"},
 	{"linux", "amd64"},
 	{"linux", "arm64"},

@@ -1,6 +1,6 @@
 //! Why heph can use no component of a kind.
 
-use plugin_abi::agree::{Connection, OffReason};
+use plugin_abi::agree::{Connection, OffReason, OnHost};
 use plugin_abi::feature::{Class, Feature, NO_UPGRADE, Side};
 use plugin_abi::protocol::features;
 
@@ -9,25 +9,47 @@ use plugin_abi::protocol::features;
 /// only where it has one.
 #[must_use]
 pub fn why_off(kind: &Feature, why: OffReason) -> String {
+    why_off_on(None, kind, why)
+}
+
+/// [`why_off`], of a guest on this host if there is one.
+#[must_use]
+pub fn why_off_on(on: Option<&OnHost>, kind: &Feature, why: OffReason) -> String {
     let Feature { name, effect, .. } = kind;
+    let host = on.map(OnHost::full);
+    // Who has the plugin's side of it.
+    let answers = OnHost::answering(on);
+    let theirs = match (&host, answers) {
+        (Some(host), Some(_)) => host.as_str(),
+        _ => "the plugin",
+    };
     let (why, help) = match why {
         OffReason::Predates(Side::Heph) => (
             format!("this heph does not have `{name}`"),
-            Side::Heph.upgrade(),
+            Side::Heph.upgrade().to_owned(),
         ),
         OffReason::Predates(Side::Plugin) | OffReason::LeftOut => (
-            format!("the plugin was built without `{name}`"),
-            Side::Plugin.upgrade(),
+            format!("{theirs} was built without `{name}`"),
+            match answers {
+                Some(on) => format!("install {}", on.newer()),
+                None => Side::Plugin.upgrade().to_owned(),
+            },
         ),
         OffReason::Differs { .. } | OffReason::Undefined => (
-            format!("this heph and the plugin do not mean the same by `{name}`"),
-            "build both from one commit, or use a released plugin",
+            format!("this heph and {theirs} do not mean the same by `{name}`"),
+            "build both from one commit, or use a released plugin".to_owned(),
         ),
         OffReason::Host => (
-            format!("the plugin's connection cannot carry `{name}`"),
-            NO_UPGRADE,
+            match &host {
+                Some(host) => format!("{host} does not carry `{name}`"),
+                None => format!("the plugin's connection cannot carry `{name}`"),
+            },
+            NO_UPGRADE.to_owned(),
         ),
-        OffReason::Switch(switch) => (format!("{} holds `{name}` back", switch.var()), "unset it"),
+        OffReason::Switch(switch) => (
+            format!("{} holds `{name}` back", switch.var()),
+            "unset it".to_owned(),
+        ),
     };
     format!("{why}: {effect}; {help}")
 }
@@ -47,6 +69,42 @@ pub(crate) fn off(agreement: &Connection) -> Vec<(&'static Feature, OffReason)> 
 mod tests {
     use super::*;
     use plugin_abi::agree::Switch;
+
+    /// A guest lacks what the host that answers for it lacks, and only a newer host helps.
+    #[test]
+    fn a_guest_that_lacks_a_kind_names_its_host() {
+        let on = |answers| OnHost {
+            host: "a.s".to_owned(),
+            plugin: "a".to_owned(),
+            version: Some("1.0.0".to_owned()),
+            answers,
+        };
+        for (answers, why, said, help) in [
+            (
+                true,
+                OffReason::LeftOut,
+                "host \"a.s\" of plugin \"a\" was built without `hook`",
+                "install a newer release of plugin \"a\"",
+            ),
+            (
+                false,
+                OffReason::LeftOut,
+                "the plugin was built without `hook`",
+                "install a newer release of the plugin",
+            ),
+            (
+                false,
+                OffReason::Host,
+                "host \"a.s\" of plugin \"a\" does not carry `hook`",
+                NO_UPGRADE,
+            ),
+        ] {
+            assert_eq!(
+                why_off_on(Some(&on(answers)), &features::HOOK, why),
+                format!("{said}: a plugin's hooks are not told what a build does; {help}")
+            );
+        }
+    }
 
     #[test]
     fn it_is_said_which_side_lacks_a_kind() {

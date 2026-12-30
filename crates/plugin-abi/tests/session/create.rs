@@ -32,7 +32,7 @@ pub fn request(agreed: [u8; 16]) -> pb::CreateRequest {
 }
 
 /// With this many hooks.
-fn reply(agreed: &[u8], hooks: u32) -> pb::CreateReply {
+pub fn reply(agreed: &[u8], hooks: u32) -> pb::CreateReply {
     let hook = |object| {
         let mut component = pb::Component::default().with_object(object);
         component.kind = Some(pb::HookDecl::default().into());
@@ -109,7 +109,7 @@ pub fn shake(sides: &Sides, accept: Accept) -> (Handshake, Raw) {
     (shaken.expect("a handshake"), root.expect("a root"))
 }
 
-fn create(handshake: Handshake) -> anyhow::Result<(Open, Refs)> {
+pub fn create(handshake: Handshake) -> anyhow::Result<(Open, Refs)> {
     let check = |(_, refs): (_, Refs)| Ok(refs);
     block_on(handshake.create::<Create, _>(request, check))
 }

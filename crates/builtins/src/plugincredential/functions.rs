@@ -300,7 +300,7 @@ fn def(
     doc: &str,
     f: fn(&FnArgs) -> anyhow::Result<Value>,
 ) -> PluginFnDef {
-    named.sort_by_key(|p| p.name);
+    named.sort_by(|a, b| a.name.cmp(&b.name));
     PluginFnDef {
         name: name.to_string(),
         signature: FnSignature {
@@ -450,7 +450,7 @@ fn oidc_def(functions: Arc<FunctionSlot>) -> PluginFnDef {
         Value::Null(),
     )];
     named.extend(common_source_params());
-    named.sort_by_key(|p| p.name);
+    named.sort_by(|a, b| a.name.cmp(&b.name));
     PluginFnDef {
         name: OIDC_FN.to_string(),
         signature: FnSignature {

@@ -20,10 +20,13 @@
 #[expect(clippy::expect_used, clippy::panic, reason = "for tests")]
 pub mod same;
 
+mod guest;
 mod over;
 mod release;
 
+pub use guest::guest;
 pub use over::over;
+pub use plugin_runtime::components::host::RemoteHost;
 pub use plugin_runtime::load::{Load, Loaded};
 pub use plugin_sdk::{CreateCx, Plugin};
 pub use release::release_manifest;

@@ -6,6 +6,10 @@ edition = "2024"
 [lints]
 workspace = true
 
+[features]
+# `Plugin::relay`, which no real relay has used yet. It can change in any release.
+unstable-relay = ["host-api/unstable-relay"]
+
 [dependencies]
 # Author-facing contract — transport-agnostic. A plugin author writes against
 # these `hplugin` traits regardless of which transport carries the plugin.
@@ -15,9 +19,8 @@ hcore = { package = "core", path = "../core" }
 # The runner registry this cdylib forwards into the host's, plus the wire shape.
 hexecrunner = { package = "execrunner", path = "../execrunner" }
 anyhow = "1.0.104"
-# `PluginTree`'s verified reads and digests.
-sha2 = "0.11"
-hex = "0.4"
+# What the author of a plugin host writes against, and `PluginTree`.
+host-api = { path = "../host-api" }
 
 # Serving a plugin (`serve`).
 plugin-abi = { path = "../plugin-abi" }
@@ -52,6 +55,8 @@ libc = "0.2"
 pin-project-lite = "0.2.18"
 
 [dev-dependencies]
+# So that `cargo test -p plugin-sdk` has `Plugin::relay`.
+plugin-sdk = { path = ".", features = ["unstable-relay"] }
 # `credential::kit::testing`: a presenter's calls run where they are made.
 hplugin = { package = "plugin", path = "../plugin", features = ["in-tree", "test-support"] }
 futures = "0.3.34"

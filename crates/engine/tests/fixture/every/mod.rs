@@ -20,6 +20,7 @@ use hdriver_support::driver_managed::{
 };
 use hexecrunner::SpecRewrite;
 use hexecrunner::registry::{ExecRunner, RunnerCtx};
+use hmodel::htaddr::parse_addr;
 use hmodel::htpkg::PkgBuf;
 use hplugin::cache_backend::{
     BackendContext, BackendDecl, CacheBackendFactory, OpenRequest, Opened,
@@ -40,7 +41,7 @@ use hplugin::driver::{
     ApplyTransitiveRequest, ApplyTransitiveResponse, DriverField, DriverSchema, ParseRequest,
     ParseResponse, TargetAddr,
 };
-use hplugin::error::CancelledError;
+use hplugin::error::{CancelledError, Exit, ProcessFailed};
 use hplugin::function::{FnArgs, FnCallContext, FnOutcome, PluginFn, PluginFnDef};
 use hplugin::hook::Hook;
 use hplugin::provider::{
@@ -115,17 +116,26 @@ pub(crate) fn every(plugin: &str, options: &Options, note: &PluginTree) -> anyho
     })
 }
 
+/// `it`, whatever it is given but for `fails`.
 struct Says;
 
 #[async_trait::async_trait]
 impl PluginFn for Says {
-    async fn call(&self, _: &FnCallContext<'_>, _: FnArgs) -> anyhow::Result<FnOutcome> {
+    async fn call(&self, _: &FnCallContext<'_>, args: FnArgs) -> anyhow::Result<FnOutcome> {
+        let what = args.positional.first();
+        anyhow::ensure!(
+            !matches!(what, Some(Value::String(what)) if what == "fails"),
+            "nothing to say"
+        );
         Ok(Value::String("it".to_owned()).into())
     }
 }
 
 type Listed<'a, T> =
     BoxFuture<'a, anyhow::Result<Box<dyn Iterator<Item = anyhow::Result<T>> + Send>>>;
+
+/// The names of the targets of its provider.
+const TARGETS: &[&str] = &["dep", "user", "waits"];
 
 /// `//<plugin>:user`, which needs `//<plugin>:dep`, and `//<plugin>:waits`, which runs until heph stops it.
 impl Provider for It {
@@ -137,18 +147,27 @@ impl Provider for It {
 
     fn list<'a>(
         &'a self,
-        _: ListRequest,
+        request: ListRequest,
         _: &'a (dyn Cancellable + Send + Sync),
     ) -> Listed<'a, ListResponse> {
-        async { anyhow::bail!("nobody lists them") }.boxed()
+        let here = request.package.as_str() == self.plugin;
+        let names = if here { TARGETS } else { &[] };
+        let listed = names.iter().map(|name| {
+            let addr = parse_addr(&format!("//{}:{name}", self.plugin))?;
+            Ok(ListResponse::addr_only(addr))
+        });
+        let listed: Vec<_> = listed.collect();
+        async { Ok(Box::new(listed.into_iter()) as _) }.boxed()
     }
 
     fn list_packages<'a>(
         &'a self,
-        _: ListPackagesRequest,
+        request: ListPackagesRequest,
         _: &'a (dyn Cancellable + Send + Sync),
     ) -> Listed<'a, ListPackageResponse> {
-        async { anyhow::bail!("nobody lists them") }.boxed()
+        let asked = ["", &self.plugin].contains(&request.prefix.as_str());
+        let pkg = asked.then(|| Ok(ListPackageResponse::new(PkgBuf::from(&*self.plugin))));
+        async { Ok(Box::new(pkg.into_iter()) as _) }.boxed()
     }
 
     fn get<'a>(
@@ -208,6 +227,8 @@ impl Provider for It {
 /// `tells` is a line for each input instead, sorted: the target that it is of, and the hash of its
 /// content that the run is told, or `none`. Its key has every value of the config and the labels, as
 /// they arrived.
+///
+/// The target `fails` makes nothing, and `exits` fails as one whose process exits with 3.
 ///
 /// `needs` and `unhashed` are addresses with a space between them. The inputs of both have one id. With
 /// `key_on` a target says what `cache.key_on` says in a BUILD file.
@@ -274,7 +295,8 @@ impl ManagedDriver for Makes {
             other => anyhow::bail!("`key_on` is no {other:?}"),
         };
         let target_def = TargetDef {
-            hash: format!("{config:?} {:?}", spec.labels).into_bytes(),
+            // On a host, the note is the guest's code.
+            hash: format!("{config:?} {:?} {:?}", spec.labels, self.1.note).into_bytes(),
             raw_def: Arc::new(serde_json::json!({})),
             inputs,
             outputs: vec![Output {
@@ -321,6 +343,12 @@ impl ManagedDriver for Makes {
             ctoken.cancelled().await;
             write!(ran, "stopped ")?;
             return Err(CancelledError.into());
+        }
+        anyhow::ensure!(&*addr.name != "fails", "nothing to make it of");
+        if &*addr.name == "exits" {
+            let exit = Some(Exit::Code(3));
+            let status = "exit status: 3".to_owned();
+            return Err(ProcessFailed { status, exit }.into());
         }
 
         let text = if self.0 == "tells" {

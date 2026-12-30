@@ -1122,6 +1122,8 @@ impl PluginHost for CtxHost {
             ..plugin_testkit::load(&init.name, &init.root, &init.home)
         };
         let ctx = Arc::clone(&self.ctx);
+        // The testkit takes the current runtime, and a load has none.
+        let _runtime = init.runtime.enter();
         plugin_testkit::parts_with(load, move |cx| {
             *ctx.lock()
                 .map_err(|err| anyhow::anyhow!("ctx lock poisoned: {err}"))? = Some(cx.assets);

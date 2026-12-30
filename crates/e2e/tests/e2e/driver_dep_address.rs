@@ -1277,8 +1277,15 @@ fn the_bench_registers_every_cdylib_with_drivers() -> anyhow::Result<()> {
             continue;
         }
         let mut code = String::new();
-        for file in std::fs::read_dir(entry.path().join("src"))? {
-            code += &std::fs::read_to_string(file?.path())?;
+        let mut dirs = vec![entry.path().join("src")];
+        while let Some(dir) = dirs.pop() {
+            for file in std::fs::read_dir(dir)? {
+                let path = file?.path();
+                match path.is_dir() {
+                    true => dirs.push(path),
+                    false => code += &std::fs::read_to_string(path)?,
+                }
+            }
         }
         // Each `driver` of a loop over that list.
         let of_the_list = code.matches(".driver(driver.into())").count();

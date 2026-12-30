@@ -49,7 +49,7 @@ pub(super) const KINDS: &[&str] = &[
     "cache_backends",
 ];
 
-fn engine(root: &Path) -> Engine {
+pub(super) fn engine(root: &Path) -> Engine {
     Engine::new(Config::for_tests(root)).expect("an engine")
 }
 
@@ -64,7 +64,7 @@ fn loaded(root: &Path) -> Engine {
 }
 
 /// Has `engine` read the BUILD files of its workspace.
-fn reads_build_files(engine: &mut Engine) {
+pub(super) fn reads_build_files(engine: &mut Engine) {
     let registered = engine.register_provider(|init| {
         Box::new(hplugin_buildfile::pluginbuildfile::Provider::new(
             init.root.clone(),
@@ -76,7 +76,7 @@ fn reads_build_files(engine: &mut Engine) {
 }
 
 /// Makes the package `p` of `root`, with this BUILD file.
-fn write_p(root: &Path, build: &str) {
+pub(super) fn write_p(root: &Path, build: &str) {
     let package = root.join("p");
     std::fs::create_dir(&package).expect("a package");
     std::fs::write(package.join("BUILD"), build).expect("a BUILD file");
@@ -92,7 +92,7 @@ async fn built(engine: Arc<Engine>, addr: &str) -> anyhow::Result<Arc<EResult>> 
 }
 
 /// The text of what `addr` makes.
-async fn made(engine: Arc<Engine>, addr: &str) -> String {
+pub(super) async fn made(engine: Arc<Engine>, addr: &str) -> String {
     made_or_not(engine, addr).await.expect("a build")
 }
 

@@ -46,7 +46,7 @@ pub const DYLIB_EXT: &str = if cfg!(target_os = "macos") {
 };
 
 /// The staged artifact directory: a normalized layout (`heph`,
-/// `heph-<name>-plugin.<ext>`) that the `e2e` script produces identically from
+/// `plugin-<name>.<ext>`) that the `e2e` script produces identically from
 /// a local release build and from CI's downloaded artifacts.
 pub struct Dist {
     root: PathBuf,
@@ -71,9 +71,9 @@ impl Dist {
     }
 
     /// Path to a published plugin cdylib, e.g. `plugin("go")` →
-    /// `<dist>/heph-go-plugin.<ext>`.
+    /// `<dist>/plugin-go.<ext>`.
     pub fn plugin(&self, name: &str) -> PathBuf {
-        self.root.join(format!("heph-{name}-plugin.{DYLIB_EXT}"))
+        self.root.join(format!("plugin-{name}.{DYLIB_EXT}"))
     }
 
     /// Path to a test-only plugin cdylib, built and staged with the shipped
@@ -84,14 +84,14 @@ impl Dist {
     }
 
     /// Configure a shipped plugin by manifest, the way a workspace does: write
-    /// `heph-<name>-plugin.json` (checksummed) into `dir` and return the
+    /// `plugin-<name>.json` (checksummed) into `dir` and return the
     /// `plugins:` entry naming it, to append to [`BASE_CONFIG`]. E.g.
     /// `plugin_entry(ws.root(), "aws")` for an `s3://` cache, whose backend
     /// lives in the `aws` cdylib.
     pub fn plugin_entry(&self, dir: &Path, name: &str) -> Result<String> {
         let dylib = self.plugin(name);
         anyhow::ensure!(dylib.is_file(), "missing {}", dylib.display());
-        let manifest = dir.join(format!("heph-{name}-plugin.json"));
+        let manifest = dir.join(format!("plugin-{name}.json"));
         let sum = sha256_file(&dylib)?;
         write_manifest(&manifest, name, &dylib, Some(&sum))?;
         Ok(format!("  - path: {}\n", manifest.display()))
@@ -301,11 +301,11 @@ pub fn probe_native(lib: &Path, options: Option<&str>) -> Result<NativeProbe> {
     Ok(NativeProbe { requires, kinds })
 }
 
-/// Write a `manifest: 1` plugin manifest (`*-plugin.json`) on the
-/// `core.native` host whose `lib` asset is `lib` — the shape
-/// `tools/pluginmanifest` emits, built here so the suite needs no Go
-/// toolchain. `requires` and `entries` come from [`probe_native`]; the go
-/// library (`heph-go-plugin.<ext>`, whatever `name` it loads under) is probed
+/// Write a `manifest: 1` plugin manifest (`plugin-*.json`) on the
+/// `core.native` host whose `lib` asset is `lib`: the shape that
+/// `heph tool plugin pack` publishes, but with the library as it is, since
+/// compressing one takes seconds. `requires` and `entries` come from
+/// [`probe_native`]; the go library (`plugin-go.<ext>`, whatever `name` it loads under) is probed
 /// with `gotool: host`, which its `create` needs (its kinds do not depend on
 /// it).
 ///
@@ -316,7 +316,7 @@ pub fn probe_native(lib: &Path, options: Option<&str>) -> Result<NativeProbe> {
 ///   is how the rejection path gets tested; [`sha256_file`] gives the honest one.
 /// - `checksum: None` — a `local` asset, used in place, unchecked.
 pub fn write_manifest(path: &Path, name: &str, lib: &Path, checksum: Option<&str>) -> Result<()> {
-    let go = lib.file_name() == Some(format!("heph-go-plugin.{DYLIB_EXT}").as_ref());
+    let go = lib.file_name() == Some(format!("plugin-go.{DYLIB_EXT}").as_ref());
     let options = go.then_some(r#"{"gotool":"host"}"#);
     let probe = probe_native(lib, options)?;
     let kinds: Vec<&str> = probe.kinds.iter().map(String::as_str).collect();

@@ -1,7 +1,12 @@
 //! The `buildfile.starlark` host: a Starlark plugin's modules parsed (never
 //! evaluated) at instantiate, its exports and their signatures. [`host`]
-//! implements `PluginHost` with it. The files come through [`PluginFiles`]: a
-//! plugin's held tree when heph runs it, anything a test makes up otherwise.
+//! makes it a host, as a third party would. The files come through
+//! [`PluginFiles`]: a guest's when heph runs it, anything a test makes up
+//! otherwise.
+//!
+//! What the `buildfile` plugin has beside that, for itself: it knows its own
+//! functions again among all of an engine's ([`plugins`], [`function_source`]).
+//! So the editor finds a module's file and `heph validate` evaluates all.
 //!
 //! The AST parsed here is the one later evaluated (I11), so no file is read
 //! twice.
@@ -10,6 +15,7 @@ use super::run_file::is_exported;
 use anyhow::Context;
 use hcore::htvalue::Value;
 use hcore::htvalue::signature::{FnSignature, Param, ParamType};
+use host_api::RequiresError;
 use hplugin::function::{
     FnArgs, FnCallContext, FnOutcome, FunctionRegistry, PluginFn, PluginFnDef, RegisteredFn,
 };
@@ -22,8 +28,8 @@ use starlark::syntax::ast::{
 };
 use starlark_syntax::lexer::TokenInt;
 use starlark_syntax::syntax::top_level_stmts::top_level_stmts;
-use std::collections::{BTreeMap, HashSet};
-use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::collections::BTreeMap;
+use std::sync::Arc;
 
 /// The host's name within the `buildfile` plugin: `buildfile.starlark`.
 pub const HOST_LOCAL: &str = "starlark";
@@ -33,7 +39,7 @@ pub const HOST_LOCAL: &str = "starlark";
 pub const API_LEVEL: u64 = 1;
 
 /// A plugin's files, by plugin path (`<asset>[/<relpath>]`, lexically
-/// normalized). [`host`] implements it for a plugin's held tree.
+/// normalized). [`host`] implements it for a guest's files.
 pub trait PluginFiles {
     fn read(&self, path: &str) -> Result<String, FileError>;
 
@@ -46,22 +52,22 @@ pub trait PluginFiles {
 }
 
 /// Accepts `requires` for `plugin` when it is an API level this host
-/// provides. The message is the tail of the engine's
-/// `plugin "x" 1.4.0 (manifest <src>) …`.
-pub fn check_requires(plugin: &str, requires: &serde_json::Value) -> anyhow::Result<()> {
+/// provides. The message of a level that it does not provide is the tail of
+/// the engine's `plugin "x" 1.4.0 (manifest <src>) …`.
+pub fn check_requires(plugin: &str, requires: &serde_json::Value) -> Result<(), RequiresError> {
     let host = format!("buildfile.{HOST_LOCAL}");
     let Some(level) = requires.as_u64().filter(|l| *l > 0) else {
-        anyhow::bail!(
-            "requires an API level of {host}, a positive integer like {API_LEVEL}; got {requires}. \
-             A manifest made for a newer heph may use a form this heph does not know; if so, \
-             upgrade heph"
-        );
+        return Err(RequiresError::Misshapen(format!(
+            "host.requires for {host} must be an API level, a positive integer like \
+             {API_LEVEL}; got {requires}. A manifest made for a newer heph may use a form this \
+             heph does not know; if so, upgrade heph"
+        )));
     };
     if level > API_LEVEL {
-        anyhow::bail!(
+        return Err(RequiresError::Unmet(format!(
             "requires {host} API level {level}; this heph provides {API_LEVEL}. Upgrade heph, \
              or use a release of {plugin:?} made for level {API_LEVEL}"
-        );
+        )));
     }
     Ok(())
 }
@@ -433,8 +439,9 @@ impl Parser<'_> {
         };
         let message = match e {
             FileError::NotStartup { asset } => format!(
-                "{at} reaches asset {asset:?}, which plugin {:?} does not fetch at start-up; a \
-                 plugin module loads files of start-up assets only",
+                "{at} reaches asset {asset:?}, which no entry of plugin {:?} on host \
+                 buildfile.{HOST_LOCAL} names; a plugin module loads files of the assets that \
+                 these entries name",
                 self.name
             ),
             FileError::Missing => format!("{at}: plugin {:?} has no file {path}", self.name),
@@ -511,7 +518,7 @@ fn signature_of(d: &DefP<AstNoPayload>) -> FnSignature {
         match &p.node {
             ParameterP::Normal(id, ty, default) => {
                 let param = Param {
-                    name: intern(&id.node.ident),
+                    name: id.node.ident.clone().into(),
                     ty: ty.as_ref().map_or(ParamType::Any, |t| param_type(&t.expr)),
                     default: default.as_ref().map(|d| default_value(d)),
                 };
@@ -524,7 +531,7 @@ fn signature_of(d: &DefP<AstNoPayload>) -> FnSignature {
             ParameterP::NoArgs => after_star = true,
             ParameterP::Args(id, _) => {
                 after_star = true;
-                sig.variadic = Some(Param::required(intern(&id.node.ident), ParamType::Any));
+                sig.variadic = Some(Param::required(id.node.ident.clone(), ParamType::Any));
             }
             ParameterP::KwArgs(..) | ParameterP::Slash => {}
         }
@@ -599,20 +606,6 @@ fn docstring(body: &AstStmt) -> Option<&str> {
         },
         _ => None,
     }
-}
-
-/// A parameter name for `'static` ([`Param::name`]), leaked once per distinct
-/// name for the process: a `local` plugin re-instantiated by every LSP engine
-/// rebuild reuses its names instead of leaking them again.
-fn intern(name: &str) -> &'static str {
-    static NAMES: LazyLock<Mutex<HashSet<&'static str>>> = LazyLock::new(Default::default);
-    let mut names = NAMES.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some(n) = names.get(name) {
-        return n;
-    }
-    let leaked: &'static str = Box::leak(name.to_owned().into_boxed_str());
-    names.insert(leaked);
-    leaked
 }
 
 pub(crate) mod evaluate;

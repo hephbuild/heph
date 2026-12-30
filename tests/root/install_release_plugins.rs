@@ -13,12 +13,12 @@ use sha2::Digest as _;
 
 /// The names a release publishes for `plugin`, here alone.
 fn manifest_file(plugin: &str) -> String {
-    format!("heph-{plugin}-plugin.json")
+    format!("plugin-{plugin}.json")
 }
 
 fn library_file(plugin: &str, platform: &Platform) -> String {
     let Platform { os, arch } = platform;
-    format!("heph-{plugin}-plugin_{os}_{arch}.zst")
+    format!("plugin-{plugin}-lib_{os}_{arch}.zst")
 }
 
 const VERSION: &str = "v1.2.3";

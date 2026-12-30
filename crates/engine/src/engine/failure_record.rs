@@ -580,6 +580,7 @@ fn plugin_feature_absent_data(lacks: &TargetLacks) -> PluginFeatureAbsentData {
     PluginFeatureAbsentData {
         plugin: short(&lacks.plugin),
         version: lacks.version.as_deref().map(short),
+        host: lacks.host.as_deref().map(short),
         feature: short(&lacks.feature),
         reason: lacks.reason.code().to_owned(),
         upgrade: lacks.upgrade.map(|side| side.word().to_owned()),
@@ -848,6 +849,7 @@ fn scrubbed(mut rec: FailureRecord, clean: &impl Fn(&str) -> String) -> FailureR
     if let Some(PluginFeatureAbsentData {
         plugin: _,
         version: _,
+        host: _,
         feature,
         reason: _,
         upgrade: _,
@@ -2677,6 +2679,7 @@ mod tests {
             let refused = TargetLacks {
                 plugin: "acme".to_owned(),
                 version: Some("1.4.0".to_owned()),
+                host: Some("text.lines".to_owned()),
                 feature: feature.to_owned(),
                 reason: hplugin_abi::agree::Reason::PluginLacksFeature,
                 upgrade: Some(hplugin_abi::feature::Side::Plugin),
@@ -2694,6 +2697,7 @@ mod tests {
             PluginFeatureAbsentData {
                 plugin: "acme".to_owned(),
                 version: Some("1.4.0".to_owned()),
+                host: Some("text.lines".to_owned()),
                 feature: "driver.x".to_owned(),
                 reason: "plugin_lacks_feature".to_owned(),
                 upgrade: Some("plugin".to_owned()),

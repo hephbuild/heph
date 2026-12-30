@@ -523,7 +523,8 @@ fn local_file(
         .ok_or_else(|| {
             anyhow::anyhow!(
                 "plugin {plugin} has no file {:?}: local asset {asset} ({}) is missing, or not a \
-             regular file or a directory",
+                 regular file or a directory: a `path:` plugin has only what was built beside its \
+                 manifest, so build it there, or use a released plugin",
                 path.as_str(),
                 root.display()
             )

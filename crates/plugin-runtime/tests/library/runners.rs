@@ -107,6 +107,10 @@ async fn only_a_direct_route_is_one() {
         let config = json!({"route": route});
         let ctx = ctx(&config, &token);
         let reason = match runner.route_to_client(&ctx, endpoint).await {
+            // The others are heph's own.
+            ClientRoute::Unreachable { reason } if route == "panics" => {
+                Some(without_guest("runs_elsewhere", &reason))
+            }
             ClientRoute::Unreachable { reason } => Some(reason),
             _ => None,
         };

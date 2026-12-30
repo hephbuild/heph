@@ -1,31 +1,13 @@
 //! A plugin library for `protocol_library`, with a component of every kind.
 
 mod every;
+mod lacks;
 
 use every::{DRIVERS, Makes, NOTE, every};
 use plugin_sdk::{CreateCx, Plugin, PluginDef};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 
-plugin_sdk::export!(PluginDef::new(build).says(|hello| {
-    let lacks = LACKS.lock().unwrap_or_else(PoisonError::into_inner);
-    hello.provides.retain(|name| *name != *lacks);
-}));
-
-/// The feature that the plugin leaves out of its hello, as one does that was built without it. A test
-/// has a copy of the library, and so a `LACKS`, of its own.
-static LACKS: Mutex<String> = Mutex::new(String::new());
-
-/// The plugins that heph starts from now on lack `feature`. Nothing: they have all.
-///
-/// # Safety
-/// `feature` is `len` bytes of UTF-8.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn every_kind_lacks(feature: *const u8, len: usize) {
-    // SAFETY: the caller's promise.
-    let feature = unsafe { std::slice::from_raw_parts(feature, len) };
-    let feature = String::from_utf8_lossy(feature).into_owned();
-    *LACKS.lock().unwrap_or_else(PoisonError::into_inner) = feature;
-}
+plugin_sdk::export!(PluginDef::new(build).says(|hello| lacks::left_out_of(&mut hello.provides)));
 
 fn build(cx: CreateCx) -> anyhow::Result<Plugin> {
     let note = futures::executor::block_on(cx.assets.asset(NOTE))?;

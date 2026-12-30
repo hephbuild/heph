@@ -1,8 +1,9 @@
 //! Loading a plugin out of its library.
 
 use crate::assets::{self, HostAssets};
-use crate::call::{Caller, never_stopped, wait_for};
+use crate::call::{Caller, STILL_STARTING, Starting, never_stopped};
 use crate::components::function::Functions;
+use crate::components::host::{self, RemoteHost};
 use crate::components::provider::RemoteProvider;
 use crate::components::{backend, driver, function, hook, presenter, runner, source};
 pub use crate::config::Load;
@@ -11,7 +12,7 @@ use crate::errors::HephProtocol;
 pub use crate::hold::ProcessHold;
 use crate::hold::Processes;
 use crate::kinds;
-pub use crate::kinds::why_off;
+pub use crate::kinds::{why_off, why_off_on};
 use crate::logs::{self, EventField};
 use anyhow::{Context as _, ensure};
 use hdriver_support::driver_managed::ManagedDriver;
@@ -25,10 +26,10 @@ use hplugin::hook::Hook;
 use hproc::process_supervisor;
 use pb::LogLevel;
 use pb::component::Kind;
-use plugin_abi::agree::{Connection, Hello, OffReason, Offer, PluginId, Refused, Switches};
+use plugin_abi::agree::{Connection, Hello, OffReason, Offer, Over, PluginId, Refused, Switches};
 use plugin_abi::convert::diag::errors::failed_call;
 use plugin_abi::feature::{Feature, Side};
-use plugin_abi::link::{ConnectError, Connected, ErrorEncoder, Link, Object};
+use plugin_abi::link::{ConnectError, ErrorEncoder, Link, Object};
 use plugin_abi::op::ReplyIn;
 use plugin_abi::protocol::ops::{self, heph, plugin};
 use plugin_abi::protocol::{Requires, features, heph_hello, pb};
@@ -133,6 +134,8 @@ pub struct Loaded {
     pub credentials: PluginCredentialDecl,
     pub sources: Vec<Arc<dyn CredentialSource>>,
     pub cache_backends: Vec<Arc<dyn CacheBackendFactory>>,
+    /// Each runs other plugins.
+    pub hosts: Vec<RemoteHost>,
     /// The kinds that are off on this connection, and why: for the error when somebody names a
     /// component of one ([`why_off`]). The plugin may have had some and left them out.
     pub off: Vec<(&'static Feature, OffReason)>,
@@ -180,36 +183,17 @@ impl Object for Nobody {}
 pub fn required(path: &Path) -> anyhow::Result<Requires> {
     process_supervisor::ensure_started().context("starting the process supervisor for a plugin")?;
     let library = plugin_link_native::load(path)?;
-    let connect = |hello: &[u8], root, error| library.connect(hello, root, error);
-    required_over(&path.display().to_string(), library.link(), connect)
-}
-
-/// For tests: [`required`] of the plugin `P`, which is linked into this process.
-#[cfg(feature = "test-support")]
-pub fn linked_required<P: plugin_abi::link::Plugin>() -> anyhow::Result<Requires> {
-    process_supervisor::ensure_started().context("starting the process supervisor for a plugin")?;
-    plugin_abi::link::set_one_copy();
-    let entry = plugin_abi::capi::Entry::of::<P>();
-    let connect = |hello: &[u8], root, error| entry.connect(hello, root, error);
-    required_over("the plugin", entry.link(), connect)
-}
-
-/// What the plugin that `connect` reaches over `link` requires. `of` is what errors call it.
-fn required_over(
-    of: &str,
-    link: Link,
-    connect: impl FnOnce(&[u8], Arc<dyn Object>, ErrorEncoder) -> Result<Connected, ConnectError>,
-) -> anyhow::Result<Requires> {
+    let of = path.display();
     let full = heph_hello(concat!("heph ", env!("CARGO_PKG_VERSION")))?;
     let offer = Offer {
         full: &full,
         features: features::ALL,
         switches: &Switches::default(),
-        over: HephProtocol::over(link),
+        over: HephProtocol::over(library.link()),
     };
     let ours = offer.hello().encode();
     let error = session::encode_error::<HephProtocol>;
-    let said = match connect(&ours, Arc::new(Nobody), error) {
+    let said = match library.connect(&ours, Arc::new(Nobody), error) {
         Ok(connected) => Hello::decode(&connected.hello),
         // A plugin that wants another heph says who it is all the same.
         Err(ConnectError::Refused { hello }) => Hello::decode(&hello),
@@ -248,7 +232,18 @@ pub fn load_declared(
     };
     let library = opened(path, &id, declared)?;
     let connect = |hello: &[u8], root, error| library.connect(hello, root, error);
-    over(&id, library.link(), connect, load, declared, runtime)
+    let starting = starting(load, &runtime);
+    let way = Way::link(library.link(), &starting);
+    over(&id, way, connect, load, declared, runtime)
+}
+
+fn starting(load: &Load, runtime: &Handle) -> Starting {
+    Starting {
+        plugin: load.name.clone(),
+        host: None,
+        after: STILL_STARTING,
+        on: runtime.clone(),
+    }
 }
 
 /// For tests: [`load`] of the plugin `P`, which is linked into this process.
@@ -267,24 +262,45 @@ pub fn linked<P: plugin_abi::link::Plugin>(load: &Load, runtime: Handle) -> anyh
     plugin_abi::link::set_one_copy();
     let entry = plugin_abi::capi::Entry::of::<P>();
     let connect = |hello: &[u8], root, error| entry.connect(hello, root, error);
-    over(&id(load), entry.link(), connect, load, None, runtime)
+    let starting = starting(load, &runtime);
+    let way = Way::link(entry.link(), &starting);
+    over(&id(load), way, connect, load, None, runtime)
 }
 
 /// Of a plugin that is in no library.
-fn id(load: &Load) -> PluginId {
+pub(crate) fn id(load: &Load) -> PluginId {
     PluginId {
         name: load.name.clone(),
         version: load.version.clone(),
         manifest: load.manifest.clone(),
         library: None,
+        host: None,
     }
 }
 
-/// The plugin that `connect` reaches over `link`, once it runs.
-fn over(
+/// How heph reaches a plugin.
+pub(crate) struct Way<'a> {
+    pub(crate) over: Over<'a>,
+    /// Of a guest: what keeps its host's processes.
+    pub(crate) hold: Option<ProcessHold>,
+    pub(crate) starting: &'a Starting,
+}
+
+impl<'a> Way<'a> {
+    fn link(link: Link, starting: &'a Starting) -> Self {
+        Self {
+            over: HephProtocol::over(link),
+            hold: None,
+            starting,
+        }
+    }
+}
+
+/// The plugin that `connect` reaches by `way`, once it runs.
+pub(crate) fn over<C: Into<session::Connected>, E: Into<session::OpenError>>(
     id: &PluginId,
-    link: Link,
-    connect: impl FnOnce(&[u8], Arc<dyn Object>, ErrorEncoder) -> Result<Connected, ConnectError>,
+    way: Way<'_>,
+    connect: impl FnOnce(&[u8], Arc<dyn Object>, ErrorEncoder) -> Result<C, E>,
     load: &Load,
     declared: Option<&Requires>,
     runtime: Handle,
@@ -295,12 +311,12 @@ fn over(
         full: &hello,
         features: features::ALL,
         switches: &load.switches,
-        over: HephProtocol::over(link),
+        over: way.over,
     };
     let config = load.to_pb(logs::plugin_log_filter());
     let config = config.with_context(|| format!("the settings of the plugin `{name}`"))?;
     let processes = Arc::new(Processes::default());
-    let hold = ProcessHold::on(processes.clone());
+    let hold = ProcessHold::on(processes.clone(), way.hold);
     let root = Arc::new(Root {
         plugin: name.to_owned(),
         processes,
@@ -316,11 +332,13 @@ fn over(
     let limits = Limits::default();
     let mut said = Vec::new();
     let connect = |hello: &[u8], root: Arc<dyn Object>, error: ErrorEncoder| {
-        let connected = connect(hello, root, error)?;
+        let connected: session::Connected = connect(hello, root, error).map_err(Into::into)?.into();
         said = connected.hello.to_vec();
         Ok(connected)
     };
-    let shaken = session::connect::<HephProtocol>(id, &offer, &limits, route, connect)?;
+    let shaken = session::connect::<HephProtocol, _, session::OpenError>(
+        id, &offer, &limits, route, connect,
+    )?;
     let plugin = Hello::decode(&said).map_err(|why| id.broken(&why.to_string()))?;
     if let Some(declared) = declared {
         declared.check_library(id, &plugin)?;
@@ -334,12 +352,12 @@ fn over(
     let wrong = |why| wrong(id, why);
     let answered = |reply| Ok(answered(id, &agreement, reply).map_err(wrong)?);
     let created = shaken.create::<plugin::op::Create, _>(request, answered);
-    let (open, answer) = wait_for(created).map_err(|why| {
+    let (open, answer) = way.starting.wait_for(created).map_err(|why| {
         if why.is::<Refused>() {
             return why;
         }
         let why = failed_call(never_stopped(why), Stage::Config, name, None);
-        why.context(format!("starting the plugin {name:?}"))
+        why.context(NotCreated(name.to_owned()))
     })?;
     let caller = Caller {
         plugin: name.into(),
@@ -348,12 +366,23 @@ fn over(
         runtime,
     };
     let not_implemented = connection::not_implemented(&agreement, &answer.implements);
-    let connection = PluginConnection::new(&hello, &plugin, &agreement, not_implemented);
-    let loaded = loaded(answer, &caller, hold).map_err(wrong)?;
+    let on = id.host.clone();
+    let connection = PluginConnection::new(&hello, &plugin, &agreement, not_implemented, on);
+    let loaded = loaded(answer, &caller, hold, &load.switches).map_err(wrong)?;
     Ok(Loaded {
         connection: Some(connection),
         ..loaded
     })
+}
+
+/// What stands before the error with which the plugin was not created.
+#[derive(Debug)]
+pub(crate) struct NotCreated(pub(crate) String);
+
+impl std::fmt::Display for NotCreated {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "starting the plugin {:?}", self.0)
+    }
 }
 
 /// The refusal for `why`, which is what is wrong with a component of the plugin.
@@ -420,7 +449,8 @@ impl Names<'_> {
     /// Refuses what users could not reach, or not tell from another, and a second provider. An empty
     /// `name` is none.
     fn add(&mut self, kind: &'static str, name: &str) -> anyhow::Result<()> {
-        ensure!(kind != FUNCTION || !name.is_empty(), "a {kind} has no name");
+        let nameless = name.is_empty() && [FUNCTION, HOST].contains(&kind);
+        ensure!(!nameless, "a {kind} has no name");
         ensure!(
             name.is_empty() || is_valid_name_segment(name),
             "the name of the {kind} {name:?} is not {NAME_RULE}"
@@ -440,8 +470,9 @@ impl Names<'_> {
     }
 }
 
-/// The one kind whose components always have a name.
+/// The two kinds whose components always have a name.
 const FUNCTION: &str = "function";
+const HOST: &str = "host";
 /// The one kind of which a plugin has at most one component.
 const PROVIDER: &str = "provider";
 
@@ -466,6 +497,7 @@ fn known(kind: &Kind) -> Known {
             ("credential source", feature, &ops::source::ABILITIES)
         }
         Kind::Backend(_) => ("cache backend", &f::CACHE_BACKEND, &ops::backend::ABILITIES),
+        Kind::Host(_) => (HOST, &f::HOST, &ops::host::ABILITIES),
     }
 }
 
@@ -480,7 +512,12 @@ pub(crate) struct Created {
     pub(crate) caller: Caller,
 }
 
-fn loaded(answer: Answer, caller: &Caller, hold: ProcessHold) -> anyhow::Result<Loaded> {
+fn loaded(
+    answer: Answer,
+    caller: &Caller,
+    hold: ProcessHold,
+    switches: &Switches,
+) -> anyhow::Result<Loaded> {
     let mut loaded = Loaded {
         off: answer.off,
         hold,
@@ -513,6 +550,10 @@ fn loaded(answer: Answer, caller: &Caller, hold: ProcessHold) -> anyhow::Result<
             Kind::Presenter(decl) => loaded.presenters.push(presenter::remote(created, *decl)?),
             Kind::Source(decl) => loaded.sources.push(source::remote(created, *decl)?),
             Kind::Backend(decl) => loaded.cache_backends.push(backend::remote(created, *decl)?),
+            Kind::Host(decl) => {
+                let host = host::remote(created, *decl, &loaded.hold, switches.clone())?;
+                loaded.hosts.push(host);
+            }
         }
     }
     Ok(loaded)
@@ -563,7 +604,7 @@ mod tests {
     }
 
     /// One of each kind.
-    fn kinds() -> [Kind; 8] {
+    fn kinds() -> [Kind; 9] {
         [
             pb::ProviderDecl::default().into(),
             pb::DriverDecl::default().into(),
@@ -573,6 +614,7 @@ mod tests {
             pb::PresenterDecl::default().into(),
             pb::SourceDecl::default().into(),
             pb::BackendDecl::default().into(),
+            pb::HostDecl::default().into(),
         ]
     }
 

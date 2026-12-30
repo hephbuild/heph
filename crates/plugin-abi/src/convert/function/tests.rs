@@ -125,22 +125,6 @@ fn a_function_crosses() {
     }
 }
 
-/// The names of a signature live as long as the process, so a plugin that is
-/// loaded again must not add to them.
-#[test]
-fn a_name_is_kept_once() {
-    let read = || {
-        let m = fn_signature_to_pb(&signature()).expect("out");
-        fn_signature_from_pb(m).expect("back")
-    };
-    let (one, other) = (read(), read());
-    let names = |s: &FnSignature| {
-        let all = s.positional.iter().chain(&s.named).chain(&s.variadic);
-        all.map(|p| p.name.as_ptr()).collect::<Vec<_>>()
-    };
-    assert_eq!(names(&one), names(&other));
-}
-
 #[test]
 fn a_signature_that_breaks_a_rule_is_refused() {
     let changed = |f: fn(&mut FnSignature)| {

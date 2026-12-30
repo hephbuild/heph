@@ -45,7 +45,7 @@ fn plugin(max: u32) -> Hello {
 }
 
 /// A pipe, that carries no `link` feature.
-fn pipe() -> Over {
+fn pipe() -> Over<'static> {
     Over::new(Link::Pipe, |_, _| false)
 }
 
@@ -200,6 +200,147 @@ fn the_link_or_a_switch() {
     let switch = OffReason::Switch(Switch::Without);
     let expected = [(Heph, "assets", Host), (Heph, "path", switch)];
     assert_eq!(off(&connection), expected);
+}
+
+/// All that a host can carry.
+const CARRIED: [&str; 5] = ["path", "assets", "fd", "big", "bigger"];
+
+/// What heph at 3 makes of `guest` on a host that lists `carries` and has the connection `own` with
+/// heph. The guest agrees, on its own.
+fn behind(
+    own: &Connection,
+    carries: &[&str],
+    switches: &Switches,
+    guest: &Hello,
+) -> Result<Connection, Box<NoConnection>> {
+    hosted(&heph(3), own, carries, switches, guest)
+}
+
+fn hosted(
+    full: &Hello,
+    own: &Connection,
+    carries: &[&str],
+    switches: &Switches,
+    guest: &Hello,
+) -> Result<Connection, Box<NoConnection>> {
+    let carries = names(carries).into_iter().collect();
+    let over = Over::host(crate::agree::Host {
+        name: "wasm.module",
+        carries: &carries,
+        own,
+    });
+    settled(over, full, switches, guest)
+}
+
+/// The same with a host that has everything itself.
+fn carried(carries: &[&str]) -> Connection {
+    let none = Switches::default();
+    behind(&direct(&none, &plugin(3)), carries, &none, &plugin(3)).expect("connect")
+}
+
+#[test]
+fn a_host_that_carries_everything_changes_nothing() {
+    let through = carried(&CARRIED);
+    assert_eq!(through, direct(&Switches::default(), &plugin(3)));
+    assert_eq!(off(&through), []);
+}
+
+/// heph's own are not in the hello, the guest's stay agreed on. What works over any link is not the
+/// host's to stop, and neither is a kind.
+#[test]
+fn what_a_host_does_not_list_is_off() {
+    let through = carried(&["path", "bigger"]);
+    let lacks = [
+        (Heph, "assets", Host),
+        (Heph, "big", Host),
+        (Plugin, "fd", Host),
+    ];
+    assert_eq!(off(&through), lacks);
+    let nothing = carried(&[]);
+    for feature in TABLE {
+        let (side, name) = (feature.side, feature.name);
+        let lacked = CARRIED.contains(&name);
+        assert_eq!(nothing.usable(side, name), !lacked, "{name}");
+        let agreed = !lacked || side == Plugin;
+        assert_eq!(nothing.agreed().is_on(side, name), agreed, "{name}");
+    }
+}
+
+/// A list may name what no feature is, or what is no business of a host's.
+#[test]
+fn other_names_in_the_list_say_nothing() {
+    let odd = [
+        "read",
+        "layout",
+        "hook",
+        "from.the_future",
+        "Not a name",
+        "",
+    ];
+    assert_eq!(carried(&odd), carried(&[]));
+}
+
+/// What does not get to the host does not get to its guest, whatever the host promises.
+#[test]
+fn a_listed_feature_has_to_be_on_for_the_host_too() {
+    let none = Switches::default();
+    // A host from before a `link` feature and the raised limits.
+    let own = direct(&none, &plugin(1));
+    let through = behind(&own, &CARRIED, &none, &plugin(3)).expect("connect");
+    assert_eq!(through.agreed().number(), 3);
+    let lacks = [
+        (Heph, "big", Host),
+        (Plugin, "bigger", Host),
+        (Plugin, "fd", Host),
+    ];
+    assert_eq!(off(&through), lacks);
+    // A host on a host.
+    let outer = carried(&["path", "big"]);
+    let inner = behind(&outer, &CARRIED, &none, &plugin(3)).expect("connect");
+    let lacks = [
+        (Heph, "assets", Host),
+        (Plugin, "bigger", Host),
+        (Plugin, "fd", Host),
+    ];
+    assert_eq!(off(&inner), lacks);
+}
+
+/// A variable is named where the host carries what it took from both.
+#[test]
+fn the_host_or_a_switch() {
+    let without = switches(None, Some("path,assets"));
+    let own = direct(&without, &plugin(3));
+    let carries = ["path", "fd", "big", "bigger"];
+    let through = behind(&own, &carries, &without, &plugin(3)).expect("connect");
+    let switch = OffReason::Switch(Switch::Without);
+    let expected = [(Heph, "assets", Host), (Heph, "path", switch)];
+    assert_eq!(off(&through), expected);
+}
+
+/// Of either side, and the refusal knows the host.
+#[test]
+fn a_need_the_host_does_not_carry_is_unmet() {
+    let none = Switches::default();
+    let own = direct(&none, &plugin(3));
+    let needy = Hello {
+        needs: names(&["read", "assets"]),
+        ..plugin(3)
+    };
+    behind(&own, &["assets"], &none, &needy).expect("connect");
+    let of_guest = behind(&own, &["path"], &none, &needy).expect_err("refused");
+    let full = Hello {
+        needs: names(&["sign_in", "fd"]),
+        ..heph(3)
+    };
+    hosted(&full, &own, &["fd"], &none, &plugin(3)).expect("connect");
+    let of_heph = hosted(&full, &own, &[], &none, &plugin(3)).expect_err("refused");
+    for (refused, side, name) in [(of_guest, Heph, "assets"), (of_heph, Plugin, "fd")] {
+        assert_eq!(
+            refused.reasons,
+            Off::from([((side, name.to_owned()), Host)])
+        );
+        assert_eq!(refused.host.as_deref(), Some("wasm.module"));
+    }
 }
 
 /// The other reasons are told over any link.

@@ -20,8 +20,8 @@ complete pre-release, or why not.
 How it works: publishing is spread over three jobs in `.github/workflows/heph.yml`.
 `prerelease_create` ("Create pre-release") creates the empty pre-release, each
 `build` leg ("Build <os>/<arch>") uploads its own files as soon as it is built,
-and `manifests` (display name **"Plugin manifests"**) uploads the plugin
-manifests and `heph-govet` once every build has succeeded, then marks the
+and `manifests` (display name **"Plugin manifests"**) packs and uploads every
+plugin (the go plugin with its `heph-govet`) once every build has succeeded, then marks the
 release body "complete". The script watches that last job, matching on its
 display name (what the GitHub Actions jobs API returns). It is **skipped** when
 any build leg failed — the pre-release then stays partial — and **fails** when

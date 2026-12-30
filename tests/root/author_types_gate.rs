@@ -43,11 +43,27 @@ const CLOSED: &[(&str, &str)] = &[
 ];
 
 /// What `plugin_sdk` re-exports of other projects, each because a trait that
-/// authors implement has it in a signature, or needs it on its `impl`.
+/// authors implement has it in a signature, or needs it on its `impl`. So has
+/// the author of a relay, behind `unstable-relay`, the link's: those may change.
 const THIRD_PARTY: &[&str] = &[
     "anyhow",
     "async_trait::async_trait",
     "futures::future::BoxFuture",
+    "plugin_abi::link::Cancel",
+    "plugin_abi::link::Failure",
+    "plugin_abi::link::Message",
+    "plugin_abi::link::Object",
+    "plugin_abi::link::Outcome",
+    "plugin_abi::link::Payload",
+    "plugin_abi::link::Peer",
+    "plugin_abi::link::Ref",
+    "plugin_abi::link::Refs",
+    "plugin_abi::link::Refusal",
+    "plugin_abi::link::Remote",
+    "plugin_abi::link::ReplyFuture",
+    "plugin_abi::link::Request",
+    "plugin_abi::link::Start",
+    "plugin_abi::link::Started",
     "serde_json",
 ];
 
@@ -77,6 +93,14 @@ const REQUIRED: &[(&str, &[&str])] = &[
     ),
     ("hexecrunner::registry::ExecRunner", &["name", "prepare"]),
     ("hexecrunner::registry::HostRoute", &["route_to_client"]),
+    (
+        "host_api::adapter::Adapter",
+        &["info", "check_requires", "start"],
+    ),
+    (
+        "host_api::relay::Relay",
+        &["info", "check_requires", "open"],
+    ),
     ("hplugin::cache_backend::BackendContext", &["material"]),
     (
         "hplugin::cache_backend::CacheBackend",
@@ -133,6 +157,7 @@ const CRATES: &[(&str, &str)] = &[
     ("hdriver_support", "crates/driver-support"),
     ("hexecrunner", "crates/execrunner"),
     ("hmodel", "crates/model"),
+    ("host_api", "crates/host-api"),
     ("hplugin", "crates/plugin"),
     ("hproc", "crates/proc"),
     ("plugin_sdk", "crates/plugin-sdk"),

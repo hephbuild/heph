@@ -74,7 +74,7 @@ struct FilesArgs {
 /// The functions of the `relocate` plugin.
 pub fn functions() -> Vec<PluginFnDef> {
     let mut named = spec_params::<FilesArgs>();
-    named.sort_by_key(|p| p.name);
+    named.sort_by(|a, b| a.name.cmp(&b.name));
     vec![PluginFnDef {
         name: "files".to_string(),
         signature: FnSignature {
@@ -472,7 +472,7 @@ mod tests {
         let [files] = functions.as_slice() else {
             panic!("one function");
         };
-        let named: Vec<&str> = files.signature.named.iter().map(|p| p.name).collect();
+        let named: Vec<&str> = files.signature.named.iter().map(|p| &*p.name).collect();
         assert_eq!(
             named,
             [

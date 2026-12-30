@@ -1,5 +1,5 @@
 //! What a user reads when a plugin is refused, and when a target needs what
-//! its plugin, its heph or the link in between lacks.
+//! its plugin, its heph or the link or host in between lacks.
 //!
 //! A [`Refused`] is made by the [`PluginId`] it is about. Its `reason` and
 //! `upgrade` are for `--json`, its message is one line for a human. Whatever
@@ -77,6 +77,8 @@ pub struct Refused {
 pub struct TargetLacks {
     pub plugin: String,
     pub version: Option<String>,
+    /// The full name of the host that it runs on, if it is a guest.
+    pub host: Option<String>,
     pub feature: String,
     pub reason: Reason,
     /// The side whose upgrade helps, if one does.
@@ -106,6 +108,58 @@ pub struct PluginId {
     pub manifest: Option<String>,
     /// The library that was opened.
     pub library: Option<String>,
+    /// Of a guest: the host that runs it. Messages name it instead of the
+    /// manifest and the library.
+    pub host: Option<OnHost>,
+}
+
+/// The host that a guest runs on, as messages name it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OnHost {
+    /// `<plugin>.<name>`.
+    pub host: String,
+    /// The plugin that has it, and its version.
+    pub plugin: String,
+    pub version: Option<String>,
+    /// Whether it answers for its guests itself. Then a guest lacks what the
+    /// host lacks, and only a newer host helps.
+    pub answers: bool,
+}
+
+impl OnHost {
+    /// `on`, if it answers for the guest that runs on it.
+    #[must_use]
+    pub fn answering(on: Option<&Self>) -> Option<&Self> {
+        on.filter(|on| on.answers)
+    }
+
+    /// `host "wasm.module" of plugin "wasm"`
+    #[must_use]
+    pub fn full(&self) -> String {
+        format!(
+            "host {} of plugin {}",
+            quoted(&self.host),
+            quoted(&self.plugin)
+        )
+    }
+
+    /// What helps a guest that its host answers for:
+    /// `a newer release of plugin "wasm"`.
+    #[must_use]
+    pub fn newer(&self) -> String {
+        format!("a newer release of plugin {}", quoted(&self.plugin))
+    }
+}
+
+/// What stands before the error of a host that did not open a guest. As the
+/// context of that error it tells it from every other one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotOpened(String);
+
+impl fmt::Display for NotOpened {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
 }
 
 /// What one use of a plugin needs and does not get.
@@ -180,15 +234,24 @@ impl PluginId {
         }
     }
 
-    /// ` (manifest <src>)`, or nothing.
+    /// ` (manifest <src>)`, or nothing. Of a guest:
+    /// ` (on host "wasm.module" of plugin "wasm" 1.0.0)`.
     fn at_manifest(&self) -> String {
+        if let Some(on) = &self.host {
+            let of = PluginId {
+                name: on.plugin.clone(),
+                version: on.version.clone(),
+                ..Self::default()
+            };
+            return format!(" (on host {} of {})", quoted(&on.host), of.versioned());
+        }
         let manifest = self.manifest.as_deref();
         manifest.map_or_else(String::new, |m| format!(" (manifest {})", place(m)))
     }
 
     /// ` (<path>)`, or what is known instead.
     fn at_library(&self) -> String {
-        let library = self.library.as_deref();
+        let library = self.library.as_deref().filter(|_| self.host.is_none());
         library.map_or_else(|| self.at_manifest(), |l| format!(" ({})", place(l)))
     }
 
@@ -197,8 +260,22 @@ impl PluginId {
         self.versioned() + &self.at_manifest()
     }
 
+    /// The host that answers for the plugin, if one does.
+    fn answered_by(&self) -> Option<&OnHost> {
+        OnHost::answering(self.host.as_ref())
+    }
+
     fn install_newer(&self) -> String {
-        format!("Install a newer release of {}.", quoted(&self.name))
+        match self.answered_by() {
+            Some(on) => format!("Install {}.", on.newer()),
+            None => format!("Install a newer release of {}.", quoted(&self.name)),
+        }
+    }
+
+    /// Who has to be newer where the plugin is too old. It is no upgrade of a
+    /// guest that its host answers for.
+    fn upgrade_plugin(&self) -> Option<Side> {
+        self.answered_by().is_none().then_some(Side::Plugin)
     }
 
     fn upgrade_heph(&self) -> String {
@@ -249,7 +326,7 @@ impl PluginId {
             Refusal::NoNumber(NoNumber::PluginTooOld { speaks, needs }) => Refused {
                 reason: Reason::PluginTooOld,
                 feature: None,
-                upgrade: Some(Side::Plugin),
+                upgrade: self.upgrade_plugin(),
                 message: format!(
                     "{} speaks up to protocol {speaks}; this heph needs {needs} or newer. {}",
                     self.full(),
@@ -359,6 +436,63 @@ impl PluginId {
         }
     }
 
+    /// What goes before the error of `host`, which did not open the plugin.
+    #[must_use]
+    pub fn not_opened(&self, host: &str) -> NotOpened {
+        NotOpened(match &self.host {
+            Some(_) => format!("{}: the host could not start it", self.full()),
+            None => format!(
+                "{} runs on host {}, which did not open it",
+                self.full(),
+                quoted(host)
+            ),
+        })
+    }
+
+    /// Of a guest: how each message about it begins, with its host.
+    #[must_use]
+    pub fn as_guest(&self) -> Option<String> {
+        self.host.as_ref().map(|_| self.full())
+    }
+
+    /// Its host cannot run it, for the reason `why`. Which of the two is too old
+    /// for the other is not known.
+    #[must_use]
+    pub fn unfit(&self, why: &str) -> String {
+        let mut others = quoted(&self.name);
+        if let Some(on) = &self.host {
+            others += &format!(" or of plugin {}", quoted(&on.plugin));
+        }
+        format!(
+            "{}: {}. Use another release of {others}.",
+            self.full(),
+            clause(why)
+        )
+    }
+
+    /// Any other failure of a guest, `why`: whose it is, and what to do.
+    #[must_use]
+    pub fn failed(&self, why: &str) -> String {
+        format!("{}: {}. {}", self.full(), clause(why), self.report())
+    }
+
+    /// The end of a message about a plugin that fails, by its own fault or not.
+    #[must_use]
+    pub fn report(&self) -> String {
+        let name = quoted(&self.name);
+        // heph cannot tell a guest's fault from its host's.
+        let (others, author) = match &self.host {
+            Some(on) => (
+                format!("{name} or of plugin {}", quoted(&on.plugin)),
+                "their authors",
+            ),
+            None => (name, "its author"),
+        };
+        format!(
+            "If its options are right, use another release of {others}, or report this to {author}."
+        )
+    }
+
     /// A broken hello or table, or two sides that agreed on different things.
     /// `what` was wrong.
     #[must_use]
@@ -452,18 +586,30 @@ impl PluginId {
     /// component does not implement.
     #[must_use]
     pub fn target_lacks(&self, addr: &str, lacking: Lacking) -> TargetLacks {
+        let on = self.host.as_ref().map(|_| self.at_manifest());
+        // The text is about a plugin that has its own components.
+        let instead = self
+            .answered_by()
+            .filter(|_| lacking.upgrade == Some(Side::Plugin));
+        let help = instead.map(|on| {
+            let newer = on.newer();
+            format!(" Its host makes its components, so it takes {newer}.")
+        });
         TargetLacks {
             plugin: self.name.clone(),
             version: self.version.clone(),
+            host: self.host.as_ref().map(|on| on.host.clone()),
             message: format!(
-                "{}: {}: {}.",
+                "{}: {}{}: {}.{}",
                 place(addr),
                 self.versioned(),
-                clause(&lacking.text)
+                on.unwrap_or_default(),
+                clause(&lacking.text),
+                help.unwrap_or_default()
             ),
             feature: lacking.feature,
             reason: lacking.reason,
-            upgrade: lacking.upgrade,
+            upgrade: lacking.upgrade.filter(|_| instead.is_none()),
         }
     }
 
@@ -499,12 +645,16 @@ impl PluginId {
             .iter()
             .filter(|((s, _), r)| (*s, **r) == (side, reason));
         let names: Vec<&str> = same.map(|((_, name), _)| name.as_str()).collect();
+        let host = no
+            .host
+            .as_deref()
+            .map(|host| format!("host {}", quoted(host)));
         match side {
             Side::Heph => {
                 let needs = Needs {
                     who: &self.full(),
                     both: &"it and this heph",
-                    link: &"its connection to heph",
+                    link: &host.as_deref().unwrap_or("its connection to heph"),
                 };
                 let lacks = needs.lacks(&names, side, reason);
                 lacks.unwrap_or_else(|| self.heph_lacks(&names, reason))
@@ -513,7 +663,10 @@ impl PluginId {
                 let needs = Needs {
                     who: &"this heph",
                     both: &format!("it and {}", self.versioned()),
-                    link: &format!("the connection of {} to heph", self.bare()),
+                    link: &match host {
+                        Some(host) => format!("{host} of {}", self.bare()),
+                        None => format!("the connection of {} to heph", self.bare()),
+                    },
                 };
                 let lacks = needs.lacks(&names, side, reason);
                 lacks.unwrap_or_else(|| self.plugin_lacks("this heph", &names, reason))
@@ -548,15 +701,23 @@ impl PluginId {
     fn plugin_lacks(&self, who: &str, names: &[&str], reason: OffReason) -> Refused {
         let upgrade = reason.upgrade().filter(|side| *side == Side::Plugin);
         let help = upgrade.map_or_else(|| self.either_release(), |_| self.install_newer());
+        let listed = features(names);
+        let message = match &self.host {
+            // The guest comes first.
+            Some(_) => format!(
+                "{} does not have {listed}, which {who} needs. {help}",
+                self.full()
+            ),
+            None => format!(
+                "{who} needs {listed}, which {} does not have. {help}",
+                self.versioned()
+            ),
+        };
         Refused {
             reason: Reason::PluginLacksFeature,
             feature: first(names),
-            upgrade,
-            message: format!(
-                "{who} needs {}, which {} does not have. {help}",
-                features(names),
-                self.versioned()
-            ),
+            upgrade: upgrade.and_then(|_| self.upgrade_plugin()),
+            message,
         }
     }
 }

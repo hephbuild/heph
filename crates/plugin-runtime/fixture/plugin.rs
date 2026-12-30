@@ -12,6 +12,7 @@ mod declares;
 mod defines;
 mod driver;
 mod enters;
+mod hosts;
 mod makes;
 mod presenter;
 mod run;
@@ -68,6 +69,11 @@ fn build(cx: CreateCx) -> anyhow::Result<Plugin> {
             anyhow::bail!("no such option")
         }
         "panics" => panic!("a panic in create"),
+        "leaves_and_fails" => {
+            let file = cx.options.get("file").and_then(|file| file.as_str());
+            leaves_one(Last(file.context("no file")?.into(), "ended"))?;
+            anyhow::bail!("it has left one")
+        }
         "gives_up" => Err(CancelledError.into()),
         "defines" => Ok(Plugin::new().driver(Arc::new(defines::Defines))),
         "drives" => Ok(Plugin::new().driver(Arc::new(driver::Reads))),
@@ -126,39 +132,46 @@ fn build(cx: CreateCx) -> anyhow::Result<Plugin> {
         "provides_twice" => Ok(Plugin::new()
             .provider(targets(&cx)?)
             .provider(named(&cx, "")?)),
-        _ => {
-            let functions = cx.functions.clone();
-            let function = |name: &str, what| PluginFnDef {
-                name: name.to_owned(),
-                signature: FnSignature {
-                    positional: Vec::new(),
-                    named: Vec::new(),
-                    variadic: Some(Param::required("rest", ParamType::String)),
-                    returns: ParamType::String,
-                },
-                doc: String::new(),
-                func: Arc::new(Function(what, functions.clone())),
-            };
-            Ok(Plugin::new()
-                .provider(targets(&cx)?)
-                .function(function("relays", What::Relays))
-                .function(function("fails", What::Fails))
-                .function(function("panics", What::Panics))
-                .function(function("waits", What::Waits))
-                .function(function("gives_up", What::GivesUp))
-                .function(PluginFnDef {
-                    name: "echoes".to_owned(),
-                    signature: FnSignature {
-                        positional: vec![Param::required("number", ParamType::Int)],
-                        named: Vec::new(),
-                        variadic: None,
-                        returns: ParamType::Int,
-                    },
-                    doc: String::new(),
-                    func: Arc::new(Function(What::Echoes, functions.clone())),
-                }))
-        }
+        "hosts" => Ok(with_functions(&cx)?.adapter(Arc::new(hosts::Here))),
+        _ => with_functions(&cx),
     }
+}
+
+fn with_functions(cx: &CreateCx) -> anyhow::Result<Plugin> {
+    let plugin = Plugin::new().provider(targets(cx)?);
+    let functions = functions(&cx.functions).into_iter();
+    Ok(functions.fold(plugin, Plugin::function))
+}
+
+fn functions(functions: &Arc<dyn FunctionCaller>) -> Vec<PluginFnDef> {
+    let function = |name: &str, what| PluginFnDef {
+        name: name.to_owned(),
+        signature: FnSignature {
+            positional: Vec::new(),
+            named: Vec::new(),
+            variadic: Some(Param::required("rest", ParamType::String)),
+            returns: ParamType::String,
+        },
+        doc: String::new(),
+        func: Arc::new(Function(what, functions.clone())),
+    };
+    let echoes = PluginFnDef {
+        signature: FnSignature {
+            positional: vec![Param::required("number", ParamType::Int)],
+            named: Vec::new(),
+            variadic: None,
+            returns: ParamType::Int,
+        },
+        ..function("echoes", What::Echoes)
+    };
+    vec![
+        function("relays", What::Relays),
+        function("fails", What::Fails),
+        function("panics", What::Panics),
+        function("waits", What::Waits),
+        function("gives_up", What::GivesUp),
+        echoes,
+    ]
 }
 
 /// What a function does.
@@ -273,7 +286,7 @@ fn named(cx: &CreateCx, name: &'static str) -> anyhow::Result<Arc<Targets>> {
             .and_then(|file| Some(file.as_str()?.to_owned())),
         lasts: Mutex::default(),
         kept: Mutex::default(),
-        assets: cx.assets.clone(),
+        assets: Some(cx.assets.clone()),
     }))
 }
 
@@ -437,6 +450,32 @@ fn heard<T: std::fmt::Debug>(asked: impl Future<Output = anyhow::Result<T>>) -> 
     }
 }
 
+/// Starts a process that ends, and reports it.
+fn runs_one() -> anyhow::Result<i32> {
+    let mut child = Command::new("/bin/sleep").arg("0").spawn()?;
+    let pid = i32::try_from(child.id())?;
+    tracker().track(pid)?;
+    child.wait()?;
+    tracker().untrack(pid)?;
+    Ok(pid)
+}
+
+/// Starts one that does not end by itself, and drops `last` once it has ended.
+fn leaves_one(last: Last) -> anyhow::Result<i32> {
+    let mut child = Command::new("/bin/sleep")
+        .arg("1000")
+        .process_group(0)
+        .spawn()?;
+    let pid = i32::try_from(child.id())?;
+    tracker().track(pid)?;
+    std::thread::spawn(move || {
+        let _last = last;
+        child.wait()?;
+        tracker().untrack(pid)
+    });
+    Ok(pid)
+}
+
 struct Targets {
     name: &'static str,
     built_from: String,
@@ -445,10 +484,26 @@ struct Targets {
     lasts: Mutex<Vec<Last>>,
     /// What the call that was told to keep it had to ask heph with.
     kept: Mutex<Option<Arc<dyn ProviderExecutor>>>,
-    assets: Assets,
+    /// A guest has none.
+    assets: Option<Assets>,
 }
 
 impl Targets {
+    fn of_a_guest() -> Self {
+        Self {
+            name: "targets",
+            built_from: String::new(),
+            runs: None,
+            lasts: Mutex::default(),
+            kept: Mutex::default(),
+            assets: None,
+        }
+    }
+
+    fn assets(&self) -> anyhow::Result<&Assets> {
+        self.assets.as_ref().context("a guest reads no assets")
+    }
+
     /// By the target's name.
     async fn found(
         &self,
@@ -555,6 +610,11 @@ impl Targets {
                 log::debug!(target: "prefix::long::by_log", "goes");
                 Ok(Some("logs".to_owned()))
             }
+            // Logs the text of its arg.
+            "says" => {
+                tracing::info!("{}", arg("of")?);
+                Ok(Some("said".to_owned()))
+            }
             "says_one_line" => {
                 tracing::info!(target: "one_line", n = 1, "a line");
                 Ok(Some("one".to_owned()))
@@ -563,20 +623,7 @@ impl Targets {
             // does so from a thread of its own, where nothing says which call it works for.
             leaves @ ("leaves" | "leaves_from_a_thread") => {
                 let last = Last(file()?, "ended");
-                let start = move || {
-                    let mut child = Command::new("/bin/sleep")
-                        .arg("1000")
-                        .process_group(0)
-                        .spawn()?;
-                    let pid = i32::try_from(child.id())?;
-                    tracker().track(pid)?;
-                    std::thread::spawn(move || {
-                        let _last = last;
-                        child.wait()?;
-                        tracker().untrack(pid)
-                    });
-                    anyhow::Ok(pid)
-                };
+                let start = move || leaves_one(last);
                 let pid = if leaves == "leaves" {
                     start()?
                 } else {
@@ -586,14 +633,7 @@ impl Targets {
                 Ok(Some(pid.to_string()))
             }
             // Starts one that ends.
-            "runs" => {
-                let mut child = Command::new("/bin/sleep").arg("0").spawn()?;
-                let pid = i32::try_from(child.id())?;
-                tracker().track(pid)?;
-                child.wait()?;
-                tracker().untrack(pid)?;
-                Ok(Some(pid.to_string()))
-            }
+            "runs" => Ok(Some(runs_one()?.to_string())),
             // Names a process that it did not start.
             "names" => {
                 tracker().track(arg("pid")?.parse()?)?;
@@ -723,12 +763,12 @@ impl Targets {
                 std::future::pending().await
             }
             "asset" => {
-                let read = self.assets.asset_cancellable(arg("of")?, token).await;
+                let read = self.assets()?.asset_cancellable(arg("of")?, token).await;
                 Ok(Some(shown(&read?)?))
             }
             // Asks until heph drops the call.
             "asset_let_go" => {
-                let read = self.assets.asset(arg("of")?).await;
+                let read = self.assets()?.asset(arg("of")?).await;
                 Ok(Some(shown(&read?)?))
             }
             "plugin_file" => Ok(Some(plugin_sdk::plugin_file("tool")?.to_string())),

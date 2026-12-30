@@ -1,6 +1,6 @@
 //! A plugin's assets, as the host answers `ctx.asset` for them.
 
-pub(crate) use protocol::answer;
+pub(crate) use protocol::{answer, read};
 
 mod protocol {
     use super::{HostAssetFile, HostAssetTree, HostAssets};
@@ -12,6 +12,7 @@ mod protocol {
     use plugin_abi::convert::asset::{Asset, Entry, Facts, asset_request_from_pb, asset_to_pb};
     use plugin_abi::protocol::pb;
     use plugin_abi::session::Cx;
+    use plugin_abi::session::cancel::Reason;
     use std::panic::AssertUnwindSafe;
     use std::sync::Arc;
     use tokio::runtime::Handle;
@@ -27,23 +28,39 @@ mod protocol {
         cx: &Cx,
     ) -> anyhow::Result<pb::AssetReply> {
         let name = asset_request_from_pb(request)?;
+        read_until(assets, on, &name, cx.cancelled()).await
+    }
+
+    /// Reads the asset `name` out of `assets` for a guest, whose host gets it with the guest.
+    pub(crate) async fn read(
+        assets: Option<&Arc<dyn HostAssets>>,
+        on: &Handle,
+        name: &str,
+    ) -> anyhow::Result<pb::AssetReply> {
+        read_until(assets, on, name, std::future::pending()).await
+    }
+
+    async fn read_until(
+        assets: Option<&Arc<dyn HostAssets>>,
+        on: &Handle,
+        name: &str,
+        cancelled: impl Future<Output = Reason> + Send + 'static,
+    ) -> anyhow::Result<pb::AssetReply> {
         let assets = assets.cloned().with_context(|| {
             format!(
                 "reading asset {name:?}: this plugin was not loaded from a manifest, so it ships \
                  no files"
             )
         })?;
-        let cancelled = cx.cancelled();
+        let name = name.to_owned();
         let read = async move {
             let tree = AssertUnwindSafe(async { assets.asset(&name).await }).catch_unwind();
-            let tree = match select(Box::pin(tree), cancelled).await {
+            let tree = match select(Box::pin(tree), Box::pin(cancelled)).await {
                 Either::Left((tree, _)) => tree,
                 Either::Right(_) => return Err(CancelledError.into()),
             };
             let tree = tree.unwrap_or_else(|panic| {
-                let text = panic.downcast_ref::<String>().map(String::as_str);
-                let text = text.or_else(|| panic.downcast_ref::<&str>().copied());
-                let text = text.unwrap_or("a panic without a text");
+                let text = hcore::panics::panic_text(&*panic);
                 bail!("reading asset {name:?} panicked in the host: {text}")
             })?;
             asset_to_pb(asset(&name, tree)?).with_context(|| format!("reading asset {name:?}"))

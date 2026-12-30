@@ -3,6 +3,7 @@
 //! and pins it in `.hephconfig` with its checksum, in the place of a release
 //! of the same plugin that this heph refuses, or of one with no checksum.
 
+use std::collections::BTreeSet;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -13,14 +14,15 @@ use crate::commands::GlobalOptions;
 use crate::commands::bootstrap;
 use crate::commands::tool::replace_file;
 use crate::engine::config_yaml::{self, ConfigYaml, Options, PluginIdentifier, PluginSpec};
-use crate::engine::plugin_manifest::{ManifestBase, skipped_entry_text};
-use crate::engine::{Engine, MissingBackend, RefusedPlugin, plugin_remote};
+use crate::engine::plugin_host::{ComponentKind, MissingHost, provider_of};
+use crate::engine::plugin_manifest::{Manifest, ManifestBase, skipped_entry_text};
+use crate::engine::{Engine, MissingBackend, RefusedPlugin, plugin_pack, plugin_remote};
 use crate::tui::LogSink;
 use crate::tui::session::SessionSlot;
 
 #[derive(clap::Args, Clone)]
 pub struct Args {
-    /// The published manifest's url, `<plugin>-plugin.json`
+    /// The published manifest's url, `plugin-<plugin>.json`
     #[arg(value_name = "MANIFEST_URL")]
     pub url: String,
 }
@@ -33,6 +35,11 @@ pub struct Added {
     /// Each host the plugin's entries run on, sorted by name, with the
     /// `entries` kinds it runs.
     pub hosts: Vec<(String, Vec<&'static str>)>,
+    /// What it says it is, on one line.
+    pub description: Option<String>,
+    /// The plugins whose hosts run it, and those that these run on, each as
+    /// `<name> <version> (<manifest>)`. They see all that it gets.
+    pub run_by: Vec<String>,
     /// The `entries` keys this heph does not know and skips, sorted.
     pub skipped_entries: Vec<String>,
     /// The url as messages show it: no userinfo, no query.
@@ -72,6 +79,9 @@ pub const TRUST: &str = "installing a plugin trusts its author with code executi
 /// `url:` entry it has is replaced instead, in every config file in use.
 /// Fetches no asset; writes nothing unless every check passes.
 pub async fn add(engine: &Engine, root: &Path, url: &str) -> anyhow::Result<Added> {
+    if !["https://", "http://"].iter().any(|s| url.starts_with(s)) {
+        anyhow::bail!(no_url(root, url));
+    }
     let fetched = plugin_remote::fetch_manifest(url).await?;
     let m = &fetched.manifest;
     let profiles = config_yaml::profiles_from_env();
@@ -90,6 +100,10 @@ pub async fn add(engine: &Engine, root: &Path, url: &str) -> anyhow::Result<Adde
         );
     }
     plugin_remote::check_installable(engine, m, &ManifestBase::Url(url.to_owned()))
+        .map_err(|why| match why.downcast_ref::<MissingHost>() {
+            Some(missing) => anyhow::anyhow!(missing.to_install()),
+            None => why,
+        })
         .with_context(|| format!("checking plugin {} {}", m.name, m.version))?;
     let files = config_yaml::layer_files(root, &profiles);
     let configs = if old.is_empty() {
@@ -113,6 +127,8 @@ pub async fn add(engine: &Engine, root: &Path, url: &str) -> anyhow::Result<Adde
                 (h.host.name.clone(), kinds)
             })
             .collect(),
+        description: m.shown_description(),
+        run_by: run_by(engine, m),
         skipped_entries: m.skipped_entries.clone(),
         url: hcore::redact::redact_url(url).into_owned(),
         checksum: fetched.checksum,
@@ -121,6 +137,51 @@ pub async fn add(engine: &Engine, root: &Path, url: &str) -> anyhow::Result<Adde
         left,
         without_checksum,
     })
+}
+
+/// What to do with `given`, which is no url: most likely the path of a manifest
+/// or of a plugin's directory.
+fn no_url(root: &Path, given: &str) -> String {
+    let path = given.strip_prefix("file://").unwrap_or(given);
+    let found = plugin_pack::find_manifest(Path::new(path)).ok();
+    let found = found.and_then(|manifest| manifest.canonicalize().ok());
+    let entry = found.map_or_else(
+        || "<the manifest's path>".to_owned(),
+        |manifest| {
+            // The entry's path is relative to the workspace.
+            let root = root.canonicalize().unwrap_or_default();
+            let manifest = manifest.strip_prefix(&root).unwrap_or(&manifest);
+            yaml_text(&manifest.to_string_lossy())
+        },
+    );
+    format!(
+        "{:?} is not an http(s) url, and `heph tool plugin add` takes the url of a published \
+         manifest. A manifest on this machine is a `path:` entry; add it to `plugins:` in {} \
+         yourself:\n  - path: {entry}",
+        hcore::redact::redact_url(path),
+        config_yaml::config_file_name_at(root)
+    )
+}
+
+/// [`Added::run_by`] of the plugin of `m`. A host of heph's own is not one.
+fn run_by(engine: &Engine, m: &Manifest) -> Vec<String> {
+    let hosts = m.hosts();
+    let mut next: Vec<String> = (hosts.iter())
+        .map(|h| provider_of(&h.host.name).to_owned())
+        .collect();
+    let (mut seen, mut shown) = (BTreeSet::new(), Vec::new());
+    while let Some(plugin) = next.pop() {
+        let Some(info) = engine.manifest_plugin_info(&plugin) else {
+            continue;
+        };
+        if !seen.insert(plugin.clone()) {
+            continue;
+        }
+        next.extend(info.hosts.into_iter().filter_map(|h| h.plugin));
+        let version = info.version.escape_debug();
+        shown.push(format!("{plugin} {version} ({})", info.manifest));
+    }
+    shown
 }
 
 /// The urls of the entries for the plugin `name`, released at `url`, that have
@@ -221,8 +282,19 @@ fn still_to_do(
 /// heph skips, the trust statement, and the entry written.
 pub fn render_text(a: &Added) -> Vec<String> {
     let mut lines = vec![format!("plugin {} {}", a.name, a.version)];
+    lines.extend(a.description.iter().map(|text| format!("  {text}")));
     for (host, kinds) in &a.hosts {
         lines.push(format!("  runs on  {host}  {}", kinds.join(", ")));
+    }
+    // Their names are its library's to say, which is not here yet.
+    let hosts = ComponentKind::Hosts.key();
+    if a.hosts.iter().any(|(_, kinds)| kinds.contains(&hosts)) {
+        lines.push("  provides  hosts, which other plugins can run on".to_owned());
+    }
+    for plugin in &a.run_by {
+        lines.push(format!(
+            "plugin {plugin} runs it and sees its options and credentials"
+        ));
     }
     for key in &a.skipped_entries {
         lines.push(format!("  skipped  {}", skipped_entry_text(key)));
@@ -445,18 +517,21 @@ fn entry_to_paste(url: &str, checksum: &str) -> String {
 
 /// The entry's lines, each item line under `indent`.
 fn entry_lines(url: &str, checksum: &str, indent: &str) -> [String; 2] {
-    let plain = url
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || ":/._~%?&=+@,-".contains(c));
-    let url = if plain {
-        url.to_owned()
-    } else {
-        serde_json::Value::String(url.to_owned()).to_string()
-    };
     [
-        format!("{indent}- url: {url}"),
+        format!("{indent}- url: {}", yaml_text(url)),
         format!("{indent}  checksum: {checksum}"),
     ]
+}
+
+/// A url or a path as a YAML value, in quotes if it needs them.
+fn yaml_text(text: &str) -> String {
+    let plain = text
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || ":/._~%?&=+@,-".contains(c));
+    match plain {
+        true => text.to_owned(),
+        false => serde_json::Value::String(text.to_owned()).to_string(),
+    }
 }
 
 /// `text` with the entry appended at the end of its top-level `plugins:`
@@ -522,7 +597,7 @@ async fn execute_async(
 mod tests {
     use super::*;
 
-    const URL: &str = "https://h/node-plugin.json";
+    const URL: &str = "https://h/plugin-node.json";
     const SUM: &str = "sha256:ab";
 
     #[test]
@@ -532,7 +607,7 @@ mod tests {
             insert_pin(text, URL, SUM).as_deref(),
             Some(
                 "telemetry:\n  enabled: false\nplugins:\n  - builtin: buildfile\n  \
-                 - url: https://h/node-plugin.json\n    checksum: sha256:ab\n"
+                 - url: https://h/plugin-node.json\n    checksum: sha256:ab\n"
             )
         );
     }
@@ -545,7 +620,7 @@ mod tests {
             insert_pin(text, URL, SUM).as_deref(),
             Some(
                 "plugins: # mine\n  - builtin: buildfile\n    options: {}\n  \
-                 - url: https://h/node-plugin.json\n    checksum: sha256:ab\n\n# next\n\
+                 - url: https://h/plugin-node.json\n    checksum: sha256:ab\n\n# next\n\
                  telemetry:\n  enabled: false\n"
             )
         );
@@ -557,7 +632,7 @@ mod tests {
         assert_eq!(
             insert_pin(text, URL, SUM).as_deref(),
             Some(
-                "plugins:\n- builtin: buildfile\n- url: https://h/node-plugin.json\n  \
+                "plugins:\n- builtin: buildfile\n- url: https://h/plugin-node.json\n  \
                  checksum: sha256:ab\nhomeDir: .h\n"
             )
         );
@@ -568,13 +643,13 @@ mod tests {
         assert_eq!(
             insert_pin("homeDir: .h", URL, SUM).as_deref(),
             Some(
-                "homeDir: .h\nplugins:\n  - url: https://h/node-plugin.json\n    checksum: sha256:ab\n"
+                "homeDir: .h\nplugins:\n  - url: https://h/plugin-node.json\n    checksum: sha256:ab\n"
             )
         );
         assert_eq!(
             insert_pin("plugins:\nhomeDir: .h\n", URL, SUM).as_deref(),
             Some(
-                "plugins:\n  - url: https://h/node-plugin.json\n    checksum: sha256:ab\nhomeDir: .h\n"
+                "plugins:\n  - url: https://h/plugin-node.json\n    checksum: sha256:ab\nhomeDir: .h\n"
             )
         );
     }
@@ -594,17 +669,17 @@ mod tests {
         let err = pin(&config, URL, SUM).expect_err("refused");
         let msg = format!("{err:#}");
         assert!(
-            msg.contains("  - url: https://h/node-plugin.json\n    checksum: sha256:ab"),
+            msg.contains("  - url: https://h/plugin-node.json\n    checksum: sha256:ab"),
             "{msg}"
         );
         assert_eq!(std::fs::read_to_string(&config).expect("read"), text);
     }
 
     /// It has a password and a token.
-    const SECRET_URL: &str = "https://me:hunter2@h/node-plugin.json?token=s3cret";
+    const SECRET_URL: &str = "https://me:hunter2@h/plugin-node.json?token=s3cret";
 
     fn asks_for_the_url(msg: &str) {
-        let entry = "  - url: <the url you gave> # of https://h/node-plugin.json\n    \
+        let entry = "  - url: <the url you gave> # of https://h/plugin-node.json\n    \
                      checksum: sha256:ab";
         assert!(msg.contains(entry), "{msg}");
         for secret in ["me:", "hunter2", "token", "s3cret"] {
@@ -621,7 +696,7 @@ mod tests {
         asks_for_the_url(&format!("{err:#}"));
     }
 
-    const OLD: &str = "https://h/v1/node-plugin.json";
+    const OLD: &str = "https://h/v1/plugin-node.json";
     const OLD_SUM: &str = "sha256:00";
 
     fn replaced(text: &str) -> anyhow::Result<Option<String>> {
@@ -715,7 +790,7 @@ mod tests {
         for text in [
             // The value is written in another way, or elsewhere too.
             format!(
-                "plugins:\n  - url: \"https:\\/\\/h/v1/node-plugin.json\"\n    checksum: {OLD_SUM}\n"
+                "plugins:\n  - url: \"https:\\/\\/h/v1/plugin-node.json\"\n    checksum: {OLD_SUM}\n"
             ),
             format!("plugins:\n{}    options:\n      from: {OLD}\n", entry(OLD)),
             format!("plugins:\n{}{}", entry(OLD), entry("https://h/mirror.json")),

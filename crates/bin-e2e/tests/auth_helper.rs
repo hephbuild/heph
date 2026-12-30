@@ -150,7 +150,7 @@ fn configure_plugins(ws: &Workspace, dist: &Dist, names: &[&str]) {
     for name in names {
         let dylib = dist.plugin(name);
         assert!(dylib.is_file(), "missing {}", dylib.display());
-        let manifest = ws.root().join(format!("heph-{name}-plugin.json"));
+        let manifest = ws.root().join(format!("plugin-{name}.json"));
         let sum = sha256_file(&dylib).expect("hash the cdylib");
         write_manifest(&manifest, name, &dylib, Some(&sum)).expect("write manifest");
         config.push_str(&format!("  - path: {}\n", manifest.display()));

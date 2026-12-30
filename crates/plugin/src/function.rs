@@ -394,8 +394,8 @@ impl PluginFnDef {
 /// must therefore decode `Null` as its default, as `Option<T>`, `bool` and
 /// `Vec<String>` do; a bare `u32` field would fail the call instead.
 ///
-/// A [`Param`] borrows its name for `'static` and a schema owns its names, so
-/// the names come from [`SpecFields::KEYS`], the derive's literals.
+/// The names come from [`SpecFields::KEYS`], the derive's literals, which a
+/// [`Param`] borrows: no name is allocated.
 ///
 /// [`SpecFields::KEYS`]: crate::htspec::SpecFields::KEYS
 pub fn spec_params<S: crate::htspec::SpecFields>() -> Vec<Param> {
@@ -584,6 +584,44 @@ impl FunctionRegistry {
         defs: Vec<PluginFnDef>,
         providers: &[crate::credential::IdTokenProvider],
     ) -> anyhow::Result<()> {
+        let refs = self.check(plugin, &defs, providers)?;
+        if defs.is_empty() {
+            return Ok(());
+        }
+        let mut fns = BTreeMap::new();
+        let mut declared = Vec::new();
+        for def in defs {
+            let mut signature = def.signature;
+            if signature.has_named() {
+                declared.push(((plugin.to_string(), def.name.clone()), signature.clone()));
+                self.resolve_signature(&mut signature);
+            }
+            fns.insert(
+                def.name,
+                RegisteredFn {
+                    signature: Arc::new(signature),
+                    doc: def.doc,
+                    func: def.func,
+                },
+            );
+        }
+        self.map.insert(plugin.to_string(), fns);
+        self.declared.extend(declared);
+        for (reference, function) in refs {
+            self.id_token_providers
+                .insert(reference, (plugin.to_string(), function));
+        }
+        Ok(())
+    }
+
+    /// Whether [`insert_with`](Self::insert_with) would take them, inserting
+    /// nothing. Returns each provider's reference with its function's name.
+    pub fn check(
+        &self,
+        plugin: &str,
+        defs: &[PluginFnDef],
+        providers: &[crate::credential::IdTokenProvider],
+    ) -> anyhow::Result<Vec<(String, String)>> {
         let mut refs = Vec::with_capacity(providers.len());
         for p in providers {
             if !p.name.is_empty() && !is_valid_name_segment(&p.name) {
@@ -611,43 +649,20 @@ impl FunctionRegistry {
             }
             refs.push((reference, p.function.clone()));
         }
-        if defs.is_empty() {
-            return Ok(());
-        }
-        if self.map.contains_key(plugin) {
+        if !defs.is_empty() && self.map.contains_key(plugin) {
             anyhow::bail!("plugin {plugin:?} registered its functions twice");
         }
-        let mut fns = BTreeMap::new();
-        let mut declared = Vec::new();
+        let mut names = std::collections::BTreeSet::new();
         for def in defs {
-            if fns.contains_key(&def.name) {
+            if !names.insert(&def.name) {
                 anyhow::bail!(
                     "plugin {plugin:?} exports two functions named {:?}; a function name is \
                      unique within its plugin",
                     def.name
                 );
             }
-            let mut signature = def.signature;
-            if signature.has_named() {
-                declared.push(((plugin.to_string(), def.name.clone()), signature.clone()));
-                self.resolve_signature(&mut signature);
-            }
-            fns.insert(
-                def.name,
-                RegisteredFn {
-                    signature: Arc::new(signature),
-                    doc: def.doc,
-                    func: def.func,
-                },
-            );
         }
-        self.map.insert(plugin.to_string(), fns);
-        self.declared.extend(declared);
-        for (reference, function) in refs {
-            self.id_token_providers
-                .insert(reference, (plugin.to_string(), function));
-        }
-        Ok(())
+        Ok(refs)
     }
 
     /// Define the named type `name` ([`ParamType::Named`]) as `ty`, and
@@ -1138,7 +1153,7 @@ mod tests {
         let params = spec_params::<Args>();
         let shape: Vec<_> = params
             .iter()
-            .map(|p| (p.name, p.ty.render(), p.default.clone()))
+            .map(|p| (&*p.name, p.ty.render(), p.default.clone()))
             .collect();
         assert_eq!(
             shape,

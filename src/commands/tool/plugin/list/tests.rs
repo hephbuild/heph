@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::engine::FeatureOff;
-use crate::engine::plugin_listing::describe;
+use crate::engine::plugin_listing::{ProvidedHost, describe};
 use crate::engine::plugin_manifest::{
     ManifestBase, ManifestOrigin, Platform, parse_manifest_bytes,
 };
@@ -29,7 +29,7 @@ fn auth() -> PluginInfo {
 fn go() -> PluginInfo {
     PluginInfo {
         name: "go".to_string(),
-        source: "plugin \"go\" 0.42.0 (manifest https://h/rel/go-plugin.json)".to_string(),
+        source: "plugin \"go\" 0.42.0 (manifest https://h/rel/plugin-go.json)".to_string(),
         provider: Some("go".to_string()),
         drivers: vec!["go".to_string(), "go.test".to_string()],
         functions: vec!["heph.go.mod".to_string()],
@@ -48,7 +48,7 @@ fn go() -> PluginInfo {
 fn cloud() -> PluginInfo {
     PluginInfo {
         name: "cloud".to_string(),
-        source: "plugin \"cloud\" 2.0.0 (manifest https://h/rel/cloud-plugin.json)".to_string(),
+        source: "plugin \"cloud\" 2.0.0 (manifest https://h/rel/plugin-cloud.json)".to_string(),
         provider: None,
         drivers: vec![],
         functions: vec![],
@@ -85,11 +85,11 @@ fn cloud_manifest() -> (crate::engine::plugin_manifest::Manifest, ManifestBase) 
         "host": {"name": "core.native", "requires": {"protocol": [1, 1]}},
         "entries": {"cache_backends": "lib", "presenters": "lib", "sources": "lib"},
         "assets": {
-            "lib": [{"os": "linux", "arch": "amd64", "url": "cloud-lib_linux_amd64.zst",
+            "lib": [{"os": "linux", "arch": "amd64", "url": "plugin-cloud-lib_linux_amd64.zst",
                      "encoding": "zstd", "checksum": SUM}],
         },
     });
-    let src = "https://h/rel/cloud-plugin.json";
+    let src = "https://h/rel/plugin-cloud.json";
     let parsed = parse_manifest_bytes(m.to_string().as_bytes(), src, ManifestOrigin::Url)
         .expect("cloud manifest parses");
     (parsed, ManifestBase::Url(src.to_owned()))
@@ -123,17 +123,17 @@ fn go_manifest() -> (crate::engine::plugin_manifest::Manifest, ManifestBase) {
         },
         "assets": {
             "lib": [
-                {"os": "linux", "arch": "amd64", "url": "go-lib_linux_amd64.zst",
+                {"os": "linux", "arch": "amd64", "url": "plugin-go-lib_linux_amd64.zst",
                  "encoding": "zstd", "checksum": SUM},
-                {"os": "darwin", "arch": "arm64", "url": "go-lib_darwin_arm64.zst",
+                {"os": "darwin", "arch": "arm64", "url": "plugin-go-lib_darwin_arm64.zst",
                  "encoding": "zstd", "checksum": SUM},
             ],
-            "src": [{"url": "go-src.tar.zst", "encoding": "tar+zstd", "checksum": SUM}],
+            "src": [{"url": "plugin-go-src.tar.zst", "encoding": "tar+zstd", "checksum": SUM}],
             "protoc": [{"url": "https://u:pw@cdn.example/protoc.tar.zst?token=x",
                         "encoding": "tar+zstd", "checksum": SUM}],
         },
     });
-    let src = "https://h/rel/go-plugin.json";
+    let src = "https://h/rel/plugin-go.json";
     let parsed = parse_manifest_bytes(m.to_string().as_bytes(), src, ManifestOrigin::Url)
         .expect("go manifest parses");
     (parsed, ManifestBase::Url(src.to_owned()))
@@ -222,7 +222,7 @@ fn plugin_list_json() {
         doc[1],
         json!({
             "name": "go",
-            "source": "plugin \"go\" 0.42.0 (manifest https://h/rel/go-plugin.json)",
+            "source": "plugin \"go\" 0.42.0 (manifest https://h/rel/plugin-go.json)",
             "provider": "go",
             "drivers": ["go", "go.test"],
             "functions": ["heph.go.mod"],
@@ -233,22 +233,25 @@ fn plugin_list_json() {
             "sources": [],
             "hosts": [],
             "version": "0.42.0",
+            "description": null,
             "runs_on": [
-                {"name": "buildfile.starlark", "requires": 1, "kinds": ["functions"],
+                {"name": "buildfile.starlark", "plugin": "buildfile", "version": null,
+                 "requires": 1, "kinds": ["functions"],
                  "protocol": null, "features": null},
-                {"name": "core.native", "requires": {"protocol": [1, 1]},
+                {"name": "core.native", "plugin": null, "version": null,
+                 "requires": {"protocol": [1, 1]},
                  "kinds": ["drivers", "hooks", "providers"],
                  "protocol": null, "features": null},
             ],
             "skipped_entries": [],
-            "manifest": "https://h/rel/go-plugin.json",
+            "manifest": "https://h/rel/plugin-go.json",
             "assets": [
                 {"name": "lib", "startup": true, "fetched": true,
-                 "url": "https://h/rel/go-lib_linux_amd64.zst", "platform": "linux/amd64"},
+                 "url": "https://h/rel/plugin-go-lib_linux_amd64.zst", "platform": "linux/amd64"},
                 {"name": "protoc", "startup": false, "fetched": false,
                  "url": "https://cdn.example/protoc.tar.zst", "platform": null},
                 {"name": "src", "startup": true, "fetched": false,
-                 "url": "https://h/rel/go-src.tar.zst", "platform": null},
+                 "url": "https://h/rel/plugin-go-src.tar.zst", "platform": null},
             ],
             "local": false,
             "status": "ok",
@@ -282,9 +285,9 @@ fn plugin_list_json() {
         text,
         vec![
             "go  0.42.0",
-            "  manifest   https://h/rel/go-plugin.json",
-            "  code       lib  go-lib_linux_amd64.zst  linux/amd64 (this machine)  downloaded",
-            "  code       src  go-src.tar.zst  not downloaded yet",
+            "  manifest   https://h/rel/plugin-go.json",
+            "  code       lib  plugin-go-lib_linux_amd64.zst  linux/amd64 (this machine)  downloaded",
+            "  code       src  plugin-go-src.tar.zst  not downloaded yet",
             "  runs on    buildfile.starlark  requires 1",
             "  runs on    core.native  requires {\"protocol\":[1,1]}",
             "  provider   go  (on core.native)",
@@ -331,7 +334,8 @@ fn components_are_listed_by_full_name_under_their_plugin() {
 /// `node` with `version` and `assets`, whose manifest is at `base`, on
 /// linux/amd64 with nothing downloaded, as text.
 fn node_text(base: ManifestBase, version: &str, assets: Value) -> Vec<String> {
-    let mut all = json!({"src": [{"url": "node-src.tar", "encoding": "tar", "checksum": SUM}]});
+    let mut all =
+        json!({"src": [{"url": "plugin-node-src.tar", "encoding": "tar", "checksum": SUM}]});
     let more = assets.as_object().expect("assets").clone();
     all.as_object_mut().expect("assets").extend(more);
     let m = json!({
@@ -375,7 +379,10 @@ fn an_asset_beside_its_manifest_is_shown_by_file_name() {
     ] {
         let text = node_text(base, "1.0.0", assets.clone());
         let deep = format!("  asset      deep  {deep}  not downloaded yet");
-        assert_eq!(text[2], "  code       node-src.tar  not downloaded yet");
+        assert_eq!(
+            text[2],
+            "  code       plugin-node-src.tar  not downloaded yet"
+        );
         assert_eq!(text[5..], [&deep, far, near], "{text:#?}");
     }
 }
@@ -423,7 +430,7 @@ fn a_version_is_shown_escaped() {
 /// that is, each once. The name is the publisher's, and shown escaped.
 #[test]
 fn a_refused_plugin_is_named_once() {
-    let src = "https://h/rel/go-plugin.json";
+    let src = "https://h/rel/plugin-go.json";
     for (manifest, first) in [
         (
             r#"{"name": "go", "version": "0.9.0", "artifacts": []}"#,
@@ -440,7 +447,7 @@ fn a_refused_plugin_is_named_once() {
         let plugin = RefusedPlugin::of_manifest(&error, &ManifestBase::Url(src.to_owned()))
             .expect("refused");
         assert_eq!(
-            render_text(&[PluginRow::refused(&plugin, src.to_owned())]),
+            render_text(&[PluginRow::refused(&plugin, src.to_owned(), &[])]),
             [
                 first,
                 &format!("  manifest   {src}"),
@@ -481,12 +488,20 @@ fn a_failed_plugin_is_named_once() {
 #[test]
 fn a_provided_host_is_told_from_the_one_it_runs_on() {
     let info = cloud_info();
-    let provides = |hosts: &[&str], plugin| PluginInfo {
-        hosts: hosts.iter().map(|h| (*h).to_owned()).collect(),
-        ..plugin
+    let host = |name: &str| ProvidedHost {
+        name: name.to_owned(),
+        kinds: vec!["functions"],
+        requires: "level 1".to_owned(),
+        carries: None,
     };
-    let builtin = provides(&["auth.js", "auth.lua"], auth());
-    let manifest = provides(&["cloud.wasm"], cloud());
+    let builtin = PluginInfo {
+        hosts: vec![host("auth.js"), host("auth.lua")],
+        ..auth()
+    };
+    let manifest = PluginInfo {
+        hosts: vec![host("cloud.js")],
+        ..cloud()
+    };
     let rows = vec![
         PluginRow::new(&builtin, None),
         PluginRow::new(&manifest, Some(&info)),
@@ -504,13 +519,16 @@ fn a_provided_host_is_told_from_the_one_it_runs_on() {
         hosts(&rows[1]),
         [
             "  runs on    core.native  requires {\"protocol\":[1,1]}",
-            "  host       cloud.wasm",
+            "  host       cloud.js",
         ]
     );
     let doc = json_of(rows);
-    assert_eq!(doc[0]["hosts"], json!(["auth.js", "auth.lua"]));
+    assert_eq!(
+        doc[0]["hosts"],
+        json!([{"name": "auth.js"}, {"name": "auth.lua"}])
+    );
     assert_eq!(doc[0]["runs_on"], json!([]));
-    assert_eq!(doc[1]["hosts"], json!(["cloud.wasm"]));
+    assert_eq!(doc[1]["hosts"], json!([{"name": "cloud.js"}]));
     assert_eq!(doc[1]["runs_on"][0]["name"], "core.native");
 }
 
@@ -525,8 +543,8 @@ fn credential_and_cache_kinds_are_listed_on_their_host() {
         render_text(std::slice::from_ref(&row)),
         vec![
             "cloud  2.0.0",
-            "  manifest   https://h/rel/cloud-plugin.json",
-            "  code       cloud-lib_linux_amd64.zst  linux/amd64 (this machine)  downloaded",
+            "  manifest   https://h/rel/plugin-cloud.json",
+            "  code       plugin-cloud-lib_linux_amd64.zst  linux/amd64 (this machine)  downloaded",
             "  runs on    core.native  requires {\"protocol\":[1,1]}",
             "  backend    cloud.store  (objstore://, objs://)",
             "               https  {bucket}.api.**, api-*.store.example  (under store.example)",
@@ -538,7 +556,8 @@ fn credential_and_cache_kinds_are_listed_on_their_host() {
     let doc = json_of(vec![row]);
     assert_eq!(
         doc[0]["runs_on"],
-        json!([{"name": "core.native", "requires": {"protocol": [1, 1]},
+        json!([{"name": "core.native", "plugin": null, "version": null,
+                "requires": {"protocol": [1, 1]},
                 "kinds": ["cache_backends", "presenters", "sources"],
                 "protocol": null, "features": null}])
     );
@@ -548,13 +567,13 @@ fn credential_and_cache_kinds_are_listed_on_their_host() {
 /// else in the row: its asset is lazy, as nothing loads it.
 #[test]
 fn skipped_kinds_are_listed() {
-    let src = "https://h/rel/go-plugin.json";
+    let src = "https://h/rel/plugin-go.json";
     let m = json!({
         "manifest": 1, "name": "go", "version": "0.42.0",
         "host": {"name": "core.native", "requires": {"protocol": [1, 1]}},
         "entries": {"widgets": "ui/w", "drivers": "lib", "a\u{1b}[2J": 3},
         "assets": {
-            "lib": [{"url": "go-lib", "checksum": SUM}],
+            "lib": [{"url": "plugin-go-lib", "checksum": SUM}],
             "ui": [{"url": "go-ui.tar", "encoding": "tar", "checksum": SUM}],
         },
     });
@@ -615,6 +634,7 @@ fn partial_row() {
             on: vec!["driver".to_owned()],
             off,
             not_implemented: vec![],
+            host: None,
         };
         PluginInfo {
             connections: vec![("core.native".to_owned(), connection)],
@@ -724,6 +744,7 @@ fn list_json_keeps_keys() {
         "a plugin with none has empty lists"
     );
     let added = [
+        "description",
         "version",
         "runs_on",
         "skipped_entries",

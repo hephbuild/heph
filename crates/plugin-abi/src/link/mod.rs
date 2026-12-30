@@ -146,6 +146,7 @@ mod entry;
 mod future;
 mod gate;
 mod one_copy;
+pub mod relay;
 mod table;
 #[cfg(test)]
 mod tests;
@@ -477,6 +478,16 @@ impl Peer {
 
 impl Remote {
     calls!(|remote: &Remote| remote.id);
+
+    /// The root object of the connection that this one is of.
+    pub(crate) fn peer(&self) -> Peer {
+        self.conn.peer()
+    }
+
+    /// Those of the port that this object is called through, for the check that [`PortFns`] describes.
+    pub(crate) fn functions(&self) -> PortFns {
+        self.conn.functions()
+    }
 }
 
 impl Drop for Remote {

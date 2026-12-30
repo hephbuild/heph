@@ -444,7 +444,7 @@ mod tests {
             }
             std::thread::sleep(hold);
         });
-        format!("http://{addr}/heph-go-plugin_linux_amd64.so")
+        format!("http://{addr}/plugin-go_linux_amd64.so")
     }
 
     fn fetcher(read_timeout: Duration) -> Fetcher {

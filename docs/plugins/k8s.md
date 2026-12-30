@@ -10,18 +10,18 @@ own (see [below](#gke-and-eks-use-no-function)). The credential model is in
 
 ## Setup
 
-The plugin ships as its own cdylib, `heph-k8s-plugin`. A workspace that calls
+The plugin ships as its own cdylib, `plugin-k8s`. A workspace that calls
 `heph.k8s.exec_credential`, or presents through a `helper` naming
 `"k8s.kubernetes"`, adds its manifest to `plugins:` in `.hephconfig`:
 
 ```yaml
 plugins:
-  - url: https://github.com/hephbuild/heph-artifacts-v1/releases/download/<version>/heph-k8s-plugin.json
+  - url: https://github.com/hephbuild/heph-artifacts-v1/releases/download/<version>/plugin-k8s.json
     checksum: sha256:…   # pins the manifest; the manifest pins the cdylib
 ```
 
 It is not built into heph. `<version>` is a heph release, and the
-`checksum` is the content of the `heph-k8s-plugin.json.sha256` asset that
+`checksum` is the content of the `plugin-k8s.json.sha256` asset that
 release publishes beside the manifest. A local build is named with `path:` to
 its manifest instead of `url:`.
 

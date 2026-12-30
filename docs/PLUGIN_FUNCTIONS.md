@@ -27,8 +27,8 @@ A function implements `PluginFn` (`hplugin::function`, re-exported by the SDK as
   metadata crosses once, at load; metadata heph does not take fails the
   plugin's load. Every call runs on the plugin's own runtime, so a function may use tokio.
   The library is published as the `lib` asset of a manifest whose `functions`
-  entry runs on `core.native`; `tools/pluginmanifest` writes it
-  ([PLUGINS.md](PLUGINS.md#native-plugin-releases)).
+  entry runs on `core.native`; `heph tool plugin pack` writes it
+  ([PLUGINS.md](PLUGINS.md#pack)).
 - **Starlark**: a public top-level `def` in the module the manifest's
   `entries.functions` names, run by the `buildfile.starlark` host. Its
   signature comes from its annotations and its doc from its docstring; a call

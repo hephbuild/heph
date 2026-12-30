@@ -3,12 +3,12 @@
 //! together (D21, D44).
 //!
 //! - Each `local` variant becomes one file named
-//!   `<plugin>-<asset>[_<os>_<arch>].<ext>`: a directory as `tar+zstd` (or
+//!   `plugin-<plugin>-<asset>[_<os>_<arch>].<ext>`: a directory as `tar+zstd` (or
 //!   `tar`), held to every tree rule, a file as `zstd` with `executable` from
 //!   its mode.
-//! - The published manifest is `<plugin>-plugin.json`, with relative urls
+//! - The published manifest is `plugin-<plugin>.json`, with relative urls
 //!   (absolute ones under `--base-url`), encodings and checksums filled in,
-//!   at `manifest: 1`; its own checksum goes to `<plugin>-plugin.json.sha256`.
+//!   at `manifest: 1`; its own checksum goes to `plugin-<plugin>.json.sha256`.
 //! - A variant at an absolute `https` url is copied into it as written and not
 //!   fetched: it is another project's file, which its checksum pins.
 //! - `host` and `entries` are copied as written, so an entry keeps its form.
@@ -62,6 +62,8 @@ pub struct PackOptions {
     /// The directory the published manifest and its files go to.
     pub out: PathBuf,
     pub dir_encoding: DirEncoding,
+    /// Published in place of the development manifest's `version`.
+    pub version: Option<String>,
     /// Absolute urls under this base instead of relative ones.
     pub base_url: Option<String>,
 }
@@ -104,11 +106,14 @@ pub struct Packed {
     /// Publisher warnings on the published manifest: plain `http`, and a
     /// `requires` that the library was not asked about.
     pub warnings: Vec<String>,
+    /// The full names of the hosts it runs on but the engine's own, sorted:
+    /// nothing here has looked at what it `requires` of them.
+    pub other_hosts: Vec<String>,
 }
 
 /// The development manifest `pack` and `check` read for `path`: the file
 /// itself, or in a directory the one file named `plugin.json` or
-/// `*-plugin.json`.
+/// `plugin-*.json`.
 pub fn find_manifest(path: &Path) -> anyhow::Result<PathBuf> {
     let meta = std::fs::metadata(path).with_context(|| format!("reading {}", path.display()))?;
     if !meta.is_dir() {
@@ -119,7 +124,8 @@ pub fn find_manifest(path: &Path) -> anyhow::Result<PathBuf> {
         let entry = entry.with_context(|| format!("listing {}", path.display()))?;
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
-        let is_manifest = name == "plugin.json" || name.ends_with("-plugin.json");
+        let is_manifest =
+            name == "plugin.json" || (name.starts_with("plugin-") && name.ends_with(".json"));
         if is_manifest && entry.file_type().is_ok_and(|t| t.is_file()) {
             found.push(name.to_owned());
         }
@@ -128,7 +134,7 @@ pub fn find_manifest(path: &Path) -> anyhow::Result<PathBuf> {
     match found.as_slice() {
         [one] => Ok(path.join(one)),
         [] => anyhow::bail!(
-            "{} holds no plugin manifest (plugin.json or <name>-plugin.json); pass the manifest \
+            "{} holds no plugin manifest (plugin.json or plugin-<name>.json); pass the manifest \
              file",
             path.display()
         ),
@@ -152,9 +158,26 @@ struct Planned {
     file: String,
     /// A directory's files, `(relpath, path)`, sorted by relpath.
     members: Vec<(String, PathBuf)>,
+    /// How much its files hold.
+    bytes: u64,
 }
 
-/// `<plugin>-<asset>[_<os>_<arch>].<ext>`.
+/// What `pack` compresses with. The first 1 % that level 19 is smaller costs a
+/// quarter more time. A plugin is packed once and fetched by everybody.
+///
+/// The window covers all of `bytes`, up to the most that heph decodes, and is
+/// no larger: heph needs its size in memory to load the plugin.
+fn compression(bytes: u64) -> archive::Zstd {
+    // 2^10 is zstd's smallest window, and 2^27 the largest that decoders take
+    // by default.
+    let log = bytes.max(1).ilog2() + 1;
+    archive::Zstd {
+        level: 18,
+        long_window: Some(log.clamp(10, 27)),
+    }
+}
+
+/// `plugin-<plugin>-<asset>[_<os>_<arch>].<ext>`.
 pub fn asset_file_name(
     plugin: &str,
     asset: &str,
@@ -171,14 +194,14 @@ pub fn asset_file_name(
         Encoding::Zip => "zip",
     };
     match platform {
-        Some(p) => format!("{plugin}-{asset}_{}_{}.{ext}", p.os, p.arch),
-        None => format!("{plugin}-{asset}.{ext}"),
+        Some(p) => format!("plugin-{plugin}-{asset}_{}_{}.{ext}", p.os, p.arch),
+        None => format!("plugin-{plugin}-{asset}.{ext}"),
     }
 }
 
-/// `<plugin>-plugin.json`.
+/// `plugin-<plugin>.json`.
 pub fn manifest_file_name(plugin: &str) -> String {
-    format!("{plugin}-plugin.json")
+    format!("plugin-{plugin}.json")
 }
 
 fn prefix(m: &Manifest) -> String {
@@ -194,11 +217,15 @@ pub fn pack(manifest_path: &Path, opts: &PackOptions) -> anyhow::Result<Packed> 
     let src = manifest_path.display().to_string();
     let bytes =
         std::fs::read(manifest_path).with_context(|| format!("reading plugin manifest {src}"))?;
-    let m = manifest::parse_manifest_bytes(&bytes, &src, ManifestOrigin::Pack)?;
+    let mut m = manifest::parse_manifest_bytes(&bytes, &src, ManifestOrigin::Pack)?;
     m.check_known_keys()?;
     m.check_publishable(None)?;
     let mut raw: Map<String, Value> =
         serde_json::from_slice(&bytes).with_context(|| format!("reading plugin manifest {src}"))?;
+    if let Some(version) = &opts.version {
+        m.version.clone_from(version);
+        raw.insert("version".to_owned(), Value::from(version.as_str()));
+    }
 
     // Left out of a `local: "."` tree: the manifest and pack's own output.
     let excluded: Vec<PathBuf> = [manifest_path, opts.out.as_path()]
@@ -277,6 +304,10 @@ pub fn pack(manifest_path: &Path, opts: &PackOptions) -> anyhow::Result<Packed> 
         checksum,
         files,
         warnings,
+        other_hosts: (m.hosts().iter())
+            .map(|h| h.host.name.clone())
+            .filter(|host| host != CORE_NATIVE)
+            .collect(),
     })
 }
 
@@ -308,17 +339,13 @@ fn fill_requires(
         );
     }
     let this = Platform::host();
-    let (found, at) = match asset.select(&this).map(|v| &v.source) {
-        Some(VariantSource::Local { path }) => {
-            let root = manifest::url::resolve_local(path, manifest_path);
-            let library = match entry.path.relpath() {
-                Some(relpath) => root.join(relpath),
-                None => root,
-            };
+    let variant = asset.select(&this);
+    let (found, at) = match variant.and_then(|v| entry.local_file(v, manifest_path)) {
+        Some(library) => {
             let found = library_requires(&library).with_context(|| prefix(m))?;
             (found, library.display().to_string())
         }
-        _ => {
+        None => {
             let platforms = asset.variants().filter_map(|v| v.platform.as_ref());
             let platforms: Vec<String> = platforms.map(ToString::to_string).collect();
             let found = LibraryRequires::NotOpened {
@@ -398,7 +425,13 @@ fn plan(
                 VariantSource::Local { path } => {
                     let source = manifest::url::resolve_local(path, manifest_path);
                     let meta = std::fs::symlink_metadata(&source).with_context(|| {
-                        format!("{}: local asset {name} ({})", prefix(m), source.display())
+                        let of = variant.platform.as_ref();
+                        let of = of.map_or_else(String::new, |p| format!(" for {p}"));
+                        format!(
+                            "{}: local asset {name}{of} ({})",
+                            prefix(m),
+                            source.display()
+                        )
                     })?;
                     if !meta.is_dir() && !meta.is_file() {
                         anyhow::bail!(
@@ -434,8 +467,8 @@ fn plan(
             let Some((source, meta)) = local else {
                 continue;
             };
-            let (encoding, executable, members) = if is_dir {
-                let members = list_tree(&source, excluded).map_err(|e| match e {
+            let (encoding, executable, (members, bytes)) = if is_dir {
+                let listed = list_tree(&source, excluded).map_err(|e| match e {
                     ListError::Tree(v) => {
                         anyhow::anyhow!("{}: asset {name} ({}) {v}", prefix(m), source.display())
                     }
@@ -443,7 +476,7 @@ fn plan(
                         e.context(format!("{}: listing asset {name}", prefix(m)))
                     }
                 })?;
-                (dir_encoding.encoding(), false, members)
+                (dir_encoding.encoding(), false, listed)
             } else {
                 use std::os::unix::fs::PermissionsExt as _;
                 if meta.len() > MAX_ASSET_BYTES {
@@ -456,7 +489,7 @@ fn plan(
                 (
                     Encoding::Zstd,
                     meta.permissions().mode() & 0o111 != 0,
-                    Vec::new(),
+                    (Vec::new(), meta.len()),
                 )
             };
             let file = asset_file_name(&m.name, name, variant.platform.as_ref(), encoding);
@@ -471,6 +504,7 @@ fn plan(
                 executable,
                 file,
                 members,
+                bytes,
             });
         }
     }
@@ -491,8 +525,11 @@ impl From<std::io::Error> for ListError {
 
 /// Lists the directory `root`, never following a link, leaving out
 /// `excluded` (canonical paths), and checks it against the tree rules and
-/// the asset caps. Returns its files, sorted by relpath.
-fn list_tree(root: &Path, excluded: &[PathBuf]) -> Result<Vec<(String, PathBuf)>, ListError> {
+/// the asset caps. Returns its files, sorted by relpath, and their size.
+fn list_tree(
+    root: &Path,
+    excluded: &[PathBuf],
+) -> Result<(Vec<(String, PathBuf)>, u64), ListError> {
     let canon = std::fs::canonicalize(root)?;
     let mut nodes: Vec<(String, NodeKind)> = Vec::new();
     let mut files = Vec::new();
@@ -547,7 +584,7 @@ fn list_tree(root: &Path, excluded: &[PathBuf]) -> Result<Vec<(String, PathBuf)>
         )));
     }
     files.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-    Ok(files)
+    Ok((files, bytes))
 }
 
 fn write_asset(p: &Planned, path: &Path) -> anyhow::Result<()> {
@@ -556,8 +593,7 @@ fn write_asset(p: &Planned, path: &Path) -> anyhow::Result<()> {
         Encoding::Zstd => {
             let mut input =
                 File::open(&p.source).with_context(|| format!("reading {}", p.source.display()))?;
-            let mut enc = zstd::stream::Encoder::new(BufWriter::new(out), archive::ZSTD_LEVEL)
-                .context("opening the zstd stream")?;
+            let mut enc = compression(p.bytes).encoder(BufWriter::new(out))?;
             std::io::copy(&mut input, &mut enc)
                 .with_context(|| format!("compressing {}", p.source.display()))?;
             enc.finish()
@@ -583,7 +619,10 @@ fn write_asset(p: &Planned, path: &Path) -> anyhow::Result<()> {
                 BufWriter::new(out),
                 format,
                 members,
-                archive::WriteOptions { mtime: 0 },
+                archive::WriteOptions {
+                    mtime: 0,
+                    zstd: compression(p.bytes),
+                },
                 &|| false,
             )?
             .flush()
@@ -626,7 +665,7 @@ fn published<'c>(
     }
     let mut top = Map::new();
     top.insert("manifest".to_owned(), Value::from(FORMAT_VERSION));
-    for key in ["name", "version", "host", "entries"] {
+    for key in ["name", "version", "description", "host", "entries"] {
         if let Some(v) = raw.get(key) {
             top.insert(key.to_owned(), v.clone());
         }

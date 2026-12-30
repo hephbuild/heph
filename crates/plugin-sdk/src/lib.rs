@@ -14,6 +14,7 @@
 //! | presents credentials | [`CredentialPresenter`](credential::CredentialPresenter) | [`Plugin::presenter`] |
 //! | is a remote cache | [`CacheBackendFactory`](cache_backend::CacheBackendFactory) | [`Plugin::cache_backend`] |
 //! | hears of a build | [`Hook`](hook::Hook) | [`Plugin::hook`] |
+//! | runs other plugins | [`Adapter`](host::Adapter) | [`Plugin::adapter`] |
 //!
 //! For now only a plugin in heph's own tree can have a hook: the SDK doesn't
 //! name the events yet, because a new field in one would break an author's code.
@@ -36,6 +37,27 @@ pub mod cache_backend {
     pub use hplugin::cache_backend::{
         BackendContext, BackendDecl, BackendFailure, CacheBackend, CacheBackendFactory,
         FailureKind, HostRewrite, HttpsHost, OpenRequest, Opened,
+    };
+}
+
+/// Hosts, on which other plugins run.
+pub mod host {
+    pub use host_api::{
+        Adapter, AdapterInfo, ComponentKind, Components, Guest, GuestAsset, GuestFiles, NoSuchFile,
+        RequiresError,
+    };
+}
+
+/// A host whose guests speak heph's plugin protocol themselves ([`Plugin::relay`]). Unstable: it can
+/// change in any release.
+#[cfg(feature = "unstable-relay")]
+pub mod relay {
+    pub use crate::serve::relay::{encode_error, pass_guest_on, pass_heph_on};
+    pub use host_api::{GuestEnd, HephEnd, Relay, RelayInfo};
+    // What the two ends are made of: an `Object` is served, a `Remote` is called.
+    pub use plugin_abi::link::{
+        Cancel, Failure, Message, Object, Outcome, Payload, Peer, Ref, Refs, Refusal, Remote,
+        ReplyFuture, Request, Start, Started,
     };
 }
 

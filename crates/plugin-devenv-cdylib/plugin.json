@@ -1,0 +1,30 @@
+{
+  "manifest": 1,
+  "name": "devenv",
+  "version": "0.0.0-dev",
+  "host": {
+    "name": "core.native"
+  },
+  "entries": {
+    "drivers": "lib"
+  },
+  "assets": {
+    "lib": [
+      {
+        "os": "darwin",
+        "arch": "arm64",
+        "local": "plugin-devenv_darwin_arm64.dylib"
+      },
+      {
+        "os": "linux",
+        "arch": "amd64",
+        "local": "plugin-devenv_linux_amd64.so"
+      },
+      {
+        "os": "linux",
+        "arch": "arm64",
+        "local": "plugin-devenv_linux_arm64.so"
+      }
+    ]
+  }
+}

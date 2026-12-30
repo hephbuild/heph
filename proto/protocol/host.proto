@@ -1,0 +1,144 @@
+edition = "2024";
+
+// Hosts: components that run other plugins, their guests. A plugin's manifest names the host that it
+// runs on. A guest is a plugin like any other: it has a hello, a root object and `plugin.create`.
+//
+// A host is one of two things. A relay starts something that speaks this protocol, and passes both
+// hellos and every message on as they are. An adapter answers for the guest itself.
+//
+// A host sees all that its guests get, their options and credentials among it, and heph cannot see
+// whether it mixes two of them up. So it keeps them apart: no guest reaches an object, a file or a
+// secret of another one through its host.
+package heph.protocol;
+
+import "protocol/heph.proto";
+import "protocol/options.proto";
+
+service Host {
+  option (heph.object) = {
+    name: "host"
+    exported_by: PLUGIN
+    kind: "host"
+    component: true
+  };
+
+  // Whether the host can run a plugin whose manifest requires this of it. heph asks before it
+  // downloads the plugin. An `Error` in place of the reply says that the host is broken, not the
+  // plugin.
+  rpc CheckRequires(CheckRequiresRequest) returns (CheckRequiresReply) {
+    option (heph.op) = {
+      id: 66
+      kind: START
+      feature: "host"
+    };
+  }
+
+  // Starts one guest. heph may open a plugin more than once, also at once: each open is a guest of its
+  // own. A guest that cannot be started fails the op. An open that is cancelled or dropped leaves
+  // nothing running.
+  //
+  // A guest ends when heph ends its reference to `OpenReply.root`, which it does after it has ended
+  // every other object of the guest. The host then ends whatever is left of it, and does the same for
+  // every guest when its own connection closes. Nobody waits for that: a program gets no time to
+  // finish. What has to be finished is an op.
+  //
+  // When a guest dies, the host answers its running ops and all that follow with an `Error` that says
+  // so, and ends every reference that the guest held. No other guest may notice.
+  rpc Open(OpenRequest) returns (OpenReply) {
+    option (heph.op) = {
+      id: 67
+      kind: START
+      feature: "host"
+    };
+  }
+}
+
+// What a host says about itself in `create`'s reply. A host always has a `Component.name`: a manifest
+// names it as `<plugin>.<name>`.
+message HostDecl {
+  message EveryKind {}
+  message KindList {
+    // The features of the kinds: `driver`. A name that heph does not know says nothing. A list without
+    // a name that it knows stands for no kind. The names are as in a hello: at most 4096, each of at
+    // most 64 bytes.
+    repeated string names = 1;
+  }
+
+  // heph refuses the plugin if one of these is longer than it says here.
+
+  // What it takes in `requires`, for a message to users: `API level 1 to 3`. At most 256 bytes.
+  string requires_summary = 1;
+  // The kinds of component that a guest can have. heph refuses a host that does not say.
+  oneof runs {
+    // Every kind, also those that are newer than the host. For a relay only: heph refuses an adapter
+    // that says so, which names what it can answer for.
+    EveryKind every_kind = 2;
+    KindList kinds = 3;
+  }
+  // The `link` features and raised limits that work between heph and a guest, by name, also those of a
+  // later protocol. heph uses one only if it is on for the host's own connection too. What is not here
+  // is off for the guest. Every other name says nothing. The names are as in a hello: at most 4096, each
+  // of at most 64 bytes.
+  repeated string carries = 4;
+  // Whether the host is an adapter. What a guest lacks then takes a newer host, and heph says so.
+  // Absent: it is a relay, and the guest speaks for itself.
+  bool answers_for_guests = 5;
+}
+
+message CheckRequiresRequest {
+  // The name of the plugin, for messages.
+  string plugin = 1;
+  // `host.requires` of the plugin's manifest, as JSON text. Its form is the host's own. A newer host
+  // keeps taking what an older one took.
+  string requires = 2;
+}
+
+message CheckRequiresReply {
+  message Fits {}
+
+  // A reply without one of these comes from a broken host.
+  oneof answer {
+    Fits fits = 1;
+    // The host cannot do what is asked. The words that follow the plugin's name in a sentence for a
+    // user: `requires text.lines API level 2; this host has 1`. heph adds what the user can do.
+    string unmet = 2;
+    // It is not in the host's form. A sentence for a user, behind a colon.
+    string misshapen = 3;
+  }
+}
+
+message OpenRequest {
+  // One of the plugin's `entries` that run on this host.
+  message Entry {
+    // The key, as the manifest has it: `drivers`.
+    string kind = 1;
+    string asset = 2;
+    // The file within the asset. Absent: the asset is a file.
+    string path = 3;
+  }
+
+  // The name that the guest is loaded under, and its version. For messages.
+  string plugin = 1;
+  string version = 2;
+  // As in `CheckRequiresRequest`. The host has said that it fits.
+  string requires = 3;
+  // At least one.
+  repeated Entry entries = 4;
+  // The assets that `entries` name, by name. They stay on disk until the guest has ended. Their paths
+  // are of this machine and never go into a hash or an output. A host reads only the files listed.
+  map<string, AssetReply> assets = 5 [(heph.secret) = true];
+  // heph's hello for the guest. A relay gives it to the guest as it is.
+  bytes hello = 6;
+  // heph's object 0 for the guest, which calls it from the moment its `create` arrives. It is not the
+  // host's own: what the guest logs, reads and starts counts as the guest's. The host ends it when the
+  // guest has ended.
+  uint32 heph = 7 [(heph.ref) = "heph"];
+}
+
+message OpenReply {
+  // The guest's hello, as the guest has said it.
+  bytes hello = 1;
+  // The guest's object 0. heph sends `plugin.create` to it. Absent only where the guest refuses heph,
+  // and then its hello says why. Where absent, the guest has already ended.
+  uint32 root = 2 [(heph.ref) = "plugin"];
+}

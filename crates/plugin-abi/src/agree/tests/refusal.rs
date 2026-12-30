@@ -19,6 +19,7 @@ fn go(version: &str) -> PluginId {
         version: Some(version.into()),
         manifest: Some("https://x/m.json".into()),
         library: Some("/s/go.so".into()),
+        host: None,
     }
 }
 
@@ -58,6 +59,7 @@ fn no(refusal: Refusal, reasons: &[(Side, &str, OffReason)]) -> NoConnection {
         refusal,
         reasons: reasons.collect(),
         speaks: 14,
+        host: None,
     }
 }
 
@@ -189,6 +191,32 @@ fn renders_a_need_nobody_can_meet_as_broken() {
         let refused = go("1.4.0").no_connection(&settled(&heph(5), &needy));
         check(&refused, "broken", None, None, &expected);
     }
+}
+
+#[test]
+fn renders_host_lacks_feature() {
+    let need = |side, name| {
+        go("1.4.0").no_connection(&NoConnection {
+            host: Some("wasm.module".to_owned()),
+            ..unmet(&[(side, name, Host)])
+        })
+    };
+    check(
+        &need(Heph, "plugin.assets"),
+        "host_lacks_feature",
+        Some("plugin.assets"),
+        None,
+        "plugin \"go\" 1.4.0 (manifest https://x/m.json) needs \"plugin.assets\", which host \
+         \"wasm.module\" does not carry.",
+    );
+    check(
+        &need(Plugin, "run.log_capture"),
+        "host_lacks_feature",
+        Some("run.log_capture"),
+        None,
+        "this heph needs \"run.log_capture\", which host \"wasm.module\" of plugin \"go\" does \
+         not carry.",
+    );
 }
 
 /// It is the link, and nobody is too old.
@@ -581,6 +609,72 @@ fn renders_what_is_known() {
 
 /// Nothing a manifest, a library or a peer wrote reaches the terminal as it is.
 #[test]
+fn a_guest_is_named_with_its_host() {
+    let id = |answers| PluginId {
+        host: Some(OnHost {
+            host: "wasm.module".into(),
+            plugin: "wasm".into(),
+            version: Some("1.0.0".into()),
+            answers,
+        }),
+        ..go("1.4.0")
+    };
+    let guest = "plugin \"go\" 1.4.0 (on host \"wasm.module\" of plugin \"wasm\" 1.0.0)";
+    let said = id(true).broken("why").message;
+    assert!(
+        said.starts_with(&format!("{guest} is not a usable heph plugin: why. ")),
+        "{said}"
+    );
+    let said = id(true).failed("why");
+    assert!(
+        said.starts_with(&format!("{guest}: why. If its options")),
+        "{said}"
+    );
+
+    // Only a newer host helps the guest of one that answers for it.
+    let old = NoConnection {
+        refusal: Refusal::NoNumber(NoNumber::PluginTooOld {
+            speaks: 1,
+            needs: 2,
+        }),
+        reasons: Default::default(),
+        speaks: 2,
+        host: None,
+    };
+    for (answers, newer, upgrade) in [
+        (true, "plugin \"wasm\"", None),
+        (false, "\"go\"", Some(Side::Plugin)),
+    ] {
+        let refused = id(answers).no_connection(&old);
+        assert_eq!(
+            refused.message,
+            format!(
+                "{guest} speaks up to protocol 1; this heph needs 2 or newer. Install a newer \
+                 release of {newer}."
+            )
+        );
+        assert_eq!(refused.upgrade, upgrade);
+        let lacking = Lacking {
+            feature: "run.attached".into(),
+            reason: Reason::PluginLacksFeature,
+            upgrade: Some(Side::Plugin),
+            text: "it lacks it".into(),
+        };
+        let lacks = id(answers).target_lacks("//a:b", lacking);
+        assert!(
+            lacks
+                .message
+                .starts_with(&format!("//a:b: {guest}: it lacks it."))
+        );
+        assert_eq!(
+            lacks.message.contains("newer release of plugin \"wasm\""),
+            answers
+        );
+        assert_eq!(lacks.upgrade, upgrade);
+    }
+}
+
+#[test]
 fn renders_no_text_of_a_peer_unescaped() {
     let evil = "\u{1b}[2J\r\n\u{202e}";
     let id = PluginId {
@@ -588,6 +682,7 @@ fn renders_no_text_of_a_peer_unescaped() {
         version: Some(evil.into()),
         manifest: Some(evil.into()),
         library: Some(evil.into()),
+        host: None,
     };
     let malformed = Refusal::Malformed {
         heph: None,

@@ -46,6 +46,8 @@ hcore = { package = "core", path = "../core" }
 hmodel = { package = "model", path = "../model" }
 # `plugin_files`: a lazy asset's store entry, by its variant's key.
 hplugin-store = { package = "plugin-store", path = "../plugin-store" }
+# `tool_plugin_hosts`: what a built library says that it requires.
+hplugin-runtime = { package = "plugin-runtime", path = "../plugin-runtime", features = ["test-support"] }
 # `Row` and `At`: what `Engine::file_targets` answers, in `file_targets`.
 hattach = { package = "attach", path = "../attach" }
 # `pluginfs::holds_request`: `fs_glob` checks a request's end drops its memos.

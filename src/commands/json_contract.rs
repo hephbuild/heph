@@ -493,6 +493,8 @@ mod tests {
             "CacheBackendRow" => Derived(tool::plugin::list::CacheBackendRow::__OUTPUT_SHAPE),
             "HttpsHostRow" => Derived(tool::plugin::list::HttpsHostRow::__OUTPUT_SHAPE),
             "HostRow" => Derived(tool::plugin::list::HostRow::__OUTPUT_SHAPE),
+            "ProvidedHostRow" => Derived(tool::plugin::list::ProvidedHostRow::__OUTPUT_SHAPE),
+            "SkippedHostKey" => Derived(tool::plugin::check::SkippedHostKey::__OUTPUT_SHAPE),
             "RefusedRow" => Derived(tool::plugin::connection::RefusedRow::__OUTPUT_SHAPE),
             "ProtocolRow" => Derived(tool::plugin::connection::ProtocolRow::__OUTPUT_SHAPE),
             "FeaturesRow" => Derived(tool::plugin::connection::FeaturesRow::__OUTPUT_SHAPE),
@@ -504,6 +506,7 @@ mod tests {
             "PackFileRow" => Derived(tool::plugin::pack::PackFileRow::__OUTPUT_SHAPE),
             "CheckAsset" => Derived(tool::plugin::check::CheckAsset::__OUTPUT_SHAPE),
             "ErrorRow" => Derived(tool::plugin::connection::ErrorRow::__OUTPUT_SHAPE),
+            "MissingHostRow" => Derived(tool::plugin::connection::MissingHostRow::__OUTPUT_SHAPE),
             // `impl Serialize for StatusItem`: an unresolved package has no
             // path, addr or output, but a package and an error.
             "StatusItem" => Hand(&[
@@ -1046,6 +1049,7 @@ mod tests {
                 ("plugin_feature_absent", "object?"),
                 ("plugin_feature_absent.plugin", "string"),
                 ("plugin_feature_absent.version", "string?"),
+                ("plugin_feature_absent.host", "string?"),
                 ("plugin_feature_absent.feature", "string"),
                 ("plugin_feature_absent.reason", "string"),
                 ("plugin_feature_absent.upgrade", "string?"),

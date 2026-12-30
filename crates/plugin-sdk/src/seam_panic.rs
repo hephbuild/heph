@@ -60,10 +60,10 @@ impl SeamLabel {
     }
 
     /// As [`panicked`](Self::panicked), for a component of `kind` that
-    /// panicked as it was asked for its name, so that no label can have it.
-    pub(crate) fn panicked_unnamed(plugin: &str, kind: &str, msg: &str) -> String {
+    /// panicked in the `method` that says its name, so that no label can have it.
+    pub(crate) fn panicked_unnamed(plugin: &str, kind: &str, method: &str, msg: &str) -> String {
         located(format!(
-            "plugin `{plugin}` panicked in a {kind} during name: {msg}"
+            "plugin `{plugin}` panicked in a {kind} during {method}: {msg}"
         ))
     }
 

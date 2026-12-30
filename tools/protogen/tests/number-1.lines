@@ -9,6 +9,7 @@ feature credential_source.sign_in side=plugin scope=component fallback=refuse
 feature driver side=plugin scope=connection fallback=drop
 feature function side=plugin scope=connection fallback=drop
 feature hook side=plugin scope=connection fallback=drop
+feature host side=plugin scope=connection fallback=drop
 feature plugin.assets side=heph scope=connection fallback=refuse link=1
 feature provider side=plugin scope=connection fallback=refuse
 feature run.attached side=heph scope=connection fallback=refuse link=1
@@ -173,6 +174,11 @@ field CheckRequest.1 name=credential type=message:Addr label=optional gate=base
 field CheckRequest.2 name=config type=message:Value label=optional gate=base
 field CheckRequest.3 name=env type=string,message:Value label=map gate=base
 field CheckRequest.4 name=files type=string,message:Value label=map gate=base
+field CheckRequiresReply.1 name=fits type=message:CheckRequiresReply.Fits label=oneof:answer gate=base
+field CheckRequiresReply.2 name=unmet type=string label=oneof:answer gate=base
+field CheckRequiresReply.3 name=misshapen type=string label=oneof:answer gate=base
+field CheckRequiresRequest.1 name=plugin type=string label=optional gate=base
+field CheckRequiresRequest.2 name=requires type=string label=optional gate=base
 field ChoiceOrigin.1 name=from type=enum:ChoiceFrom label=optional gate=base
 field ChoiceReply.1 name=value type=string label=optional gate=base
 field ChoiceRequest.1 name=id type=string label=optional gate=base
@@ -197,6 +203,7 @@ field Command.4 name=cwd type=bytes label=optional gate=base
 field Component.1 name=name type=string label=optional gate=base
 field Component.10 name=source type=message:SourceDecl label=oneof:kind gate=feature:credential_source
 field Component.11 name=backend type=message:BackendDecl label=oneof:kind gate=feature:cache_backend
+field Component.12 name=host type=message:HostDecl label=oneof:kind gate=feature:host
 field Component.2 name=object type=ref:component label=optional gate=base
 field Component.3 name=implements type=string label=repeated gate=base
 field Component.4 name=provider type=message:ProviderDecl label=oneof:kind gate=feature:provider
@@ -359,6 +366,12 @@ field HelperCall.2 name=args type=string label=repeated gate=base
 field HelperDecl.1 name=reads_request type=bool label=optional gate=base
 field Hint.1 name=kind type=enum:HintKind label=optional gate=base
 field Hint.2 name=text type=string label=optional gate=base
+field HostDecl.1 name=requires_summary type=string label=optional gate=base
+field HostDecl.2 name=every_kind type=message:HostDecl.EveryKind label=oneof:runs gate=base
+field HostDecl.3 name=kinds type=message:HostDecl.KindList label=oneof:runs gate=base
+field HostDecl.4 name=carries type=string label=repeated gate=base
+field HostDecl.5 name=answers_for_guests type=bool label=optional gate=base
+field HostDecl.KindList.1 name=names type=string label=repeated gate=base
 field HostEndpoint.1 name=loopback type=message:Loopback label=oneof:kind gate=base
 field HostEndpoint.2 name=helper_socket type=message:HostEndpoint.HelperSocket label=oneof:kind gate=base
 field HostEndpoint.HelperSocket.1 name=path type=bytes label=optional gate=base
@@ -499,6 +512,18 @@ field NextInputReply.2 name=stdin_end type=message:NextInputReply.StdinEnd label
 field NextInputReply.3 name=signal type=int32 label=oneof:input gate=base
 field NextInputReply.4 name=cont type=message:NextInputReply.Continue label=oneof:input gate=base
 field NoteDepRequest.1 name=addr type=message:Addr label=optional gate=base
+field OpenReply.1 name=hello type=bytes label=optional gate=base
+field OpenReply.2 name=root type=ref:plugin label=optional gate=base
+field OpenRequest.1 name=plugin type=string label=optional gate=base
+field OpenRequest.2 name=version type=string label=optional gate=base
+field OpenRequest.3 name=requires type=string label=optional gate=base
+field OpenRequest.4 name=entries type=message:OpenRequest.Entry label=repeated gate=base
+field OpenRequest.5 name=assets type=string,message:AssetReply label=map gate=base
+field OpenRequest.6 name=hello type=bytes label=optional gate=base
+field OpenRequest.7 name=heph type=ref:heph label=optional gate=base
+field OpenRequest.Entry.1 name=kind type=string label=optional gate=base
+field OpenRequest.Entry.2 name=asset type=string label=optional gate=base
+field OpenRequest.Entry.3 name=path type=string label=optional gate=base
 field Output.1 name=group type=string label=optional gate=base
 field Output.2 name=paths type=message:Path label=repeated gate=base
 field OutputArtifactRef.1 name=group type=string label=optional gate=base
@@ -914,6 +939,9 @@ message CallerProcess
 message Cancel cancel=1
 message CheckReply
 message CheckRequest
+message CheckRequiresReply
+message CheckRequiresReply.Fits
+message CheckRequiresRequest
 message ChoiceOrigin
 message ChoiceReply
 message ChoiceRequest
@@ -987,6 +1015,9 @@ message HelperCall
 message HelperDecl
 message Hint
 message HookDecl
+message HostDecl
+message HostDecl.EveryKind
+message HostDecl.KindList
 message HostEndpoint
 message HostEndpoint.HelperSocket
 message HostRewrite
@@ -1048,6 +1079,9 @@ message NoObject
 message NoteDepReply
 message NoteDepRequest
 message NullValue
+message OpenReply
+message OpenRequest
+message OpenRequest.Entry
 message Output
 message OutputArtifactRef
 message PackagePagesNextReply
@@ -1254,6 +1288,8 @@ op 62 name=source_cx.state_read to=heph kind=start req=StateReadRequest reply=St
 op 63 name=source_cx.state_write to=heph kind=start req=StateWriteRequest reply=StateWriteReply gate=base
 op 64 name=source_cx.state_remove to=heph kind=start req=StateRemoveRequest reply=StateRemoveReply gate=base
 op 65 name=backend_cx.material to=heph kind=start req=MaterialRequest reply=MaterialReply gate=base
+op 66 name=host.check_requires to=plugin kind=start req=CheckRequiresRequest reply=CheckRequiresReply gate=feature:host
+op 67 name=host.open to=plugin kind=start req=OpenRequest reply=OpenReply gate=feature:host
 op 7 name=provider.get to=plugin kind=start req=GetRequest reply=GetReply gate=feature:provider
 op 8 name=provider.probe to=plugin kind=start req=ProviderProbeRequest reply=ProviderProbeReply gate=feature:provider
 op 9 name=driver.parse to=plugin kind=start req=ParseRequest reply=ParseReply gate=feature:driver

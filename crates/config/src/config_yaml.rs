@@ -84,12 +84,12 @@ pub struct ConfigYaml {
     pub home_dir: Option<PathBuf>,
     /// Every provider/driver — built-in or external — is declared as a single
     /// `plugin`. A `builtin:` entry selects a compiled-in plugin by name; a
-    /// `path:`/`url:` entry points at a `*-plugin.json` manifest for a loadable
+    /// `path:`/`url:` entry points at a `plugin-*.json` manifest for a loadable
     /// cdylib. Each carries an `options:` map passed to plugin construction.
     #[schemars(
         description = "The plugins this workspace loads: every provider and driver comes from \
                        one. `builtin:` names one compiled into heph; `path:` or `url:` points at \
-                       a `*-plugin.json` manifest. Each entry's `options:` is passed to the plugin."
+                       a `plugin-*.json` manifest. Each entry's `options:` is passed to the plugin."
     )]
     #[serde(default)]
     #[schemars(transform = crate::schema::empty_is_null)]
@@ -958,8 +958,8 @@ pub enum LockBackendConfig {
 /// plugins:
 ///   - builtin: buildfile
 ///     options: { patterns: [BUILD] }
-///   - path: tools/heph-go-plugin.json
-///   - url: https://…/heph-go-plugin.json
+///   - path: tools/plugin-go.json
+///   - url: https://…/plugin-go.json
 ///     checksum: sha256:9f86d0…
 /// ```
 ///
@@ -973,8 +973,9 @@ pub enum LockBackendConfig {
 /// a full trust chain: config pins the manifest, the manifest pins each asset.
 ///
 /// `remote_cache_writes: true` (on a `path:` entry only) keeps remote-cache
-/// writes on while this plugin provides drivers or runners from a `local`
-/// asset; without it such a plugin turns them off (D30).
+/// writes on although this plugin has a `local` asset; without it, such a plugin
+/// turns them off if it provides drivers or runners, or the host of a plugin
+/// that does (D30).
 ///
 /// A `host:` key is refused: the manifest names the host each entry runs on,
 /// never the user (I2).
@@ -1105,8 +1106,8 @@ impl<'de> Deserialize<'de> for PluginSpec {
 /// What plugin to load — internal representation of an entry's inline
 /// `builtin:`/`path:`/`url:` source (see [`PluginSpec`]).
 /// - `builtin`: a compiled-in plugin by name (e.g. `buildfile`, `exec`).
-/// - `path`: a local `*-plugin.json` manifest (relative to the workspace root).
-/// - `url`: a remote `*-plugin.json` manifest.
+/// - `path`: a local `plugin-*.json` manifest (relative to the workspace root).
+/// - `url`: a remote `plugin-*.json` manifest.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PluginIdentifier {
     Builtin(String),
@@ -1383,7 +1384,7 @@ plugins:
       path:
         - /usr/sbin
         - /usr/bin
-  - path: .heph3/heph-go-plugin.json
+  - path: .heph3/plugin-go.json
     options:
       gotool: //tools/heph:go
 "#;
@@ -1406,7 +1407,7 @@ plugins:
         assert_eq!(patterns, vec!["BUILD2".to_string(), "*.BUILD2".to_string()]);
         assert_eq!(
             cfg.plugins[2].identifier,
-            PluginIdentifier::Path(".heph3/heph-go-plugin.json".into())
+            PluginIdentifier::Path(".heph3/plugin-go.json".into())
         );
     }
 
@@ -2239,8 +2240,8 @@ plugins:
 plugins:
   - builtin: buildfile
     options: { patterns: [BUILD] }
-  - path: .heph3/heph-go-plugin.json
-  - url: https://example.com/heph-go-plugin.json
+  - path: .heph3/plugin-go.json
+  - url: https://example.com/plugin-go.json
     checksum: sha256:00
 "#;
         let cfg: ConfigYaml = serde_yaml::from_str(yaml).expect("parse");
@@ -2250,11 +2251,11 @@ plugins:
         );
         assert_eq!(
             cfg.plugins[1].identifier,
-            PluginIdentifier::Path(".heph3/heph-go-plugin.json".into())
+            PluginIdentifier::Path(".heph3/plugin-go.json".into())
         );
         assert_eq!(
             cfg.plugins[2].identifier,
-            PluginIdentifier::Url("https://example.com/heph-go-plugin.json".into())
+            PluginIdentifier::Url("https://example.com/plugin-go.json".into())
         );
     }
 

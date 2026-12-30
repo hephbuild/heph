@@ -31,6 +31,7 @@ pub mod hasync;
 pub mod hmemoizer;
 pub mod htplatform;
 pub mod htvalue;
+pub mod panics;
 pub mod paths;
 pub mod pending;
 pub mod process;

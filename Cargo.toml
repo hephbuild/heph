@@ -25,6 +25,7 @@ members = [
     "crates/plugin",
     "crates/plugin-abi",
     "crates/plugin-link-native",
+    "crates/host-api",
     "crates/plugin-runtime",
     "crates/plugin-testkit",
     "crates/plugin-example",
@@ -60,6 +61,7 @@ members = [
     "crates/plugin-entrypoint-test-cdylib",
     "crates/plugin-test-fixture",
     "crates/plugin-test-fixture-cdylib",
+    "crates/plugin-wasm-cdylib",
     "crates/telemetry",
     "crates/tui",
     "crates/lock",
@@ -98,6 +100,11 @@ debug = "line-tables-only"
 
 [profile.dev.package."*"]
 debug = false
+
+# C, and slow without: a test that packs a plugin compresses its library for a minute.
+[profile.dev.package.zstd-sys]
+debug = false
+opt-level = 3
 
 [profile.profiling]
 inherits = "release"
@@ -289,12 +296,27 @@ proc-macro2 = "1"
 hengine = { package = "engine", path = "crates/engine", features = ["test-support"] }
 # What the library of `tests/fixture/` is written with.
 hdriver-support = { package = "driver-support", path = "crates/driver-support" }
-plugin-sdk = { path = "crates/plugin-sdk" }
+plugin-sdk = { path = "crates/plugin-sdk", features = ["unstable-relay"] }
+# `built::example`: finds that library.
+hplugin-runtime = { package = "plugin-runtime", path = "crates/plugin-runtime", features = ["test-support"] }
 
 # The plugin `tests/root/limited_plugin_cli.rs` loads as a real library.
 [[example]]
 name = "attached_plugin"
 path = "tests/fixture/attached_plugin.rs"
+crate-type = ["cdylib"]
+
+# Its guests hang while they start, for `tests/root/tool_plugin_hosts_cli.rs`.
+[[example]]
+name = "hanging_host"
+path = "tests/fixture/hanging_host.rs"
+crate-type = ["cdylib"]
+
+# The one that `docs/PLUGINS.md` shows for a host, loaded by
+# `tests/root/tool_plugin_hosts_cli.rs`.
+[[example]]
+name = "text_host"
+path = "tests/fixture/text_host.rs"
 crate-type = ["cdylib"]
 
 # Fork with three fixes the TUI depends on:

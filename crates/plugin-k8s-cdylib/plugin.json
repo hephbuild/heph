@@ -1,0 +1,31 @@
+{
+  "manifest": 1,
+  "name": "k8s",
+  "version": "0.0.0-dev",
+  "host": {
+    "name": "core.native"
+  },
+  "entries": {
+    "functions": "lib",
+    "presenters": "lib"
+  },
+  "assets": {
+    "lib": [
+      {
+        "os": "darwin",
+        "arch": "arm64",
+        "local": "plugin-k8s_darwin_arm64.dylib"
+      },
+      {
+        "os": "linux",
+        "arch": "amd64",
+        "local": "plugin-k8s_linux_amd64.so"
+      },
+      {
+        "os": "linux",
+        "arch": "arm64",
+        "local": "plugin-k8s_linux_arm64.so"
+      }
+    ]
+  }
+}

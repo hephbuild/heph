@@ -7,6 +7,8 @@ mod all_off;
 mod asks;
 #[path = "library/assets.rs"]
 mod assets;
+#[path = "library/by_hand.rs"]
+mod by_hand;
 #[path = "library/caches.rs"]
 mod caches;
 #[path = "library/declares.rs"]
@@ -25,10 +27,14 @@ mod features;
 mod features_off;
 #[path = "library/functions.rs"]
 mod functions;
+#[path = "library/guests.rs"]
+mod guests;
 #[path = "library/hello.rs"]
 mod hello;
 #[path = "library/hooks.rs"]
 mod hooks;
+#[path = "library/hosted.rs"]
+mod hosted;
 #[path = "library/kept.rs"]
 mod kept;
 #[path = "library/laid_out.rs"]
@@ -53,6 +59,8 @@ mod outputs;
 mod packs;
 #[path = "library/presenters.rs"]
 mod presenters;
+#[path = "library/relayed.rs"]
+mod relayed;
 #[path = "library/remote.rs"]
 mod remote;
 #[path = "library/rewrites.rs"]
@@ -63,6 +71,8 @@ mod runners;
 mod runs;
 #[path = "library/settings.rs"]
 mod settings;
+#[path = "library/slow.rs"]
+mod slow;
 #[path = "library/source_ends.rs"]
 mod source_ends;
 #[path = "library/sources.rs"]
@@ -98,7 +108,7 @@ use std::io::{BufRead as _, BufReader, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
-use std::sync::{Arc, Mutex, Once, OnceLock};
+use std::sync::{Arc, Mutex, Once};
 use std::time::Duration;
 use tokio::runtime::Handle;
 use tracing::field::{Field, Visit};
@@ -107,75 +117,12 @@ use tracing_subscriber::layer::{Context, Layer, SubscriberExt as _};
 
 /// What cargo built of `fixture/plugin.rs`, beside this test.
 fn library() -> PathBuf {
-    use std::env::consts::{DLL_PREFIX, DLL_SUFFIX};
-    let exe = std::env::current_exe().expect("this test's path");
-    let name = format!("examples/{DLL_PREFIX}host_fixture{DLL_SUFFIX}");
-    let mut found = exe.ancestors().map(|dir| dir.join(&name));
-    let found = found.find(|library| library.exists());
-    let library = found.ok_or(RUN).expect("the library is not built");
-    static STALE: OnceLock<Option<PathBuf>> = OnceLock::new();
-    let changed = || changed_since(&library).expect("what the library was built from");
-    let stale = STALE.get_or_init(changed).as_deref();
-    assert!(
-        stale.is_none(),
-        "{library:?} is stale: {stale:?} has changed since; {RUN}"
-    );
-    library
+    built("host_fixture")
 }
 
-/// Only this builds the library. With a test's name, `--test` or `--example`, cargo leaves the one
-/// that was there, whatever has changed since; the same with `--no-run` before that helps.
-const RUN: &str = "run all tests of the crate, with no name: \
-                   cargo test -p plugin-runtime";
-
-/// A file that `library` was built from and that is newer, or is no more. Cargo has the list beside
-/// it, with the files of every crate of the workspace that is in it.
-fn changed_since(library: &Path) -> anyhow::Result<Option<PathBuf>> {
-    use anyhow::Context as _;
-    let list = library.with_extension("d");
-    let list = std::fs::read_to_string(&list).with_context(|| list.display().to_string())?;
-    let list = list.trim_end().split_once(": ");
-    let (_, sources) = list.context("cargo's list is not `library: sources`")?;
-    let built = library.metadata().and_then(|library| library.modified());
-    let built = built.context("when the library was built")?;
-    // A space in a path has a backslash before it.
-    let sources = sources.replace("\\ ", "\0");
-    let mut sources = sources.split(' ').map(|path| path.replace('\0', " "));
-    let changed = |path: &String| {
-        let at = std::fs::metadata(path).and_then(|source| source.modified());
-        at.map_or(true, |at| at > built)
-    };
-    Ok(sources.find(changed).map(PathBuf::from))
-}
-
-/// Else the tests that one runs by name are of the plugin as it was.
-#[test]
-fn a_library_older_than_a_source_is_stale() {
-    let dir = tempfile::tempdir().expect("a directory");
-    let [library, first, second] =
-        ["libit.so", "first.rs", "a second.rs"].map(|name| dir.path().join(name));
-    let at = |path: &Path, second: u64| {
-        let file = std::fs::File::create(path).expect("a file");
-        let time = std::time::UNIX_EPOCH + Duration::from_secs(second);
-        file.set_modified(time).expect("its time");
-    };
-    let list = format!(
-        "{}: {} {}\n",
-        library.display(),
-        first.display(),
-        second.display().to_string().replace(' ', "\\ ")
-    );
-    std::fs::write(dir.path().join("libit.d"), list).expect("the list");
-    let changed = || changed_since(&library).expect("a list and a library");
-
-    at(&library, 5);
-    at(&first, 4);
-    at(&second, 5);
-    assert_eq!(changed(), None);
-    at(&second, 6);
-    assert_eq!(changed(), Some(second));
-    std::fs::remove_file(&first).expect("no source");
-    assert_eq!(changed(), Some(first));
+/// The example `name` of this crate, which is a plugin.
+fn built(name: &'static str) -> PathBuf {
+    plugin_runtime::built::example("plugin-runtime", name).expect("the library")
 }
 
 /// Compiles `source`, C, into a library in `dir`. What it calls may be nowhere. A missing compiler
@@ -212,8 +159,12 @@ fn given(name: &str, home: &Path) -> Load {
     }
 }
 
+/// As a library of its own, or behind a relay ([`relayed`]).
 fn load(library: &Path, given: &Load, runtime: Handle) -> anyhow::Result<Loaded> {
-    plugin_runtime::load::load(library, given, runtime)
+    match relayed::is_on() {
+        true => relayed::load(library, given, runtime),
+        false => plugin_runtime::load::load(library, given, runtime),
+    }
 }
 
 /// Its manifest says what its hello does, or it is refused before anything of the plugin is made.
@@ -403,7 +354,7 @@ async fn a_target_comes_out_of_a_library() {
     let found = get(&provider, "//a:source").await.expect("a target");
     assert!(
         says(&found) == Some(include_str!("../fixture/plugin.rs")),
-        "the library is stale; {RUN}"
+        "the library is stale"
     );
     let found = get(&provider, "//a:thread").await.expect("a target");
     assert_eq!(found.target_spec.addr.to_string(), "//a:thread");
@@ -416,8 +367,8 @@ async fn a_target_comes_out_of_a_library() {
     let Err(GetError::Other(why)) = get(&provider, "//a:fails").await else {
         panic!("it fails");
     };
-    let texts: Vec<String> = why.chain().map(ToString::to_string).collect();
-    assert_eq!(texts, ["reading the target", "no such file"]);
+    let words = words_of("fixture", &why);
+    assert_eq!(words, "reading the target: no such file");
 }
 
 /// What stops it before heph has a component of it is the error: that `create` failed or panicked, or a
@@ -742,6 +693,7 @@ async fn a_cancel_reaches_the_plugin() {
     let Ok(Err(GetError::Other(why))) = tokio::time::timeout(LONG, call).await else {
         panic!("it stops with an error");
     };
+    // In its own words, also of a guest: a stop is no failure of the plugin's.
     assert_eq!(why.to_string(), "stopped, timed out: false");
 }
 
@@ -761,6 +713,35 @@ async fn failure_under(
     why.expect("it fails")
 }
 
+/// `text`, which tells of a failed call of the plugin `name`. Of a guest, heph says before the plugin's
+/// words who it is and on which host. That has to be there, once, and is left out here, so that a test
+/// says the same of both.
+#[track_caller]
+fn without_guest(name: &str, text: &str) -> String {
+    match relayed::is_on() {
+        true => without_name(name, "", text),
+        false => text.to_owned(),
+    }
+}
+
+/// [`without_guest`] where heph names every plugin: as `loaded` if it is no guest.
+#[track_caller]
+fn without_name(name: &str, loaded: &str, text: &str) -> String {
+    let guest = format!("plugin {name:?} (on host \"passes.passes\" of plugin \"passes\"): ");
+    let named = if relayed::is_on() { &guest } else { loaded };
+    assert_eq!(text.matches(named).count(), 1, "{text}");
+    text.replace(named, "")
+}
+
+/// [`without_guest`] of all of `why`, where the guest is what it starts with.
+#[track_caller]
+fn words_of(name: &str, why: &anyhow::Error) -> String {
+    let words = format!("{why:#}");
+    let own = without_guest(name, &words);
+    assert!(words.ends_with(&own), "{words}");
+    own
+}
+
 /// heph asks an error what it is, and not what it says. Where it was made, and who made it, is heph's
 /// to say.
 #[tokio::test(flavor = "multi_thread")]
@@ -771,7 +752,7 @@ async fn a_plugins_error_keeps_its_type() {
     assert_eq!(said.message, "bad name");
     assert_eq!(said.stage, Stage::Spec);
     assert_eq!(said.plugin.as_deref(), Some("fixture"));
-    assert_eq!(why.to_string(), "reading the target");
+    assert!(words_of("fixture", &why).starts_with("reading the target"));
 
     let why = failure(&provider, request("//a:exits")).await;
     assert_eq!(process_exit(&why), Some(Exit::Code(3)));
@@ -799,8 +780,7 @@ async fn a_cancel_that_heph_did_not_ask_for_is_a_failure() {
     let provider = provider();
     let why = failure(&provider, request("//a:gives_up")).await;
     assert!(!is_cancelled(&why), "{why:#}");
-    let texts: Vec<String> = why.chain().map(ToString::to_string).collect();
-    assert_eq!(texts, ["giving up", "cancelled"]);
+    assert_eq!(words_of("fixture", &why), "giving up: cancelled");
 
     let why = loaded("gives_up").expect_err("no plugin");
     assert!(!is_cancelled(&why), "{why:#}");
@@ -877,8 +857,8 @@ async fn hephs_error_keeps_its_type_through_a_plugin() {
     assert_eq!(said.stage, Stage::Spec);
     assert_eq!(said.plugin.as_deref(), Some("fixture"));
     // An error has one type. The exit is words under the diagnostic.
-    let texts: Vec<String> = why.chain().map(ToString::to_string).collect();
-    assert_eq!(texts, [blames, "process exited with status 3"]);
+    let words = format!("{blames}: process exited with status 3");
+    assert_eq!(words_of("fixture", &why), words);
 }
 
 /// heph, which panics whatever it is asked.
@@ -913,10 +893,11 @@ async fn a_panic_of_hephs_says_that_it_is() {
             ..request(addr)
         };
         let why = failure(&provider, request).await;
-        let texts: Vec<String> = why.chain().map(ToString::to_string).collect();
-        let blames = format!("plugin `fixture`: host callback `{question}` failed");
-        let panicked = "heph panicked while it worked for a plugin: a bug in heph";
-        assert_eq!(texts, [blames.as_str(), panicked]);
+        let says = format!(
+            "plugin `fixture`: host callback `{question}` failed: heph panicked while it worked \
+             for a plugin: a bug in heph"
+        );
+        assert_eq!(words_of("fixture", &why), says);
     }
 }
 
@@ -930,7 +911,7 @@ async fn a_panic_is_an_error() {
     let Err(GetError::Other(why)) = get(&provider, "//a:panics").await else {
         panic!("it fails");
     };
-    let why = why.to_string();
+    let why = words_of("fixture", &why);
     assert!(why.starts_with(PANIC), "{why}");
     get(&provider, "//a:thread").await.expect("a target");
 }

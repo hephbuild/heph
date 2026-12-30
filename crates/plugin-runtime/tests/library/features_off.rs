@@ -211,7 +211,7 @@ fn every_feature_has_a_row() {
          build is the same without it"
     );
     assert_eq!(rows, all, "each has one row");
-    assert_eq!(all.len(), 16);
+    assert_eq!(all.len(), 17);
     for feature in f::ALL {
         let Feature { name, since, .. } = feature;
         assert_eq!(
@@ -317,8 +317,10 @@ async fn without_a_feature_that_is_refused_only_its_use_is() {
             let says = |text: &str| why.as_ref().is_some_and(|why| why.contains(text));
             // The use that is a target's is said of the target, once. What a failed run is wrapped in
             // has no text.
-            let of_a_target = format!(": //a:script_attached: plugin \"drives\": {sentence}.");
-            let said = name != "run.attached" || why.as_ref() == Some(&of_a_target);
+            let of_a_target = format!(": //a:script_attached: {sentence}.");
+            let is_said =
+                |why: &String| without_name("drives", "plugin \"drives\": ", why) == of_a_target;
+            let said = name != "run.attached" || why.as_ref().is_some_and(is_said);
             if !says(&sentence) || says("its author") || !said {
                 wrong.push(format!("{name}, {used}: {why:?}"));
             }

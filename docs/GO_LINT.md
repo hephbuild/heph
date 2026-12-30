@@ -29,12 +29,25 @@ golangci-lint lints only the ordinary build, so a lint target addressed with
 
 Because it links golangci-lint, which is GPL-3.0, heph-govet is licensed
 GPL-3.0-only (`tools/heph-govet/LICENSE` and `README.md`); the rest of heph is
-not, and runs it as a separate program. Each release publishes
-`heph-govet_LICENSE`, `heph-govet_THIRD_PARTY_NOTICES` (every module it links,
-with its license text), `heph-govet_source.tar.gz` (the source of
-`tools/heph-govet` the binaries were built from, reproducible from the tree)
-and `heph-govet_SOURCE` (which points at the tarball and names the commit)
-beside the `heph-govet_<os>_<arch>` binaries.
+not, and runs it as a separate program.
+
+heph-govet is part of the go plugin: its asset `govet`, which heph downloads
+when something first lints or formats, and again only once it has changed. In a
+release that is one archive for each platform,
+`plugin-go-govet_<os>_<arch>.tar.zst`, and what the GPL asks for is in the same
+archive as the binary: `LICENSE`, `THIRD_PARTY_NOTICES` (every module it links,
+with its license text) and `source.tar.gz` (the source it was built from).
+
+The key of a lint or format target holds the whole archive. So
+`tools/heph-govet/package.sh` makes the same bytes of the same source, whatever
+the commit, and a heph release that does not change heph-govet lints nothing
+again.
+
+To run another one, name a target that builds it in the plugin's `govet` option,
+as heph's own repository does with `//tools/heph-govet:build`. A plugin that you
+build yourself has no heph-govet until you build that too:
+`install-go-plugin` does both, and without it everything but lint and format
+works.
 
 ## Why a finding was or was not reported
 

@@ -112,12 +112,12 @@ use them in a real setup:
 
 | Plugin | Manifest | Provides | Page |
 |---|---|---|---|
-| `aws` | `heph-aws-plugin` | the `aws` presenter and kind; `heph.aws.sso_profile`, `ecr_login`, `process`, `web_identity` | [docs/plugins/aws.md](plugins/aws.md) |
-| `gcp` | `heph-gcp-plugin` | the `gcp` presenter; `heph.gcp.access_token`, `token_env`, `workload_identity` | [docs/plugins/gcp.md](plugins/gcp.md) |
-| `k8s` | `heph-k8s-plugin` | the `k8s.kubernetes` presenter; `heph.k8s.exec_credential` | [docs/plugins/k8s.md](plugins/k8s.md) |
-| `oci` | `heph-oci-plugin` | the `oci.docker` presenter; `heph.oci.docker`; the registry drivers' credentials | [docs/plugins/oci.md](plugins/oci.md) |
-| `gh` | `heph-gh-plugin` | the `gh.git` presenter; the `gh.app_token` source; `heph.gh.cli_token`, `job_token`, `actions_id_token`, `app_token`, `present`, `git`, `netrc`; the `gh.actions` CI detector and identity-token provider | [docs/plugins/gh.md](plugins/gh.md) |
-| `azure` | `heph-azure-plugin` | `heph.azure.workload` (no presenter: it presents through `auth`'s template presenter); the `az://` cache backend | [docs/plugins/azure.md](plugins/azure.md) |
+| `aws` | `plugin-aws` | the `aws` presenter and kind; `heph.aws.sso_profile`, `ecr_login`, `process`, `web_identity` | [docs/plugins/aws.md](plugins/aws.md) |
+| `gcp` | `plugin-gcp` | the `gcp` presenter; `heph.gcp.access_token`, `token_env`, `workload_identity` | [docs/plugins/gcp.md](plugins/gcp.md) |
+| `k8s` | `plugin-k8s` | the `k8s.kubernetes` presenter; `heph.k8s.exec_credential` | [docs/plugins/k8s.md](plugins/k8s.md) |
+| `oci` | `plugin-oci` | the `oci.docker` presenter; `heph.oci.docker`; the registry drivers' credentials | [docs/plugins/oci.md](plugins/oci.md) |
+| `gh` | `plugin-gh` | the `gh.git` presenter; the `gh.app_token` source; `heph.gh.cli_token`, `job_token`, `actions_id_token`, `app_token`, `present`, `git`, `netrc`; the `gh.actions` CI detector and identity-token provider | [docs/plugins/gh.md](plugins/gh.md) |
+| `azure` | `plugin-azure` | `heph.azure.workload` (no presenter: it presents through `auth`'s template presenter); the `az://` cache backend | [docs/plugins/azure.md](plugins/azure.md) |
 
 Each needs its entry in `plugins:` in `.hephconfig` (see "What to list in
 `plugins:`").
@@ -2338,7 +2338,7 @@ A workspace with such a cache adds the plugin's manifest to `plugins:`:
 
 ```yaml
 plugins:
-  - url: https://github.com/hephbuild/heph-artifacts-v1/releases/download/<version>/heph-aws-plugin.json
+  - url: https://github.com/hephbuild/heph-artifacts-v1/releases/download/<version>/plugin-aws.json
 caches:
   shared:
     uri: s3://bucket/prefix

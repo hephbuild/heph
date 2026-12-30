@@ -28,8 +28,126 @@ fn opts(root: &Path) -> PackOptions {
     PackOptions {
         out: root.join("dist"),
         dir_encoding: DirEncoding::TarZstd,
+        version: None,
         base_url: None,
     }
+}
+
+/// `--version` is what a release is published as; the development manifest
+/// stays as it is.
+#[test]
+fn pack_publishes_the_version_it_is_given() {
+    let (_dir, root) = dev(r#"{"src": [{"local": "src"}]}"#);
+    let manifest = root.join("plugin.json");
+    let before = std::fs::read(&manifest).expect("read");
+    let version = Some("2.3.4".to_owned());
+    let options = PackOptions {
+        version,
+        ..opts(&root)
+    };
+    let packed = pack(&manifest, &options).expect("packs");
+    assert_eq!(packed.version, "2.3.4");
+    let text = std::fs::read_to_string(&packed.manifest).expect("read");
+    let doc: Value = serde_json::from_str(&text).expect("json");
+    assert_eq!(doc["version"], "2.3.4");
+    assert_eq!(std::fs::read(&manifest).expect("read"), before);
+}
+
+/// A folder's manifest is `plugin.json`, or one named as `pack` names it.
+#[test]
+fn a_folder_is_searched_for_its_one_manifest() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let write = |name: &str| std::fs::write(dir.path().join(name), "{}").expect("write");
+    for other in ["x-plugin.json", "plugin-x.json.sha256", "plugins.json"] {
+        write(other);
+    }
+    let err = find_manifest(dir.path()).expect_err("none is a manifest");
+    assert!(err.to_string().contains("plugin-<name>.json"), "{err}");
+    write("plugin-x.json");
+    let found = find_manifest(dir.path()).expect("the one");
+    assert_eq!(found, dir.path().join("plugin-x.json"));
+    write("plugin.json");
+    let err = find_manifest(dir.path()).expect_err("two");
+    assert!(
+        err.to_string().contains("(plugin-x.json, plugin.json)"),
+        "{err}"
+    );
+}
+
+/// A release with one platform missing would be a plugin that this platform
+/// cannot load.
+#[test]
+fn pack_names_the_platform_whose_file_is_missing() {
+    let (_dir, root) = dev(r#"{"src": [{"local": "src"}], "tool": [
+        {"os": "linux", "arch": "amd64", "local": "tool_amd64"},
+        {"os": "linux", "arch": "arm64", "local": "tool_arm64"}]}"#);
+    std::fs::write(root.join("tool_amd64"), "tool").expect("write");
+    let err = pack(&root.join("plugin.json"), &opts(&root)).expect_err("a file is missing");
+    let err = format!("{err:#}");
+    let missing = root.join("tool_arm64");
+    let at = format!("local asset tool for linux/arm64 ({}): ", missing.display());
+    assert!(
+        err.starts_with("plugin \"p\" (manifest ") && err.contains(&at),
+        "{err}"
+    );
+    assert!(!root.join("dist").exists(), "nothing written");
+}
+
+/// The window reaches over a whole file, which the level alone does not do,
+/// and heph's decoder takes the largest one.
+#[test]
+fn heph_decodes_the_window_that_pack_compresses_with() {
+    // Nothing in it repeats, but for all of it 10 MiB on: too far for the level.
+    let mut state = 1u64;
+    let mut random = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state.to_le_bytes()
+    };
+    let block: Vec<u8> = std::iter::repeat_with(&mut random)
+        .take(1 << 16)
+        .flatten()
+        .collect();
+    let mut tool = block.clone();
+    tool.resize(10 << 20, 0);
+    tool.extend_from_slice(&block);
+
+    let (_dir, root) = dev(r#"{"src": [{"local": "src"}], "tool": [{"local": "tool"}]}"#);
+    std::fs::write(root.join("tool"), &tool).expect("write");
+    pack(&root.join("plugin.json"), &opts(&root)).expect("packs");
+    let packed = std::fs::read(root.join("dist/plugin-p-tool.zst")).expect("read");
+    assert!(
+        packed.len() < block.len() * 3 / 2,
+        "the second block is not matched: {}",
+        packed.len()
+    );
+    // As the plugin store does it.
+    let decoded = |packed: &[u8]| {
+        let [from, to] = ["packed", "decoded"].map(|name| root.join(name));
+        std::fs::write(&from, packed).expect("write");
+        let opts = archive::decode::DecodeOptions {
+            limits: archive::Limits {
+                max_bytes: MAX_ASSET_BYTES,
+                max_entries: 1,
+            },
+            executable: false,
+        };
+        archive::decode(&from, archive::Encoding::Zstd, &to, opts, &|| false)
+            .expect("heph decodes it");
+        let bytes = std::fs::read(&to).expect("read");
+        std::fs::remove_file(&to).expect("remove");
+        bytes
+    };
+    assert!(decoded(&packed) == tool, "the same bytes");
+
+    let largest = compression(MAX_ASSET_BYTES);
+    assert_eq!(largest.long_window, Some(27));
+    let mut encoder = largest.encoder(Vec::new()).expect("a stream");
+    encoder.write_all(b"small").expect("write");
+    // Without this, the end of the input is known and shrinks the window.
+    encoder.flush().expect("flush");
+    assert_eq!(decoded(&encoder.finish().expect("finish")), b"small");
 }
 
 /// A symlink, or two names one case-insensitive filesystem holds as one
@@ -80,7 +198,7 @@ fn pack_publishes_dot_without_manifest_or_output() {
     std::fs::create_dir_all(root.join("dist")).expect("mkdir");
     std::fs::write(root.join("dist/stale"), "x").expect("write");
     let packed = pack(&root.join("plugin.json"), &opts(&root)).expect("packs");
-    assert_eq!(packed.manifest, root.join("dist/p-plugin.json"));
+    assert_eq!(packed.manifest, root.join("dist/plugin-p.json"));
     let names: Vec<String> = packed
         .files
         .iter()
@@ -94,19 +212,23 @@ fn pack_publishes_dot_without_manifest_or_output() {
         .collect();
     assert_eq!(
         names,
-        ["p-src.tar.zst", "p-plugin.json", "p-plugin.json.sha256"]
+        [
+            "plugin-p-src.tar.zst",
+            "plugin-p.json",
+            "plugin-p.json.sha256"
+        ]
     );
     let text = std::fs::read_to_string(&packed.manifest).expect("read");
     let doc: Value = serde_json::from_str(&text).expect("json");
     assert_eq!(doc["entries"]["functions"], "src/src/functions.star");
-    assert_eq!(doc["assets"]["src"][0]["url"], "p-src.tar.zst");
+    assert_eq!(doc["assets"]["src"][0]["url"], "plugin-p-src.tar.zst");
     assert_eq!(doc["assets"]["src"][0]["encoding"], "tar+zstd");
     assert_eq!(
-        std::fs::read_to_string(root.join("dist/p-plugin.json.sha256")).expect("read"),
+        std::fs::read_to_string(root.join("dist/plugin-p.json.sha256")).expect("read"),
         format!("{}\n", sha256_bytes(text.as_bytes()))
     );
 
-    let tar = zstd::decode_all(File::open(root.join("dist/p-src.tar.zst")).expect("open"))
+    let tar = zstd::decode_all(File::open(root.join("dist/plugin-p-src.tar.zst")).expect("open"))
         .expect("unzstd");
     let mut entries: Vec<String> = tar::Archive::new(tar.as_slice())
         .entries()
@@ -250,29 +372,33 @@ fn pack_refuses_a_url_for_a_library() {
     }
 }
 
-/// Only `pack` reads a manifest whose `core.native` says no `requires`, and of
-/// no other host.
+/// Only a manifest from disk may leave out the `requires` of `core.native`, and
+/// of no other host.
 #[test]
-fn only_pack_fills_in_what_a_library_requires() {
+fn a_manifest_from_disk_may_leave_requires_to_the_library() {
     let dir = hcore::fsutil::tempdir().expect("tempdir");
     let root = dir.path().join("p");
-    let variants = serde_json::json!([{"local": "libp.so"}]);
-    let parsed = |host: &str, origin| {
+    let checksum = format!("sha256:{}", "0".repeat(64));
+    let url = serde_json::json!([{"url": "https://h/lib", "checksum": checksum}]);
+    let local = serde_json::json!([{"local": "libp.so"}]);
+    let parsed = |host: &str, variants: &Value, origin| {
         let host = serde_json::json!({"name": host});
-        let path = native(&root, ELSEWHERE, &host, &variants);
+        let path = native(&root, ELSEWHERE, &host, variants);
         let bytes = std::fs::read(path).expect("read");
         manifest::parse_manifest_bytes(&bytes, "m", origin).map_err(|e| e.to_string())
     };
     assert_eq!(
-        parsed("core.native", ManifestOrigin::Path).unwrap_err(),
+        parsed("core.native", &url, ManifestOrigin::Url).unwrap_err(),
         "plugin \"p\" (manifest m): host core.native has no requires; heph tool probe-native \
          <library> prints the requires of a built library"
     );
-    assert_eq!(
-        parsed("buildfile.starlark", ManifestOrigin::Pack).unwrap_err(),
-        "plugin \"p\" (manifest m): host buildfile.starlark has no requires"
-    );
-    parsed("core.native", ManifestOrigin::Pack).expect("pack reads it");
+    for origin in [ManifestOrigin::Pack, ManifestOrigin::Path] {
+        assert_eq!(
+            parsed("buildfile.starlark", &local, origin).unwrap_err(),
+            "plugin \"p\" (manifest m): host buildfile.starlark has no requires"
+        );
+        parsed("core.native", &local, origin).expect("the library says it");
+    }
 }
 
 /// `pack` publishes no `requires` that no heph loads: the version string of
@@ -387,12 +513,26 @@ fn pack_refuses_unknown_entry_kind() {
     assert!(
         err.ends_with(
             "entries key \"function\" is not known to this heph; use one of providers, drivers, \
-             functions, hooks, runners, presenters, sources, cache_backends, or a heph that knows \
-             it"
+             functions, hooks, runners, presenters, sources, cache_backends, hosts, or a heph \
+             that knows it"
         ),
         "{err}"
     );
     assert!(!opts.out.exists(), "nothing written");
+}
+
+/// `list` and `check` show it, and the author wrote it for the release.
+#[test]
+fn pack_keeps_the_description() {
+    let (_dir, root) = dev(r#"{"src": [{"local": "src"}]}"#);
+    let manifest = root.join("plugin.json");
+    let text = std::fs::read_to_string(&manifest).expect("read");
+    let text = text.replacen('{', r#"{"description": "Greets", "#, 1);
+    std::fs::write(&manifest, text).expect("write");
+    let packed = pack(&manifest, &opts(&root)).expect("packs");
+    let text = std::fs::read_to_string(&packed.manifest).expect("read");
+    let doc: Value = serde_json::from_str(&text).expect("json");
+    assert_eq!(doc["description"], "Greets");
 }
 
 /// An asset at an absolute `https` url is published as written, `executable`
@@ -414,9 +554,12 @@ fn pack_keeps_absolute_urls() {
     let text = std::fs::read_to_string(&packed.manifest).expect("read");
     let doc: Value = serde_json::from_str(&text).expect("json");
     let at_url: Value = serde_json::from_str(&at_url).expect("json");
-    assert_eq!(doc["assets"]["src"][0]["url"], "p-src.tar.zst");
+    assert_eq!(doc["assets"]["src"][0]["url"], "plugin-p-src.tar.zst");
     assert_eq!(doc["assets"]["tool"], serde_json::json!([at_url]));
-    assert_eq!(doc["assets"]["both"][0]["url"], "p-both_darwin_arm64.zst");
+    assert_eq!(
+        doc["assets"]["both"][0]["url"],
+        "plugin-p-both_darwin_arm64.zst"
+    );
     assert_eq!(doc["assets"]["both"][1], at_url);
     // Nothing is written for a url.
     assert_eq!(packed.files.len(), 4, "{:?}", packed.files);
@@ -486,6 +629,6 @@ fn pack_refuses_output_collision() {
         .to_string();
     assert_eq!(
         err,
-        "pack: assets b and b_linux_amd64 both write p-b_linux_amd64.zst; rename one"
+        "pack: assets b and b_linux_amd64 both write plugin-p-b_linux_amd64.zst; rename one"
     );
 }

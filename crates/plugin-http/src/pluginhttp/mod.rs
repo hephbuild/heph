@@ -6,9 +6,9 @@
 //! platform (or version, or any other axis) a caller asks for:
 //!
 //! ```text
-//! //@heph/go/govet/v1.2.3:heph-govet@goos=darwin,goarch=arm64
-//!   url = "https://…/v1.2.3/heph-govet_${param:goos}_${param:goarch}"
-//!       → https://…/v1.2.3/heph-govet_darwin_arm64
+//! //tools:protolint@goos=darwin,goarch=arm64
+//!   url = "https://…/v1.2.3/protolint_${param:goos}_${param:goarch}"
+//!       → https://…/v1.2.3/protolint_darwin_arm64
 //! ```
 //!
 //! The substituted URL is what the target hashes on, so each param combination

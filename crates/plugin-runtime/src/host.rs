@@ -10,22 +10,31 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-/// Runs a manifest plugin's entries. Registered by a builtin plugin through
-/// [`PluginParts::hosts`] as `<plugin>.<local>`, or the engine's
-/// `core.native`.
+pub use host_api::RequiresError;
+
+/// Runs a manifest plugin's entries. A plugin's, from [`PluginParts::hosts`],
+/// is `<plugin>.<local>`; the engine's own is `core.native`.
 pub trait PluginHost: Send + Sync {
     /// Accepts or refuses a manifest's `host.requires` for `plugin`, before
     /// any asset is fetched. The message is the tail of the engine's
-    /// `plugin "x" 1.4.0 (manifest <src>) …`: start it with `requires`.
+    /// `plugin "x" 1.4.0 (manifest <src>) …`: start it with `requires`. A
+    /// [`RequiresError::Misshapen`] is worded as an error in the manifest,
+    /// without the plugin's version, which is not what is wrong.
     fn check_requires(&self, plugin: &str, requires: &serde_json::Value) -> anyhow::Result<()>;
 
     /// The kinds this host can produce; each entry it runs is one of them.
     fn components(&self) -> &[ComponentKind];
 
     /// What `requires` this host takes, for the list of registered hosts in
-    /// an unknown-host message: `requires a range of protocol numbers`, `API
-    /// level 1`.
+    /// an unknown-host message: `protocol 1 to 3`, `API level 1`.
     fn requires_summary(&self) -> String;
+
+    /// The optional parts of heph's plugin protocol that work between heph and a
+    /// guest, sorted. `None` for a host that makes its guests' components itself:
+    /// they have what it has.
+    fn carries(&self) -> Option<Vec<&str>> {
+        None
+    }
 
     /// Builds one plugin's parts from the entries it runs on this host. Called
     /// once per plugin on each host the plugin uses; every asset an entry
@@ -33,20 +42,22 @@ pub trait PluginHost: Send + Sync {
     fn instantiate(&self, init: &PluginInit, source: HostedSource) -> anyhow::Result<PluginParts>;
 }
 
-/// A `requires` a host cannot read at all (a wrong JSON type, a malformed
-/// value), as opposed to one it reads and does not satisfy. The engine words
-/// it as a manifest error, `plugin "x" (manifest <src>): <message>`, with no
-/// version: the plugin's version is not what is wrong.
+/// Why a guest is not loaded, as a whole message for the user: it names the
+/// guest and its host, and says what to do. `cause` is the error itself.
 #[derive(Debug)]
-pub struct RequiresShapeError(pub String);
+pub struct GuestFailed {
+    pub message: String,
+    pub cause: anyhow::Error,
+}
 
-impl std::fmt::Display for RequiresShapeError {
+impl std::fmt::Display for GuestFailed {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.message)
     }
 }
 
-impl std::error::Error for RequiresShapeError {}
+// Without a source: the message has its words.
+impl std::error::Error for GuestFailed {}
 
 /// A host a plugin registers: reachable as `<plugin>.<local>`.
 pub struct HostDef {

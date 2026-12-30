@@ -4,13 +4,16 @@ use super::create::request;
 use super::features::{self, NEWEST};
 use super::ops::plugin::op::Create;
 use super::pb;
-use super::session::{self, Answer, Arrived, Handshake, Limits, Protocol, Refs, Schema};
+use super::session::{
+    self, Answer, Arrived, Connected, Handshake, Limits, NotConnected, OpenError,
+};
+use super::session::{Protocol, Refs, Schema};
 use super::setup::{Objects, SCHEMA, block_on, line};
-use plugin_abi::agree::{self, Class, Hello, Offer, PluginId, Reason, Refused, Switches};
+use plugin_abi::agree::{self, Class, Hello, Offer, Over, PluginId, Reason, Refused, Switches};
 use plugin_abi::capi::Entry;
 use plugin_abi::feature::{Feature, Features, Side};
 use plugin_abi::limits::DIGEST_BYTES;
-use plugin_abi::link::{self, Object, PortFns};
+use plugin_abi::link::{self, ErrorEncoder, Object, PortFns};
 use plugin_abi::op::{Arrived as _, Op as _, Remote as _, Starts as _};
 use std::cell::RefCell;
 use std::ffi::OsStr;
@@ -101,6 +104,11 @@ pub fn id() -> PluginId {
     }
 }
 
+pub fn refused(why: NotConnected) -> Refused {
+    let why = anyhow::Error::from(why).downcast();
+    why.expect("a refusal")
+}
+
 /// Connects two sides whose roots serve nothing, and counts them.
 pub struct Sides {
     pub heph: Hello,
@@ -157,22 +165,33 @@ impl Sides {
         see: impl FnOnce(&Arc<dyn Object>),
     ) -> Result<Handshake, Refused> {
         ACCEPT.set(Some(accept));
+        let over = P::over(Entry::of::<Told>().link());
+        let connect = |hello: &[u8], root, error| {
+            see(&root);
+            Entry::of::<Told>().connect(hello, root, error)
+        };
+        self.reach::<P, _, _>(over, route, connect).map_err(refused)
+    }
+
+    /// heph's half over whatever `connect` opens.
+    pub fn reach<P: Protocol, C: Into<Connected>, E: Into<OpenError>>(
+        &self,
+        over: Over,
+        route: impl Fn(Arrived<'_>) -> Answer + Send + Sync + 'static,
+        connect: impl FnOnce(&[u8], Arc<dyn Object>, ErrorEncoder) -> Result<C, E>,
+    ) -> Result<Handshake, NotConnected> {
         let offer = Offer {
             full: &self.heph,
             features: &known(),
             switches: &self.switches,
-            over: P::over(Entry::of::<Told>().link()),
+            over,
         };
         let held = self.roots.hold();
         let route = move |arrived: Arrived<'_>| {
             let _held = &held;
             route(arrived)
         };
-        let connect = |hello: &[u8], root, error| {
-            see(&root);
-            Entry::of::<Told>().connect(hello, root, error)
-        };
-        session::connect::<P>(&id(), &offer, &Limits::default(), route, connect)
+        session::connect::<P, C, E>(&id(), &offer, &Limits::default(), route, connect)
     }
 
     fn connect(&self) -> Result<Handshake, Refused> {

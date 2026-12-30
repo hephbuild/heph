@@ -12,19 +12,19 @@ The `gh` plugin carries what heph knows about GitHub. For credentials: the
 
 ## Setup
 
-The plugin ships as its own cdylib, `heph-gh-plugin`. A workspace that calls
+The plugin ships as its own cdylib, `plugin-gh`. A workspace that calls
 `heph.gh.*`, writes `heph.auth.oidc("gh.actions")` or `when =
 "ci:gh.actions"`, or presents through a `helper` naming `"gh.git"`, adds its
 manifest to `plugins:` in `.hephconfig`:
 
 ```yaml
 plugins:
-  - url: https://github.com/hephbuild/heph-artifacts-v1/releases/download/<version>/heph-gh-plugin.json
+  - url: https://github.com/hephbuild/heph-artifacts-v1/releases/download/<version>/plugin-gh.json
     checksum: sha256:…   # pins the manifest; the manifest pins the cdylib
 ```
 
 It is not built into heph. `<version>` is a heph release, and the
-`checksum` is the content of the `heph-gh-plugin.json.sha256` asset that
+`checksum` is the content of the `plugin-gh.json.sha256` asset that
 release publishes beside the manifest. A local build is named with `path:` to
 its manifest instead of `url:`.
 

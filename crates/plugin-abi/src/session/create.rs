@@ -12,7 +12,7 @@
 use super::call::receive;
 use super::connect::Handshake;
 use super::serve::{called, started};
-use super::{Answer, Arrived, Line, Remote, Session};
+use super::{Answer, Arrived, Connection, Line, Remote, Session};
 use crate::agree;
 use crate::link::{self, Object, Outcome, Request, Start, Started};
 use crate::op::{Op, ReplyIn, RequestOut};
@@ -24,8 +24,11 @@ const NEW: u8 = 0;
 const SERVES: u8 = 1;
 const SENDS: u8 = 2;
 const OPEN: u8 = SERVES | SENDS;
-/// Nothing leads out of it.
+/// `create` failed. Nothing leads out of it.
 const SHUT: u8 = 4;
+/// heph has ended the plugin, and nothing leads out of this either. Only a guest's session gets here:
+/// any other is over with its link.
+const ENDED: u8 = 8;
 
 /// How far one side of a connection is. Every op loads it once.
 pub(super) struct State(AtomicU8);
@@ -56,6 +59,7 @@ impl State {
         match self.0.load(Ordering::Acquire) {
             state if state & bit != 0 => Ok(()),
             SHUT => bail!(NEVER_OPENED),
+            ENDED => bail!(HAS_ENDED),
             _ => bail!("the connection is not open yet"),
         }
     }
@@ -66,12 +70,14 @@ impl State {
         match turned {
             Ok(_) => Ok(()),
             Err(SHUT) => Err(anyhow!(NEVER_OPENED)),
+            Err(ENDED) => Err(anyhow!(HAS_ENDED)),
             Err(_) => Err(anyhow!("this connection was created before")),
         }
     }
 }
 
 const NEVER_OPENED: &str = "the connection is shut: `create` failed";
+pub(super) const HAS_ENDED: &str = "the connection is shut: heph has ended this plugin";
 
 impl Line {
     fn state(&self) -> &State {
@@ -90,18 +96,30 @@ impl Line {
     }
 }
 
-/// An open connection, as heph holds it. Dropping it closes the connection.
+/// An open connection, as heph holds it. Dropping it closes the connection. That of a guest is its host's,
+/// so there only the guest ends.
 #[derive(Debug)]
 pub struct Open {
-    connection: link::Connection,
+    connection: Connection,
     line: Line,
     agreement: agree::Connection,
+}
+
+impl Drop for Open {
+    /// Before the guest's root goes, and on heph's own side: a host that kept heph's root for the guest
+    /// could go on calling it, since the link stays open.
+    fn drop(&mut self) {
+        if matches!(self.connection, Connection::Guest { .. }) {
+            // It is open, or there would be no `Open`.
+            let _ended = self.line.state().turn(OPEN, ENDED);
+        }
+    }
 }
 
 impl Open {
     /// The plugin's root object.
     pub fn root(&self) -> Remote {
-        self.line.root(self.connection.peer())
+        self.connection.root(&self.line)
     }
 
     /// What the ops of this connection hold to.
@@ -150,7 +168,7 @@ impl Handshake {
         line.state().turn(NEW, SERVES)?;
         // Dropped before the connection is, so that nothing gets through while it closes.
         let opening = Opening(line.clone());
-        let root = line.root(connection.peer());
+        let root = connection.root(&line);
         let created = root.first::<O>(request(line.agreed()));
         let answer = created?.await;
         if let Ok(message) = &answer
@@ -177,6 +195,8 @@ impl Handshake {
 pub(super) struct Root<Route> {
     pub(super) line: Line,
     pub(super) route: Route,
+    /// Of a guest: heph's root for it, whose reference ends as heph ends this object.
+    pub(super) _heph: Option<Arc<link::Remote>>,
 }
 
 impl<Route> Root<Route> {

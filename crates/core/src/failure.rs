@@ -253,6 +253,9 @@ pub struct PluginFeatureAbsentData {
     /// Its version, when its manifest was read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
+    /// The full name of the host that the plugin runs on, if another plugin's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
     /// The feature's name.
     pub feature: String,
     /// The reason's code, `plugin_lacks_feature`: an open set.
@@ -267,11 +270,15 @@ impl PluginFeatureAbsentData {
         let Self {
             plugin,
             version,
+            host,
             feature,
             reason,
             upgrade,
         } = self;
-        let optional = [version, upgrade].into_iter().flatten().map(String::len);
+        let optional = [version, host, upgrade]
+            .into_iter()
+            .flatten()
+            .map(String::len);
         plugin.len() + feature.len() + reason.len() + optional.sum::<usize>()
     }
 }

@@ -14,6 +14,7 @@ use hplugin::driver::targetdef::{Entrypoint, RawDef, Workdir};
 use hplugin::driver::{Demand, MaxAgeLocal, Resources, Timeout, sandbox};
 use hplugin::provider::{CallArgs, ListedFacts, SpecSource};
 use serde_json::Value as Json;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -92,7 +93,7 @@ macro_rules! shapes {
     )+)*};
 }
 shapes! {
-    Shape::Leaf => String, &'static str, u16, u32, u64, usize, i32, i64, f64, PathBuf,
+    Shape::Leaf => String, Cow<'static, str>, u16, u32, u64, usize, i32, i64, f64, PathBuf,
         std::ffi::OsString, std::time::Duration, Resources, Demand;
     // What is in JSON is its owner's.
     Shape::Leaf => Json;

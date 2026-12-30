@@ -31,6 +31,7 @@ use hplugin::provider::{
 };
 use hplugin::{driver, provider};
 use plugin_sdk::Plugin;
+use plugin_sdk::host::{Adapter, AdapterInfo, Components, Guest, RequiresError};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -59,6 +60,7 @@ pub(super) fn plugin(name: &str) -> Option<Plugin> {
         "presenter" => plugin.presenter(it),
         "source" => plugin.source(it),
         "backend" => plugin.cache_backend(it),
+        "host" => plugin.adapter(it),
         _ => return None,
     })
 }
@@ -88,6 +90,7 @@ fn opts_into_nothing() -> Plugin {
         .presenter(it.clone())
         .source(it.clone())
         .cache_backend(it)
+        .adapter(Arc::new(super::hosts::Here))
 }
 
 /// Logs the plugin's name as it says its own, once another one of its kind is there too: then both
@@ -147,6 +150,21 @@ impl Panics {
 impl Drop for Panics {
     fn drop(&mut self) {
         self.asked("drop");
+    }
+}
+
+impl Adapter for Panics {
+    fn info(&self) -> AdapterInfo {
+        self.asked("info");
+        AdapterInfo::new("it", &[], "nothing")
+    }
+
+    fn check_requires(&self, _: &str, _: &serde_json::Value) -> Result<(), RequiresError> {
+        unreachable!()
+    }
+
+    fn start(&self, _: Guest) -> anyhow::Result<Components> {
+        unreachable!()
     }
 }
 

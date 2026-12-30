@@ -40,14 +40,18 @@
 //! - A format, once read, is read forever: format 1 has the fields of
 //!   [`RawManifest`], [`HostRef`], [`OwnHostEntry`] and [`RawVariant`], and
 //!   none of them gets another meaning (`format_1_is_read_forever`).
-//! - A key that this heph does not know is passed over in `entries`
-//!   (`unknown_entry_kind_is_skipped`) and in the `requires` of [`CORE_NATIVE`]
-//!   (`skips_unknown_requires_key`), so either may gain one. What every heph
-//!   understands in that `requires` is `protocol` and `needs`
-//!   (`hplugin_abi::protocol::Requires`).
-//! - A new field anywhere else is a new format, which an earlier heph answers
-//!   with "upgrade heph" (`manifest_version_read_first`). Passed over, it could
-//!   have the wrong files used without a word.
+//! - A key that this heph does not know is passed over at every level
+//!   (`unknown_keys_are_ignored`), in `entries` (`unknown_entry_kind_is_skipped`),
+//!   in a `host` object (`unknown_host_keys_are_skipped`) and in the `requires`
+//!   of [`CORE_NATIVE`] (`skips_unknown_requires_key`) too, so format 1 may gain
+//!   one anywhere. What every heph understands in that `requires` is `protocol`
+//!   and `needs` (`hplugin_abi::protocol::Requires`).
+//! - An earlier heph says nothing of a later key, so such a key is one it can do
+//!   without. What it must not miss, since it would have the wrong files used
+//!   for example, goes into `requires`, or into a new format, which it answers
+//!   with "upgrade heph" (`manifest_version_read_first`).
+//! - No manifest is refused for what its `description` or a `host.url` says,
+//!   only for one that is no string.
 
 pub mod path;
 pub mod url;
@@ -55,7 +59,9 @@ pub mod url;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io::Read;
+use std::path::{Path, PathBuf};
 
+use hplugin::function::is_valid_name_segment;
 use hplugin_abi::agree::{Entry as Pinned, PluginId};
 pub use hplugin_runtime::parts::ComponentKind as EntryKind;
 pub use path::{AssetKind, PathKindError, PluginPath, PluginPathError, is_asset_name};
@@ -73,6 +79,8 @@ pub const MAX_ASSETS: usize = 1000;
 /// The engine's own host, the native loader: the one host name the parser
 /// knows, for the one-library rule (D25).
 pub const CORE_NATIVE: &str = "core.native";
+/// The longest description shown, in bytes; a longer one is cut.
+const MAX_SHOWN_DESCRIPTION: usize = 200;
 /// The operating systems `pack` and `check` accept, in Go's spelling.
 pub const KNOWN_OS: &[&str] = &["darwin", "linux"];
 /// The architectures `pack` and `check` accept, in Go's spelling.
@@ -84,10 +92,10 @@ pub const KNOWN_ARCH: &[&str] = &["amd64", "arm64"];
 pub enum ManifestOrigin {
     /// Fetched by `url:`, pinned by its `.hephconfig` checksum.
     Url,
-    /// Read from disk by `path:`.
+    /// Read from disk by `path:`. The `requires` of [`CORE_NATIVE`] may be left
+    /// out: a load reads it from the plugin's library.
     Path,
-    /// Read from disk by `pack`, which fills in the `requires` of
-    /// [`CORE_NATIVE`] where it is left out.
+    /// Read from disk by `pack`, which reads that `requires` as a load does.
     Pack,
 }
 
@@ -131,11 +139,25 @@ impl ManifestError {
 /// the host's own format, compared as a JSON value (`1` is not `1.0`).
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct HostRef {
+    /// `<plugin>.<name>`, for a host that an entry of a known kind runs on.
     pub name: String,
-    /// `null` where it is left out, which only [`ManifestOrigin::Pack`] lets
-    /// pass.
+    /// `null` where it is left out, which only a manifest from disk may do, and
+    /// only for [`CORE_NATIVE`].
     #[serde(default)]
     pub requires: Json,
+    /// Where the manifest of the host's plugin is, as written: advice for the
+    /// user ([`Self::advised_url`]), which nothing fetches or compares.
+    pub url: Option<String>,
+}
+
+impl HostRef {
+    /// [`Self::url`] for a message, without userinfo or query. `None` for one
+    /// that `heph tool plugin add` could not take: not an absolute url, or of a
+    /// scheme that is not fetched.
+    pub fn advised_url(&self) -> Option<String> {
+        let url = check_url(self.url.as_deref()?).ok()??;
+        Some(hcore::redact::redact_url(url.as_str()).into_owned())
+    }
 }
 
 /// One `entries` value: the plugin path serving `kind`, on `host`.
@@ -148,12 +170,32 @@ pub struct Entry {
     pub path: PluginPath,
 }
 
+impl Entry {
+    /// The file it names in `variant` of its asset, for a manifest at
+    /// `manifest`. `None` unless the variant is `local`.
+    pub(crate) fn local_file(&self, variant: &Variant, manifest: &Path) -> Option<PathBuf> {
+        let VariantSource::Local { path } = &variant.source else {
+            return None;
+        };
+        let mut file = url::resolve_local(path, manifest);
+        file.extend(self.path.relpath());
+        Some(file)
+    }
+}
+
 /// The entries one host runs, for one `instantiate`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostEntries<'m> {
     pub host: &'m HostRef,
     /// In kind order.
     pub entries: Vec<&'m Entry>,
+}
+
+impl HostEntries<'_> {
+    /// [`HostRef::advised_url`] of the first of the entries that has one.
+    pub fn advised_url(&self) -> Option<String> {
+        self.entries.iter().find_map(|e| e.host.advised_url())
+    }
 }
 
 /// A platform in Go's spelling (`linux/arm64`).
@@ -473,6 +515,9 @@ pub struct Manifest {
     pub name: String,
     /// Informational only: messages and `list`, never hashed.
     pub version: String,
+    /// What the plugin says it is, as written; messages show
+    /// [`Manifest::shown_description`]. Never hashed.
+    pub description: Option<String>,
     /// The default host, for entries written as plain paths.
     pub host: Option<HostRef>,
     /// In kind order, each kind once. Empty when this heph knows none of the
@@ -499,6 +544,7 @@ struct RawManifest {
     _format: u64,
     name: String,
     version: String,
+    description: Option<String>,
     host: Option<HostRef>,
     /// Read by [`check_entries`], for the kinds this heph knows.
     entries: BTreeMap<String, Json>,
@@ -585,6 +631,7 @@ pub fn parse_manifest_bytes(
         src: src.to_owned(),
         name: raw.name,
         version: raw.version,
+        description: raw.description,
         host: raw.host,
         entries: Vec::new(),
         skipped_entries: Vec::new(),
@@ -629,7 +676,7 @@ fn released_before_protocol(bytes: &[u8], src: &str) -> Option<PluginId> {
         name: released.name,
         version: released.version.and_then(|v| v.as_str().map(str::to_owned)),
         manifest: Some(src.to_owned()),
-        library: None,
+        ..PluginId::default()
     })
 }
 
@@ -764,11 +811,11 @@ fn check_assets(assets: &BTreeMap<String, Asset>, origin: ManifestOrigin) -> Res
 const LOCAL_IN_URL_MANIFEST: &str = "a local asset, but the manifest was fetched from a URL; local \
                                      assets are for path: manifests only";
 
-/// Every host states what the plugin needs from it, but for the one that
-/// `pack` asks the library about.
-fn check_requires(host: &HostRef, origin: ManifestOrigin) -> Result<(), String> {
+/// Every host states what the plugin needs from it, but for the one whose
+/// library is beside the manifest and can be asked.
+pub(super) fn check_requires(host: &HostRef, origin: ManifestOrigin) -> Result<(), String> {
     let native = host.name == CORE_NATIVE;
-    if !host.requires.is_null() || native && origin == ManifestOrigin::Pack {
+    if !host.requires.is_null() || native && origin != ManifestOrigin::Url {
         return Ok(());
     }
     let hint = if native {
@@ -826,6 +873,17 @@ fn check_entries(
             }
             (own.host, own.path)
         };
+        // Not of a skipped entry's, which a later heph may name otherwise.
+        let mut segments = host.name.split('.');
+        let (plugin, local) = (segments.next(), segments.next());
+        let named = |segment: Option<&str>| segment.is_some_and(is_valid_name_segment);
+        if !named(plugin) || !named(local) || segments.next().is_some() {
+            return Err(format!(
+                "entries.{kind} runs on host {}, which is not the name of a host; a host is \
+                 <plugin>.<name>",
+                quoted(&host.name)
+            ));
+        }
         let path = PluginPath::parse(&path).map_err(|e| {
             format!(
                 "entries.{kind} names {}, which is not a plugin path: {e}",
@@ -883,7 +941,7 @@ fn check_entries(
 
 impl Manifest {
     /// `detail` as an error, after the plugin and its manifest.
-    fn err(&self, detail: impl fmt::Display) -> ManifestError {
+    pub(super) fn err(&self, detail: impl fmt::Display) -> ManifestError {
         ManifestError::new(format!(
             "plugin {} (manifest {}): {detail}",
             quoted(&self.name),
@@ -897,8 +955,32 @@ impl Manifest {
             name: self.name.clone(),
             version: Some(self.version.clone()),
             manifest: Some(self.src.clone()),
-            library: None,
+            ..PluginId::default()
         }
+    }
+
+    /// The description on one line, with control characters escaped and a long
+    /// one cut. `None` where there is nothing to show.
+    pub fn shown_description(&self) -> Option<String> {
+        let text = self.description.as_deref()?.trim();
+        // The two that `bound_text` leaves as they are.
+        let line = text.replace('\n', "\\n").replace('\t', "\\t");
+        let shown = hcore::diagnostic::bound_text(&line, MAX_SHOWN_DESCRIPTION, &mut false);
+        (!shown.is_empty()).then_some(shown)
+    }
+
+    /// Those of [`Self::skipped_keys`] that are in the manifest's `host`
+    /// objects, each with the name of its host, sorted.
+    pub fn skipped_host_keys(&self) -> BTreeSet<(&str, &str)> {
+        let default = self.host.iter().map(|host| (host, "host.".to_owned()));
+        let own =
+            (self.entries.iter()).map(|e| (&e.host, format!("entries.{}.host.", e.kind.key())));
+        (default.chain(own))
+            .flat_map(|(host, at)| {
+                let keys = self.skipped_keys.iter();
+                keys.filter_map(move |key| Some((&*host.name, key.strip_prefix(&*at)?)))
+            })
+            .collect()
     }
 
     /// The start-up assets: the ones `entries` name, fetched at load.
@@ -1017,10 +1099,11 @@ impl Manifest {
     /// a component or a setting.
     pub fn check_known_keys(&self) -> Result<(), ManifestError> {
         if let Some(key) = self.skipped_entries.first() {
+            let known: Vec<_> = EntryKind::ALL.iter().map(|kind| kind.key()).collect();
             return Err(self.err(format!(
                 "entries key {} is not known to this heph; use one of {}, or a heph that knows it",
                 quoted(key),
-                EntryKind::ALL.map(EntryKind::key).join(", ")
+                known.join(", ")
             )));
         }
         if let Some(key) = self.skipped_keys.first() {

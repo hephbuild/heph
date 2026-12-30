@@ -1,0 +1,49 @@
+{
+  "manifest": 1,
+  "name": "go",
+  "version": "0.0.0-dev",
+  "host": {
+    "name": "core.native"
+  },
+  "entries": {
+    "providers": "lib",
+    "drivers": "lib",
+    "functions": "lib"
+  },
+  "assets": {
+    "lib": [
+      {
+        "os": "darwin",
+        "arch": "arm64",
+        "local": "plugin-go_darwin_arm64.dylib"
+      },
+      {
+        "os": "linux",
+        "arch": "amd64",
+        "local": "plugin-go_linux_amd64.so"
+      },
+      {
+        "os": "linux",
+        "arch": "arm64",
+        "local": "plugin-go_linux_arm64.so"
+      }
+    ],
+    "govet": [
+      {
+        "os": "darwin",
+        "arch": "arm64",
+        "local": "govet_darwin_arm64"
+      },
+      {
+        "os": "linux",
+        "arch": "amd64",
+        "local": "govet_linux_amd64"
+      },
+      {
+        "os": "linux",
+        "arch": "arm64",
+        "local": "govet_linux_arm64"
+      }
+    ]
+  }
+}

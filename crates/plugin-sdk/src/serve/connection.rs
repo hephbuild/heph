@@ -6,7 +6,7 @@ use plugin_abi::session::Cx;
 use std::future::Future;
 use std::sync::{Arc, OnceLock, PoisonError, RwLock};
 
-/// One plugin that heph made of this library.
+/// One plugin that heph made of this library, or a guest of one.
 pub(super) struct Connection {
     pub(super) heph: heph::Handle,
     /// What heph calls the plugin, from `create` on.
@@ -26,12 +26,19 @@ pub(super) struct Opened(pub(super) Arc<Connection>);
 
 impl Opened {
     pub(super) fn new(cx: &Cx) -> Self {
+        let opened = Self::guest(cx);
+        let mut open = OPEN.write().unwrap_or_else(PoisonError::into_inner);
+        open.push(opened.0.clone());
+        drop(open);
+        opened
+    }
+
+    /// Of a guest. It is not among the open ones: what works for nobody in this library works for its
+    /// host.
+    pub(super) fn guest(cx: &Cx) -> Self {
         let heph = heph::Handle::new(cx.peer());
         let name = OnceLock::new();
-        let connection = Arc::new(Connection { heph, name });
-        let mut open = OPEN.write().unwrap_or_else(PoisonError::into_inner);
-        open.push(connection.clone());
-        Self(connection)
+        Self(Arc::new(Connection { heph, name }))
     }
 }
 

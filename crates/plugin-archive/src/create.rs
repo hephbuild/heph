@@ -346,7 +346,10 @@ impl ManagedDriver for Driver {
                 std::io::BufWriter::new(file),
                 format,
                 members,
-                WriteOptions { mtime: MTIME },
+                WriteOptions {
+                    mtime: MTIME,
+                    ..WriteOptions::default()
+                },
                 &|| token.is_cancelled(),
             )?;
             out.flush()

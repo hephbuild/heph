@@ -32,8 +32,8 @@ mod tests;
 mod wire;
 
 pub use off::{Off, OffReason, off};
-pub use offer::{Connection, Crosses, NoConnection, Offer, Over};
-pub use refused::{Entry, Lacking, PluginId, Reason, Refused, TargetLacks};
+pub use offer::{Connection, Crosses, Host, NoConnection, Offer, Over};
+pub use refused::{Entry, Lacking, NotOpened, OnHost, PluginId, Reason, Refused, TargetLacks};
 pub use show::shown;
 pub use spoken::Spoken;
 pub use switches::{BadSwitch, Switch, Switches};

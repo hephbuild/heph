@@ -38,6 +38,8 @@ mod converters;
 mod create;
 #[path = "toy/error_message.rs"]
 mod error_message;
+#[path = "session/guest.rs"]
+mod guest;
 #[path = "session/handshake.rs"]
 mod handshake;
 #[path = "session/limits.rs"]

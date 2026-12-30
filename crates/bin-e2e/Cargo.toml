@@ -19,6 +19,8 @@ sha2 = "0.11"
 hex = "0.4"
 # `native_plugin_from_store`: a `zstd`-encoded plugin asset.
 zstd = "0.14"
+# `wasm_plugin`: makes a binary module of a text one.
+wat = "1"
 # Real PTY + terminal emulator: the interactive TUI only engages when stderr is
 # a terminal, and its output is escape sequences — asserting on cells of a
 # parsed screen is the only way to test it that isn't asserting on raw bytes.

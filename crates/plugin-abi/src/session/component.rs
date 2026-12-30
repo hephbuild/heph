@@ -21,6 +21,7 @@ impl Line {
             whole,
             sending,
             receiving,
+            root,
         } = &*self.0;
         // The list is judged by what both agreed on, which is all that the plugin knows of.
         let listed = implements.iter().map(AsRef::as_ref);
@@ -41,6 +42,7 @@ impl Line {
             whole: whole.clone(),
             sending: with(sent, sending),
             receiving: with(received, receiving),
+            root: root.clone(),
         })))
     }
 

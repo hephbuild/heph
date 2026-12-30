@@ -17,6 +17,7 @@ mod ending;
 mod every_op;
 mod failures;
 mod functions;
+mod guests;
 mod harness;
 mod hook;
 mod host;
@@ -42,6 +43,7 @@ use driver::{drivers, drivers_full, transitive, transitive_full};
 use ending::{cancel, cancel_answered, cancel_scope, cancel_terminal, let_go, run_panics};
 use failures::{failures, failures_of_heph, panics_of_heph};
 use functions::{function_calls, function_calls_let_go, function_calls_outcomes, functions};
+use guests::guests;
 use hook::hooks;
 use link::Protocol;
 use logs::{log_filter, log_secrets, logs};
@@ -116,6 +118,7 @@ macro_rules! scenarios { ($to:ident! $($first:tt)*) => { $to! { $($first)*
     function_calls,
     function_calls_outcomes,
     function_calls_let_go,
+    guests,
     hooks,
     runners,
     runner_panics,

@@ -1,33 +1,42 @@
 //! Plugin hosts: the component that turns a manifest plugin's entries into
-//! [`PluginParts`]. A host is registered by a builtin plugin (`<plugin>.<local>`)
-//! or is the engine's own `core.native`; the engine routes each manifest entry
-//! by its host's name alone, and knows no host language (I1).
+//! [`PluginParts`]. A host is registered by a plugin (`<plugin>.<local>`), a
+//! builtin one or one from a manifest, or is the engine's own `core.native`; the
+//! engine routes each manifest entry by its host's name alone, and knows no host
+//! language (I1).
 //!
-//! Loading a manifest plugin, once its manifest is parsed:
-//! 1. before any download, each host the manifest names is registered, can
-//!    produce the kinds of the entries it runs, and accepts their `requires`
-//!    ([`Engine::check_manifest_hosts`]);
-//! 2. the start-up assets are fetched into a [`PluginAssets`] tree;
-//! 3. each host's `instantiate` runs once, in bytewise host-name order,
-//!    stopping at the first failure; each must return exactly the kinds of
-//!    its own entries (I14, I23);
-//! 4. the merged parts go through one `insert_plugin`, in `.hephconfig`
-//!    order (I15), and the engine keeps the tree for the plugin's life (I5).
+//! Loading the manifest plugins, once their manifests are parsed:
+//! 1. before any download, all that needs no host is checked: names, and each
+//!    start-up asset's variant for this platform;
+//! 2. each plugin is loaded as soon as the hosts that its manifest names are in,
+//!    whatever the config order ([`loading`]):
+//!    1. each host can produce the kinds of the entries it runs, and accepts
+//!       their `requires` ([`HostRegistry::agree`]);
+//!    2. the start-up assets are fetched into a [`PluginAssets`] tree;
+//!    3. each host's `instantiate` runs once, in bytewise host-name order,
+//!       stopping at the first failure; each must return exactly the kinds of
+//!       its own entries (I14, I23);
+//! 3. the merged parts of every plugin are checked, and those of the ones that
+//!    pass are inserted, both in `.hephconfig` order (I15). The engine keeps each
+//!    tree for the plugin's life (I5).
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use anyhow::Context;
-use hplugin_abi::agree::Switches;
+use hplugin_abi::agree::{OnHost, PluginId, Refused, Switches};
 use hplugin_runtime::requires::Unmet;
 
 use super::config_yaml::Options;
 use super::engine::{Engine, PluginInit, PluginParts};
-use super::plugin_load::{NotLoaded, UnknownHost};
-use super::plugin_manifest::{Manifest, ManifestBase, Platform, ResolvedSource, Selected};
+use super::plugin_load::NotLoaded;
+use super::plugin_manifest::{Manifest, ManifestBase, Platform, Selected};
+use chain::{Chain, why_writes_are_off};
+use loading::{Candidate, Loaded};
 
+pub(crate) use chain::RunsOn;
 pub use hplugin_runtime::host::{
-    HostDef, HostedEntry, HostedSource, PluginAssets, PluginHost, RequiresShapeError, TreeHold,
+    GuestFailed, HostDef, HostedEntry, HostedSource, PluginAssets, PluginHost, RequiresError,
+    TreeHold,
 };
 pub use hplugin_runtime::parts::ComponentKind;
 
@@ -39,7 +48,35 @@ pub const CORE_NATIVE: &str = super::plugin_manifest::CORE_NATIVE;
 /// registration order (the order the unknown-host message lists them in).
 #[derive(Clone, Default)]
 pub(crate) struct HostRegistry {
-    hosts: Vec<(String, Arc<dyn PluginHost>)>,
+    hosts: Vec<Registered>,
+}
+
+#[derive(Clone)]
+struct Registered {
+    /// Its full name.
+    name: String,
+    host: Arc<dyn PluginHost>,
+    chain: Chain,
+    /// Of its plugin, unless that is heph's own.
+    version: Option<String>,
+}
+
+impl Registered {
+    /// `m`'s plugin as messages name it once this is its host. `None` for one
+    /// of heph's own, whose guest is named by its manifest.
+    fn guest(&self, m: &Manifest) -> Option<PluginId> {
+        let on = OnHost {
+            host: self.name.clone(),
+            plugin: provider_of(&self.name).to_owned(),
+            version: Some(self.version.clone()?),
+            // Only the wording of a feature that is off depends on it.
+            answers: false,
+        };
+        Some(PluginId {
+            host: Some(on),
+            ..m.id()
+        })
+    }
 }
 
 impl HostRegistry {
@@ -47,48 +84,172 @@ impl HostRegistry {
     /// `core.native`, which no plugin can register (`core` is reserved).
     pub(crate) fn with_core() -> Self {
         Self {
-            hosts: vec![(
-                CORE_NATIVE.to_owned(),
-                Arc::new(native::NativeHost::default()) as Arc<dyn PluginHost>,
-            )],
+            hosts: vec![Registered {
+                name: CORE_NATIVE.to_owned(),
+                host: Arc::new(native::NativeHost::default()),
+                // It is heph itself.
+                chain: Chain::default(),
+                version: None,
+            }],
         }
     }
 
     /// `core.native` holds back of this heph what `switches` says.
     pub(crate) fn set_core(&mut self, switches: Switches) {
-        for (name, host) in &mut self.hosts {
-            if name == CORE_NATIVE {
-                *host = Arc::new(native::NativeHost::new(switches.clone()));
+        for it in &mut self.hosts {
+            if it.name == CORE_NATIVE {
+                it.host = Arc::new(native::NativeHost::new(switches.clone()));
             }
         }
     }
 
-    pub(crate) fn get(&self, name: &str) -> Option<&Arc<dyn PluginHost>> {
-        self.hosts.iter().find(|(n, _)| n == name).map(|(_, h)| h)
+    fn entry(&self, name: &str) -> Option<&Registered> {
+        self.hosts.iter().find(|it| it.name == name)
     }
 
-    pub(crate) fn insert(&mut self, name: String, host: Arc<dyn PluginHost>) -> anyhow::Result<()> {
+    pub(crate) fn get(&self, name: &str) -> Option<&Arc<dyn PluginHost>> {
+        self.entry(name).map(|it| &it.host)
+    }
+
+    /// Adds a host of a plugin that runs `on` these itself.
+    pub(crate) fn insert(&mut self, host: NamedHost, on: &RunsOn) -> anyhow::Result<()> {
+        let NamedHost { name, host } = host;
         if self.get(&name).is_some() {
             anyhow::bail!("host {name:?} is registered twice");
         }
-        self.hosts.push((name, host));
+        let chain = Chain::of_host(&name, on);
+        self.hosts.push(Registered {
+            name,
+            host,
+            chain,
+            version: on.version.clone(),
+        });
         Ok(())
     }
 
-    /// `core.native (requires a range of protocol numbers), buildfile.starlark (API level 1)`.
+    /// `core.native (protocol 1), buildfile.starlark (API level 1)`.
     fn summary(&self) -> String {
         self.hosts
             .iter()
-            .map(|(name, host)| format!("{name} ({})", host.requires_summary()))
+            .map(|it| format!("{} ({})", it.name, it.host.requires_summary()))
             .collect::<Vec<_>>()
             .join(", ")
     }
 
-    /// Every registered host's full name, in listing order.
-    #[cfg(test)]
-    pub(crate) fn names(&self) -> impl Iterator<Item = &str> {
-        self.hosts.iter().map(|(n, _)| n.as_str())
+    fn extend(&mut self, hosts: NamedHosts, on: &RunsOn) -> anyhow::Result<()> {
+        for host in hosts {
+            self.insert(host, on)?;
+        }
+        Ok(())
     }
+
+    /// Every registered host's full name, in listing order.
+    pub(crate) fn names(&self) -> impl Iterator<Item = &str> {
+        self.hosts.iter().map(|it| it.name.as_str())
+    }
+
+    /// Whether each host that `m` runs on, all of them registered, agrees to
+    /// it: each entry's kind is one its host produces, then each host accepts
+    /// its `requires` (I14).
+    fn agree(&self, m: &Manifest) -> anyhow::Result<()> {
+        let groups = m.hosts();
+        for group in &groups {
+            let Some(on) = self.entry(&group.host.name) else {
+                continue;
+            };
+            let guest = on.guest(m);
+            let produces = on.host.components();
+            if let Some(entry) = group.entries.iter().find(|e| !produces.contains(&e.kind)) {
+                let why = format!(
+                    "entries.{} runs on host {:?}, which provides only: {}",
+                    entry.kind,
+                    group.host.name,
+                    produces
+                        .iter()
+                        .map(|k| k.key())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+                match guest {
+                    Some(guest) => anyhow::bail!(guest.unfit(&why)),
+                    None => anyhow::bail!("{}: {why}", manifest_source(m)),
+                }
+            }
+        }
+        for group in &groups {
+            let Some(on) = self.entry(&group.host.name) else {
+                continue;
+            };
+            if let Err(err) = (on.host).check_requires(&m.name, &group.host.requires) {
+                if let Some((guest, why)) = on.guest(m).zip(err.downcast_ref()) {
+                    match why {
+                        RequiresError::Unmet(why) => anyhow::bail!(guest.unfit(why)),
+                        // As the host has it: it is about the manifest's text.
+                        RequiresError::Misshapen(shape) => {
+                            let guest = guest.as_guest().unwrap_or_default();
+                            anyhow::bail!("{guest}: {shape}")
+                        }
+                    }
+                }
+                if let Some(RequiresError::Misshapen(shape)) = err.downcast_ref() {
+                    anyhow::bail!("{}: {shape}", manifest_source(m));
+                }
+                // Of the host's plugin, which gave no answer.
+                if err.is::<Refused>() {
+                    return Err(err);
+                }
+                if let Some(Unmet(no)) = err.downcast_ref() {
+                    // The words that the library itself would be refused with.
+                    return Err(m.id().no_connection(no).into());
+                }
+                anyhow::bail!("{} {err:#}", manifest_source(m));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A host of a plugin, as it is registered.
+#[derive(Clone)]
+pub(crate) struct NamedHost {
+    /// Its full name.
+    pub(crate) name: String,
+    pub(crate) host: Arc<dyn PluginHost>,
+}
+
+/// All hosts of one plugin.
+pub(crate) type NamedHosts = Vec<NamedHost>;
+
+/// The plugin that `host` is of, by its full name: `<plugin>.<local>`.
+pub fn provider_of(host: &str) -> &str {
+    host.split('.').next().unwrap_or_default()
+}
+
+/// The `hosts` of `plugin` by full name, `<plugin>.<local>`. A manifest writes
+/// that name, so a host always has a local one, and may share its plugin's.
+pub(crate) fn named_hosts(plugin: &str, hosts: &[HostDef]) -> anyhow::Result<NamedHosts> {
+    let mut named = NamedHosts::with_capacity(hosts.len());
+    for HostDef { local, host } in hosts {
+        if !hplugin::function::is_valid_name_segment(local) {
+            anyhow::bail!(
+                "plugin {plugin:?} has a host with local name {local:?}; the local name of a \
+                 host must match `{}`",
+                hplugin::function::NAME_RULE
+            );
+        }
+        let name = format!("{plugin}.{local}");
+        if named.iter().any(|it| it.name == name) {
+            anyhow::bail!(
+                "plugin {plugin:?} registers host {name:?} twice; give each host of one plugin \
+                 its own local name"
+            );
+        }
+        named.push(NamedHost {
+            name,
+            host: Arc::clone(host),
+        });
+    }
+    Ok(named)
 }
 
 /// A manifest plugin to load: its parsed manifest, the location `.hephconfig`
@@ -97,24 +258,9 @@ pub struct PendingPlugin {
     pub manifest: Manifest,
     pub base: ManifestBase,
     pub options: Options,
-    /// The entry's D30 opt-in: remote-cache writes stay on while this plugin
-    /// provides drivers or runners from a `local` asset.
+    /// The entry's D30 opt-in: remote-cache writes stay on while this plugin has
+    /// a `local` asset, and provides drivers, runners or the host of some.
     pub remote_cache_writes: bool,
-}
-
-/// Whether loading `m` with `selected` turns remote-cache writes off (D30):
-/// a drivers or runners entry runs code from a `local` asset, which no key
-/// covers, and the entry did not opt in.
-fn blocks_remote_writes(p: &PendingPlugin, selected: &[Selected<'_>]) -> bool {
-    if p.remote_cache_writes {
-        return false;
-    }
-    p.manifest.entries.iter().any(|e| {
-        matches!(e.kind, ComponentKind::Drivers | ComponentKind::Runners)
-            && selected.iter().any(|s| {
-                s.name == e.path.asset() && matches!(s.source, ResolvedSource::Local { .. })
-            })
-    })
 }
 
 /// Fetches a plugin's start-up assets once every check has passed: the one
@@ -132,26 +278,6 @@ pub fn manifest_source(manifest: &Manifest) -> String {
         "plugin {:?} {} (manifest {})",
         manifest.name, manifest.version, manifest.src
     )
-}
-
-/// The kinds `parts` holds, in kind order.
-pub fn returned_kinds(parts: &PluginParts) -> BTreeSet<ComponentKind> {
-    [
-        (ComponentKind::Providers, parts.provider.is_some()),
-        (ComponentKind::Drivers, !parts.drivers.is_empty()),
-        (ComponentKind::Functions, !parts.functions.is_empty()),
-        (ComponentKind::Hooks, !parts.hooks.is_empty()),
-        (ComponentKind::Runners, !parts.runners.is_empty()),
-        (ComponentKind::Presenters, !parts.presenters.is_empty()),
-        (ComponentKind::Sources, !parts.sources.is_empty()),
-        (
-            ComponentKind::CacheBackends,
-            !parts.cache_backends.is_empty(),
-        ),
-    ]
-    .into_iter()
-    .filter_map(|(kind, has)| has.then_some(kind))
-    .collect()
 }
 
 /// Concatenates `from` into `into`: kinds are disjoint across a plugin's
@@ -196,74 +322,12 @@ fn merge(into: &mut PluginParts, from: PluginParts) {
 }
 
 impl Engine {
-    /// Step 7's host half, before any asset is fetched: each host the
-    /// manifest names is registered, then each entry's kind is one its host
-    /// produces, then each host accepts its `requires` (I14).
-    pub fn check_manifest_hosts(&self, m: &Manifest) -> anyhow::Result<()> {
-        let groups = m.hosts();
-        for group in &groups {
-            if self.hosts.get(&group.host.name).is_none() {
-                let kind = group.entries.first().map_or("", |e| e.kind.key());
-                let name = group.host.name.clone();
-                let message = format!(
-                    "plugin {:?} (manifest {}): entries.{kind} needs host {name:?}, which is not \
-                     registered; registered hosts: {}",
-                    m.name,
-                    m.src,
-                    self.hosts.summary()
-                );
-                return Err(UnknownHost { name, message }.into());
-            }
-        }
-        for group in &groups {
-            let Some(host) = self.hosts.get(&group.host.name) else {
-                continue;
-            };
-            let produces = host.components();
-            if let Some(entry) = group.entries.iter().find(|e| !produces.contains(&e.kind)) {
-                anyhow::bail!(
-                    "plugin {:?} (manifest {}): entries.{} runs on host {:?}, which provides \
-                     only: {}",
-                    m.name,
-                    m.src,
-                    entry.kind,
-                    group.host.name,
-                    produces
-                        .iter()
-                        .map(|k| k.key())
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                );
-            }
-        }
-        for group in &groups {
-            let Some(host) = self.hosts.get(&group.host.name) else {
-                continue;
-            };
-            if let Err(err) = host.check_requires(&m.name, &group.host.requires) {
-                if let Some(shape) = err.downcast_ref::<RequiresShapeError>() {
-                    anyhow::bail!("plugin {:?} (manifest {}): {shape}", m.name, m.src);
-                }
-                if let Some(Unmet(no)) = err.downcast_ref() {
-                    // The words that the library itself would be refused with.
-                    return Err(m.id().no_connection(no).into());
-                }
-                anyhow::bail!(
-                    "plugin {:?} {} (manifest {}) {err:#}",
-                    m.name,
-                    m.version,
-                    m.src
-                );
-            }
-        }
-        Ok(())
-    }
-
-    /// Loads every manifest plugin: each checked before its download, then
-    /// fetch and instantiate in parallel, then insert in `pending`'s order
-    /// (`.hephconfig` order, I15). One that fails stops no other, and the error
-    /// has every one that did: an engine whose load fails is of no use. A
-    /// refused one is left out if this engine does that
+    /// Loads every manifest plugin, each once the hosts that it runs on are in,
+    /// whatever the order, and in parallel: checked before its download, then
+    /// fetched and instantiated. Then inserts them in `plugins`' order
+    /// (`.hephconfig` order, I15). One that fails stops no other but those that
+    /// run on it, and the error has every one that did: an engine whose load
+    /// fails is of no use. A refused one is left out if this engine does that
     /// (`Engine::leave_out_refused_plugins`).
     pub fn load_manifest_plugins(
         &mut self,
@@ -284,87 +348,41 @@ impl Engine {
         fetch: &dyn StartupFetch,
         mut not_loaded: NotLoaded,
     ) -> anyhow::Result<()> {
-        use rayon::prelude::*;
-
-        // Before any download of its own.
+        // Before any download, all that can be checked without a host.
         let mut seen: HashMap<&str, String> = HashMap::new();
-        let mut pending = Vec::with_capacity(plugins.len());
-        for (at, p) in plugins {
-            match self.check_pending(p, platform, &mut seen) {
-                Ok(selected) => pending.push((*at, p, selected)),
-                Err(why) => not_loaded.plugin(*at, p, why),
+        let mut candidates = Vec::with_capacity(plugins.len());
+        for (at, plugin) in plugins {
+            match self.check_pending(plugin, platform, &mut seen) {
+                Ok(selected) => candidates.push(Candidate {
+                    at: *at,
+                    plugin,
+                    selected,
+                    init: self.plugin_init_payload(&plugin.manifest.name),
+                }),
+                Err(why) => not_loaded.plugin(*at, plugin, why),
             }
         }
 
-        let hosts = self.hosts.clone();
-        let inits: Vec<PluginInit> = pending
-            .iter()
-            .map(|(_, p, _)| self.plugin_init_payload(&p.manifest.name))
-            .collect();
-        let plugin_files = &self.plugin_files;
-        let loaded = pending
-            .par_iter()
-            .zip(inits.into_par_iter())
-            .map(|((_, p, selected), init)| -> anyhow::Result<_> {
-                let tree = Arc::new(fetch.fetch(&p.manifest, selected)?);
-                // Shared by the plugin's `ctx.asset` reader, which a plugin may
-                // call during its create, and the plugin's file targets.
-                let shared = Arc::new(crate::engine::plugin_files::LoadedPlugin {
-                    manifest: p.manifest.clone(),
-                    base: p.base.clone(),
-                    platform: platform.clone(),
-                });
-                let assets = Arc::new(crate::engine::plugin_files::PluginAssetReader::new(
-                    p.manifest.name.clone(),
-                    Arc::clone(&shared),
-                    &tree,
-                    plugin_files,
-                ));
-                let parts =
-                    instantiate_hosts(&hosts, &init, &p.manifest, &tree, &p.options, assets)?;
-                Ok((parts, tree, shared))
-            })
-            .collect::<Vec<_>>();
-
-        let mut blocking = Vec::new();
-        for ((at, p, selected), loaded) in pending.into_iter().zip(loaded) {
-            let m = &p.manifest;
-            let by = super::plugin_claims::Claimant::loaded(&m.name);
-            let inserted = loaded.and_then(|(parts, tree, shared)| {
-                self.insert_plugin(by, manifest_source(m), parts)?;
-                self.plugin_trees.insert(m.name.clone(), tree);
-                self.plugin_files.insert(m.name.clone(), shared);
-                Ok(())
-            });
-            match inserted {
-                Ok(()) if blocks_remote_writes(p, &selected) => {
-                    blocking.push(format!("{:?}", m.name));
-                }
-                Ok(()) => {}
-                Err(why) => not_loaded.plugin(at, p, why),
-            }
-        }
+        let files = &self.plugin_files;
+        let loaded = loading::load_all(&candidates, self.hosts.clone(), &|c, hosts| {
+            load_candidate(c, hosts, platform, fetch, files)
+        });
+        let blocking = self.insert_loaded(&candidates, loaded, &mut not_loaded);
         self.end_load(not_loaded)?;
 
         // Once every plugin is in: a failed load turns nothing off. Said once,
         // and only when a configured write is lost.
-        if !blocking.is_empty() {
-            let why = format!(
-                "remote cache writes are off: plugin {} provides drivers or runners from a \
-                 local asset, which no cache key covers; set remote_cache_writes: true on its \
-                 plugins entry to keep them",
-                blocking.join(", ")
-            );
-            if self.remote_caches.turn_uploads_off(why.clone()) {
-                tracing::warn!("{why}");
-            }
+        if let Some(why) = why_writes_are_off(&blocking)
+            && self.remote_caches.turn_uploads_off(why.clone())
+        {
+            tracing::warn!("{why}");
         }
         Ok(())
     }
 
-    /// Everything about `p` that is checked before a download: hosts, kinds,
-    /// requires; then its name, which none of `seen` has; then that each
-    /// start-up asset, which are returned, has a variant for this platform.
+    /// Everything about `p` that needs no host: its name, which none of `seen`
+    /// has; that it does not run on itself; then that each start-up asset, which
+    /// are returned, has a variant for this platform.
     fn check_pending<'p>(
         &self,
         p: &'p PendingPlugin,
@@ -372,7 +390,6 @@ impl Engine {
         seen: &mut HashMap<&'p str, String>,
     ) -> anyhow::Result<Vec<Selected<'p>>> {
         let m = &p.manifest;
-        self.check_manifest_hosts(m)?;
         let source = manifest_source(m);
         self.check_plugin_name(&m.name, &source)?;
         if let Some(first) = seen.get(m.name.as_str()) {
@@ -383,6 +400,7 @@ impl Engine {
             );
         }
         seen.insert(&m.name, source);
+        missing_host::check_no_own_host(m)?;
         if !m.skipped_entries.is_empty() {
             tracing::debug!(
                 plugin = %m.name,
@@ -399,6 +417,47 @@ impl Engine {
     }
 }
 
+/// Loads the plugin of `c`, whose hosts are all in `hosts`: fetched once they
+/// agree to it, then instantiated.
+fn load_candidate(
+    c: &Candidate<'_>,
+    hosts: &HostRegistry,
+    platform: &Platform,
+    fetch: &dyn StartupFetch,
+    plugin_files: &Arc<super::plugin_files::PluginFiles>,
+) -> anyhow::Result<Loaded> {
+    let m = &c.plugin.manifest;
+    hosts.agree(m)?;
+    let tree = Arc::new(fetch.fetch(m, &c.selected)?);
+    // Shared by the plugin's `ctx.asset` reader, which a plugin may call during
+    // its create, and the plugin's file targets.
+    let files = Arc::new(super::plugin_files::LoadedPlugin {
+        manifest: m.clone(),
+        base: c.plugin.base.clone(),
+        platform: platform.clone(),
+    });
+    let assets = Arc::new(super::plugin_files::PluginAssetReader::new(
+        m.name.clone(),
+        Arc::clone(&files),
+        &tree,
+        plugin_files,
+    ));
+    let parts = instantiate_hosts(hosts, &c.init, m, &tree, &c.plugin.options, assets)?;
+    let mut on = RunsOn::new(c.plugin, platform);
+    for group in m.hosts() {
+        if let Some(host) = hosts.entry(&group.host.name) {
+            on.add(&group, &host.chain);
+        }
+    }
+    Ok(Loaded {
+        hosts: named_hosts(&m.name, &parts.hosts)?,
+        parts,
+        on,
+        tree,
+        files,
+    })
+}
+
 /// Runs each host of `m` once, in bytewise name order, stopping at the first
 /// failure; each must return exactly the kinds of its own entries (I14,
 /// I23). On failure, the parts already returned are dropped here.
@@ -413,12 +472,9 @@ fn instantiate_hosts(
     let mut merged = PluginParts::default();
     for group in m.hosts() {
         let name = &group.host.name;
-        let host = hosts.get(name).with_context(|| {
-            format!(
-                "plugin {:?} (manifest {}): host {name:?} is not registered",
-                m.name, m.src
-            )
-        })?;
+        let on = hosts
+            .entry(name)
+            .with_context(|| format!("{}: host {name:?} is not registered", manifest_source(m)))?;
         let source = HostedSource {
             version: m.version.clone(),
             requires: group.host.requires.clone(),
@@ -435,9 +491,9 @@ fn instantiate_hosts(
             manifest: m.src.clone(),
             assets: Arc::clone(&assets),
         };
-        let parts = host.instantiate(init, source).map_err(|why| {
+        let parts = on.host.instantiate(init, source).map_err(|why| {
             // It names the plugin and its file itself.
-            if why.is::<hplugin_abi::agree::Refused>() {
+            if why.is::<Refused>() || why.is::<GuestFailed>() {
                 return why;
             }
             why.context(format!(
@@ -445,26 +501,24 @@ fn instantiate_hosts(
                 m.name, m.src
             ))
         })?;
-        if !parts.hosts.is_empty() {
-            anyhow::bail!(
-                "plugin {:?} (host {name}, manifest {}) returned hosts; a plugin loaded from a \
-                 manifest cannot provide hosts",
-                m.name,
-                m.src
-            );
-        }
-        let returned = returned_kinds(&parts);
+        let returned = parts.kinds();
         let left_out: BTreeSet<ComponentKind> =
             parts.left_out.iter().map(|(kind, _)| *kind).collect();
-        // Beside a component that is left out, a declaration is not alone.
-        if returned.is_empty() && left_out.is_empty() && !parts.credential_decl.is_empty() {
-            anyhow::bail!(
-                "plugin {:?} (host {name}, manifest {}) returned only a credential declaration; \
-                 a declaration rides with a component its entries list, and the plugin returned \
-                 none",
+        let guest = on.guest(m);
+        let unlisted = |what: &str| match &guest {
+            Some(guest) => anyhow::anyhow!(guest.failed(&format!("it returned {what}"))),
+            None => anyhow::anyhow!(
+                "plugin {:?} (host {name}, manifest {}) returned {what}",
                 m.name,
                 m.src
-            );
+            ),
+        };
+        // Beside a component that is left out, a declaration is not alone.
+        if returned.is_empty() && left_out.is_empty() && !parts.credential_decl.is_empty() {
+            return Err(unlisted(
+                "only a credential declaration; a declaration rides with a component its entries \
+                 list, and the plugin returned none",
+            ));
         }
         let listed: BTreeSet<ComponentKind> = group.entries.iter().map(|e| e.kind).collect();
         // Only kinds that both sides have on: one that is off is in neither set,
@@ -474,27 +528,29 @@ fn instantiate_hosts(
             (!kinds.is_empty()).then(|| kinds.join(", "))
         };
         if let Some(extra) = named(&mut returned.difference(&listed)) {
-            anyhow::bail!(
-                "plugin {:?} (host {name}, manifest {}) returned {extra}, which none of its \
-                 entries on {name} lists",
-                m.name,
-                m.src
-            );
+            return Err(unlisted(&format!(
+                "{extra}, which none of its entries on {name} lists"
+            )));
         }
         let missing = listed.difference(&returned);
         if let Some(missing) = named(&mut missing.filter(|kind| !left_out.contains(kind))) {
-            anyhow::bail!(
-                "plugin {:?} (manifest {}): entries.{missing} runs on {name}, which returned none",
-                m.name,
-                m.src
-            );
+            let why = format!("entries.{missing} runs on {name}, which returned none");
+            match guest {
+                Some(guest) => anyhow::bail!(guest.failed(&why)),
+                None => anyhow::bail!("{}: {why}", manifest_source(m)),
+            }
         }
         merge(&mut merged, parts);
     }
     Ok(merged)
 }
 
+mod chain;
+mod insert;
+mod loading;
+mod missing_host;
 mod native;
+pub use missing_host::MissingHost;
 pub use native::NativeProbe;
 #[cfg(any(test, feature = "test-support"))]
 pub use native::linked_parts;

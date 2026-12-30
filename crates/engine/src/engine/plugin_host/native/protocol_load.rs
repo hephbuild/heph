@@ -2,20 +2,17 @@
 //! `plugin_runtime`'s loader in heph (`tests/root/load_stable_gate.rs`).
 
 use std::path::Path;
-use std::sync::{Arc, Once};
+use std::sync::Once;
 
-use anyhow::ensure;
-use hplugin_abi::agree::{OffReason, Switch, Switches};
-use hplugin_abi::feature::{Fallback, Feature};
+use hplugin_abi::agree::{Hello, Switch, Switches};
 use hplugin_abi::protocol::{Requires, features, heph_hello};
-use hplugin_runtime::load::{self, Load, LoadError, Loaded, Reason, why_off};
+use hplugin_runtime::load::{self, Load, LoadError, Loaded, Reason};
 use hplugin_runtime::requires;
 
 use crate::engine::config_yaml::Options;
-use crate::engine::engine::{PluginDriver, PluginInit, PluginParts};
-use crate::engine::plugin_host::{CORE_NATIVE, ComponentKind, HostedEntry, HostedSource};
+use crate::engine::engine::{PluginInit, PluginParts};
+use crate::engine::plugin_host::{CORE_NATIVE, HostedEntry, HostedSource};
 use crate::engine::plugin_manifest::Platform;
-use crate::engine::provider::Provider;
 
 /// The parts of the plugin in `library`, which sees this heph without what
 /// `switches` hold back.
@@ -25,33 +22,11 @@ pub(super) fn load(
     source: &HostedSource,
     switches: Switches,
 ) -> anyhow::Result<PluginParts> {
-    let load = Load {
-        version: Some(source.version.clone()),
-        manifest: Some(source.manifest.clone()),
-        assets: Some(Arc::clone(&source.assets)),
-        ..settings(init, switches, source.options.clone())
-    };
+    let load = Load::hosted(init, source, switches);
     let declared = source.requires.as_object().and_then(Requires::parse);
     let runtime = init.runtime.clone();
     let loaded = load::load_declared(library, &load, declared.as_ref(), runtime)?;
     parts(&init.name, &source.entries, loaded)
-}
-
-/// What a plugin is told, but for what its manifest says of it.
-fn settings(init: &PluginInit, switches: Switches, options: Options) -> Load {
-    Load {
-        switches,
-        name: init.name.clone(),
-        version: None,
-        manifest: None,
-        options,
-        workspace_root: init.root.clone(),
-        home: init.home.to_path_buf(),
-        skip_dirs: init.skip_dirs.clone(),
-        skip_globs: init.skip_globs.clone(),
-        functions: Arc::clone(&init.functions),
-        assets: None,
-    }
 }
 
 /// What the library requires and the parts of its plugin, for a manifest that
@@ -62,7 +37,7 @@ pub(super) fn probe(
     library: &Path,
     options: Options,
 ) -> anyhow::Result<(Requires, PluginParts)> {
-    let load = settings(init, Switches::default(), options);
+    let load = Load::of(init, options, Switches::default());
     // First, because its refusals are those of a plugin that is loaded.
     let loaded = load::load(library, &load, init.runtime.clone())?;
     let requires = load::required(library)?;
@@ -108,6 +83,17 @@ pub(super) fn check_requires(
     Some(requires::check(&requires, switches))
 }
 
+/// The numbers that this heph speaks without what `switches` hold back:
+/// `protocol 1`, `protocol 1 to 3`.
+pub(super) fn speaks(switches: &Switches) -> String {
+    match heph_hello("heph").map(|full| switches.apply(&full, features::ALL)) {
+        Ok(Hello { min, max, .. }) if min < max => format!("protocol {min} to {max}"),
+        Ok(Hello { max, .. }) => format!("protocol {max}"),
+        // Every load of a plugin fails for the same reason, and says it.
+        Err(_) => "heph's plugin protocol".to_owned(),
+    }
+}
+
 /// What a plugin's author holds back of this heph, to try the plugin against an
 /// older one. While something is, heph says so, once. A value that is wrong is
 /// an error that names its variable.
@@ -127,20 +113,6 @@ pub(crate) fn protocol_switches() -> anyhow::Result<Switches> {
     Ok(switches)
 }
 
-/// The feature of the protocol that a component of `kind` is.
-fn feature(kind: ComponentKind) -> &'static Feature {
-    match kind {
-        ComponentKind::Providers => &features::PROVIDER,
-        ComponentKind::Drivers => &features::DRIVER,
-        ComponentKind::Functions => &features::FUNCTION,
-        ComponentKind::Hooks => &features::HOOK,
-        ComponentKind::Runners => &features::RUNNER,
-        ComponentKind::Presenters => &features::CREDENTIAL_PRESENTER,
-        ComponentKind::Sources => &features::CREDENTIAL_SOURCE,
-        ComponentKind::CacheBackends => &features::CACHE_BACKEND,
-    }
-}
-
 /// For `plugin-testkit`: the parts of a plugin that is linked in. No manifest
 /// lists what it should have, so nothing is said of a kind that is left out.
 #[cfg(any(test, feature = "test-support"))]
@@ -148,78 +120,21 @@ pub fn linked_parts(plugin: &str, loaded: Loaded) -> anyhow::Result<PluginParts>
     parts(plugin, &[], loaded)
 }
 
-/// In the order in which the plugin gives them. A kind
-/// that the manifest's `entries` list and this connection has not is left out,
-/// with a warning if nobody has said so yet. Without its provider a plugin is not loaded: users don't
-/// name one, so nobody would see that it is gone.
 fn parts(plugin: &str, entries: &[HostedEntry], loaded: Loaded) -> anyhow::Result<PluginParts> {
-    // Every field by its name, so that a new kind is not lost here.
-    let Loaded {
-        provider,
-        drivers,
-        functions,
-        hooks,
-        runners,
-        presenters,
-        mut credentials,
-        sources,
-        cache_backends,
-        off,
-        connection,
-        hold,
-    } = loaded;
-    let mut left_out = Vec::new();
-    for kind in entries.iter().map(|entry| entry.kind) {
-        let mut off = off.iter();
-        let Some(&(off, reason)) = off.find(|(off, _)| *off == feature(kind)) else {
-            continue;
-        };
-        let why = why_off(off, reason);
-        ensure!(
-            off.fallback != Fallback::Refuse,
-            "its manifest lists {kind}: {why}"
-        );
-        // One line for one thing. What heph holds back the plugin tells itself,
-        // each component by its name, as it does to a heph that lacks the kind.
-        let told = matches!(reason, OffReason::Switch(_));
-        if !told {
-            tracing::warn!(plugin, %kind, "the plugin is loaded without them: {why}");
-        }
-        if kind == ComponentKind::Functions {
-            // Its functions mint the tokens.
-            credentials.id_token_providers.clear();
-        }
-        left_out.push((kind, why));
-    }
-    Ok(PluginParts {
-        provider: provider.map(|p| Box::new(p) as Box<dyn Provider>),
-        drivers: drivers
-            .into_iter()
-            .map(|(_local, driver)| PluginDriver::Managed(driver))
-            .collect(),
-        functions,
-        hooks: hooks.into_iter().map(|(_local, hook)| hook).collect(),
-        runners,
-        presenters,
-        credential_decl: credentials,
-        sources,
-        cache_backends,
-        // A plugin from a manifest can have none.
-        hosts: Vec::new(),
-        // Dropped any earlier, it kills what the plugin has started.
-        holds: vec![Arc::new(hold)],
-        left_out,
-        connections: connection
-            .map(|connection| (CORE_NATIVE.to_owned(), connection))
-            .into_iter()
-            .collect(),
-    })
+    PluginParts::of_loaded(plugin, CORE_NATIVE, None, entries, loaded)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hplugin_abi::feature::Class;
+    use crate::engine::plugin_host::ComponentKind;
+    use hplugin_abi::agree::OffReason;
+    use hplugin_abi::feature::{Class, Feature};
+    use hplugin_runtime::load::why_off;
+
+    fn feature(kind: ComponentKind) -> &'static Feature {
+        kind.feature()
+    }
 
     /// What `engine` says to whoever asks it for the plugin `toy`'s component of
     /// `kind`, none of which is there. `None`: nobody can ask.
@@ -230,7 +145,7 @@ mod tests {
                 .expect("a runner.json")
         };
         match kind {
-            ComponentKind::Providers | ComponentKind::Hooks => None,
+            ComponentKind::Providers | ComponentKind::Hooks | ComponentKind::Hosts => None,
             ComponentKind::Drivers => Some(engine.driver_not_found("toy.it")),
             ComponentKind::Functions => engine.functions.resolve("toy", "it").map(drop).err(),
             ComponentKind::Runners => engine.exec_runners.validate("//a:r", &runner()).err(),
@@ -276,7 +191,7 @@ mod tests {
     /// And to nobody else: neither of another kind, nor without a kind left out.
     #[test]
     fn a_kind_that_is_off_says_why_to_whoever_asks() {
-        let of_kind = ComponentKind::ALL.into_iter();
+        let of_kind = ComponentKind::ALL.iter().copied();
         for off in of_kind.filter(|kind| *kind != ComponentKind::Providers) {
             let dir = tempfile::tempdir().expect("tempdir");
             let _rt = crate::engine::test_rt_enter();
@@ -286,7 +201,8 @@ mod tests {
                 off: vec![(feature(off), OffReason::LeftOut)],
                 ..Loaded::default()
             };
-            let (parts, warned) = warnings(|| parts("toy", &ComponentKind::ALL.map(entry), loaded));
+            let entries: Vec<_> = ComponentKind::ALL.iter().copied().map(entry).collect();
+            let (parts, warned) = warnings(|| parts("toy", &entries, loaded));
             let parts = parts.expect("the plugin without them");
             let line = format!(
                 " the plugin is loaded without them: {} plugin=\"toy\" kind={off}\n",
@@ -296,7 +212,7 @@ mod tests {
             assert_eq!(warned.lines().count(), 1, "{warned}");
             engine.register_plugin("toy", |_| Ok(parts)).expect("toy");
             let why = why_off(feature(off), OffReason::LeftOut);
-            for kind in ComponentKind::ALL {
+            for &kind in ComponentKind::ALL {
                 let Some(said) = asked(&engine, kind).map(|why| format!("{why:#}")) else {
                     continue;
                 };
@@ -346,7 +262,7 @@ mod tests {
     #[test]
     fn a_kind_that_is_listed_and_off_is_left_out() {
         let mut of = Vec::new();
-        for kind in ComponentKind::ALL {
+        for &kind in ComponentKind::ALL {
             let off = feature(kind);
             of.push(off.name);
             let without = |kinds: &[ComponentKind]| {
@@ -360,7 +276,7 @@ mod tests {
                     .map(|parts| parts.left_out)
                     .map_err(|why| why.to_string())
             };
-            let others = ComponentKind::ALL.into_iter().filter(|of| *of != kind);
+            let others = ComponentKind::ALL.iter().copied().filter(|of| *of != kind);
             let others: Vec<_> = others.collect();
             assert_eq!(without(&others), Ok(Vec::new()), "{kind}");
             let why = format!(
@@ -371,7 +287,7 @@ mod tests {
                 ComponentKind::Providers => Err(format!("its manifest lists {kind}: {why}")),
                 _ => Ok(vec![(kind, why)]),
             };
-            assert_eq!(without(&ComponentKind::ALL), expected);
+            assert_eq!(without(ComponentKind::ALL), expected);
         }
         // Each kind of the interface is one of them.
         let kinds = features::ALL.iter().filter(|f| f.class == Class::Kind);

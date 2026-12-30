@@ -40,7 +40,7 @@ type Hold = Arc<dyn Any + Send + Sync>;
 /// What outlives an engine's runners.
 #[derive(Default)]
 struct Kept {
-    /// Every plugin's [`holds`](crate::engine::PluginParts::holds).
+    /// Every plugin's [`holds`](crate::engine::PluginParts::holds), in no order.
     holds: Vec<Hold>,
     /// The sandbox mount, once the engine it belongs to is gone.
     fuse: Option<Arc<EngineFuse>>,

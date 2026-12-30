@@ -112,6 +112,17 @@ impl Component {
         seam_panic::catch(declaration).map_err(|panic| anyhow::Error::msg(failed(panic)))
     }
 
+    /// What the component's `method` answers for `key`. A panic of it is an error that names all three.
+    pub(super) fn calls<T>(
+        &self,
+        method: &str,
+        key: &str,
+        call: impl FnOnce() -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
+        let failed = |panic: String| self.label.panicked(method, key, &panic);
+        seam_panic::catch(call).map_err(|panic| anyhow::Error::msg(failed(panic)))?
+    }
+
     /// What the component's `method` says, where heph can do without it. A panic of it is an error in
     /// heph's log that names both, and `None`.
     pub(super) fn says<T>(&self, method: &str, answer: impl FnOnce() -> T) -> Option<T> {
@@ -196,12 +207,24 @@ pub(super) fn blocking<T: Send + 'static>(
         // Nobody may be left who wants it.
         drop(done.send(connection::run_for(connection, f)));
     };
-    let named = std::thread::Builder::new().name("heph-plugin-create".to_owned());
+    let named = std::thread::Builder::new().name("heph-plugin-waits".to_owned());
     let started = named.spawn(f);
     async move {
         started.context("starting a thread of the plugin's")?;
         waits.await.context("a thread of the plugin's has ended")
     }
+}
+
+/// [`blocking`] for one call of heph's: `op` on `key`, at the component `of`, which may wait.
+pub(super) fn waits<T: Send + 'static>(
+    of: &Component,
+    op: &'static str,
+    key: String,
+    f: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
+) -> impl Future<Output = anyhow::Result<T>> + Send {
+    let on = of.clone();
+    let done = blocking(of.connection.clone(), move || on.calls(op, &key, f));
+    async move { done.await? }
 }
 
 #[cfg(test)]

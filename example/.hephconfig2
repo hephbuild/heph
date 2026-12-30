@@ -1,5 +1,5 @@
 # Every provider/driver is a `plugin`. A `builtin:` selects a compiled-in plugin
-# by name; `path:`/`url:` points at a `*-plugin.json` plugin manifest
+# by name; `path:`/`url:` points at a `plugin-*.json` plugin manifest
 # (`manifest: 1`). Each one below has the `core.native` host: its `lib` asset is
 # a cdylib, loaded in-process behind the stable ABI — native speed, no IPC. A
 # `url:` entry also pins the manifest's `checksum:`. Each entry's `options:` map
@@ -21,7 +21,7 @@ plugins:
   # it installs the manifests published alongside that release, with the
   # library this host selects beside each, so host and plugins come from one
   # build. Mixing the two fails the ABI check at load.
-  - path: ~/.heph/plugins/go/heph-go-plugin.json
+  - path: ~/.heph/plugins/go/plugin-go.json
     options:
       # Required. A pinned version → hermetic SDK download (reads nothing from
       # the host); or "host" → use the host `go` from PATH.
@@ -37,13 +37,9 @@ plugins:
         "1.27.0/darwin/amd64": "d3314e25496e4381d71a5c51d2907e7af655d199f6780b549f015bd85fef4986"
         "1.27.0/darwin/arm64": "90493b3bbd5e10f91d12153198bf1994fd756399b4fec93b49b0c6e2acdeeb3e"
       # The `heph-govet` binary the `lint` / `format` targets exec, as an addr.
-      # Defaults to `//@heph/go/govet/<tag>:heph-govet` — an `http_fetch` target
-      # that downloads the binary published in the plugin's own heph release, so
-      # a released plugin needs no configuration at all. A plugin built from
-      # source (what `install-go-plugin` installs here) reports v0.0.0-dev, which
-      # no release publishes: point it at a build target in *this* workspace, or
-      # at a released tag's download target.
-      #govet: "//@heph/go/govet/v0.1.234:heph-govet"
+      # Defaults to the plugin's own, which `install-go-plugin` builds and a
+      # release has. Only a workspace that builds another one sets it.
+      #govet: "//tools/heph-govet:build"
   # Exec runners: a target can say *where* its command runs. See the
   # `execrunner` package for a worked example, and docs/EXEC_RUNNERS.md for the
   # contract. Neither plugin is compiled into the CLI; `gen-example` installs
@@ -53,13 +49,13 @@ plugins:
   # The devenv runner describes a build environment. A target enters it with
   # `runner = "//execrunner:devenv_wrap"`, or a whole workspace does it once
   # with `runner:` in the exec/bash driver options above.
-  - path: ~/.heph/plugins/devenv/heph-devenv-plugin.json
+  - path: ~/.heph/plugins/devenv/plugin-devenv.json
     options:
       # Which `devenv` to resolve against. Defaults to `devenv` on PATH.
       bin: "devenv"
   # The oci plugin: `docker_build` / `oci_load` / `oci_pull` / `oci_push`, plus
   # the `oci_runner` that runs targets inside a built image.
-  - path: ~/.heph/plugins/oci/heph-oci-plugin.json
+  - path: ~/.heph/plugins/oci/plugin-oci.json
 #fuse:
 #  enabled: true
 # Remote (shared) caches. Each entry is keyed by a name and has a `uri` plus

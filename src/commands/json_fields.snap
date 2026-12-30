@@ -279,6 +279,7 @@ inspect failure	not_kept	[string]?	free	default
 inspect failure	out	string?	free	default
 inspect failure	plugin_feature_absent	object?	free	default
 inspect failure	plugin_feature_absent.feature	string	free	default
+inspect failure	plugin_feature_absent.host	string?	free	default
 inspect failure	plugin_feature_absent.plugin	string	free	default
 inspect failure	plugin_feature_absent.reason	string	free	default
 inspect failure	plugin_feature_absent.upgrade	string?	free	default
@@ -619,6 +620,7 @@ run	path	[string]?	free	default
 run	path_elided	number?	free	default
 run	plugin_feature_absent	object?	free	default
 run	plugin_feature_absent.feature	string	free	default
+run	plugin_feature_absent.host	string?	free	default
 run	plugin_feature_absent.plugin	string	free	default
 run	plugin_feature_absent.reason	string	free	default
 run	plugin_feature_absent.upgrade	string?	free	default
@@ -923,11 +925,17 @@ tool plugin check	assets[].name	string	free	default
 tool plugin check	assets[].platforms	[string]	free	default
 tool plugin check	assets[].startup	bool	free	default
 tool plugin check	checksum	string?	free	default
+tool plugin check	description	string?	free	default
 tool plugin check	error	object?	free	default
 tool plugin check	error.at	string?	free	default
 tool plugin check	error.message	string	free	default
+tool plugin check	error.missing_host	object?	free	default
+tool plugin check	error.missing_host.host	string	free	default
+tool plugin check	error.missing_host.plugin	string	free	default
+tool plugin check	error.missing_host.url	string?	free	default
 tool plugin check	error.module	string?	free	default
-tool plugin check	hosts	[string]	free	default
+tool plugin check	hosts	[object]	free	default
+tool plugin check	hosts[].name	string	free	default
 tool plugin check	manifest	string	free	default
 tool plugin check	name	string	free	default
 tool plugin check	refused	object?	free	default
@@ -951,12 +959,17 @@ tool plugin check	runs_on[].features.off[].upgrade	string?	free	default
 tool plugin check	runs_on[].features.on	[string]	free	default
 tool plugin check	runs_on[].kinds	[string]	free	default
 tool plugin check	runs_on[].name	string	free	default
+tool plugin check	runs_on[].plugin	string?	free	default
 tool plugin check	runs_on[].protocol	object?	free	default
 tool plugin check	runs_on[].protocol.heph	[number]	free	default
 tool plugin check	runs_on[].protocol.picked	number	free	default
 tool plugin check	runs_on[].protocol.plugin	[number]	free	default
 tool plugin check	runs_on[].requires	any	free	default
+tool plugin check	runs_on[].version	string?	free	default
 tool plugin check	skipped_entries	[string]	free	default
+tool plugin check	skipped_host_keys	[object]	free	default
+tool plugin check	skipped_host_keys[].host	string	free	default
+tool plugin check	skipped_host_keys[].key	string	free	default
 tool plugin check	status	string	free	default
 tool plugin check	version	string	free	default
 tool plugin check	warnings	[string]	free	default
@@ -972,14 +985,20 @@ tool plugin list	cache_backends[].https_hosts[].hosts	[string]	free	default
 tool plugin list	cache_backends[].https_hosts[].suffix	string	free	default
 tool plugin list	cache_backends[].name	string	free	default
 tool plugin list	cache_backends[].schemes	[string]	free	default
+tool plugin list	description	string?	free	default
 tool plugin list	drivers	[string]	free	default
 tool plugin list	error	object?	free	default
 tool plugin list	error.at	string?	free	default
 tool plugin list	error.message	string	free	default
+tool plugin list	error.missing_host	object?	free	default
+tool plugin list	error.missing_host.host	string	free	default
+tool plugin list	error.missing_host.plugin	string	free	default
+tool plugin list	error.missing_host.url	string?	free	default
 tool plugin list	error.module	string?	free	default
 tool plugin list	functions	[string]	free	default
 tool plugin list	hooks	number	free	default
-tool plugin list	hosts	[string]	free	default
+tool plugin list	hosts	[object]	free	default
+tool plugin list	hosts[].name	string	free	default
 tool plugin list	local	bool	free	default
 tool plugin list	manifest	string?	free	default
 tool plugin list	name	string	free	default
@@ -1007,11 +1026,13 @@ tool plugin list	runs_on[].features.off[].upgrade	string?	free	default
 tool plugin list	runs_on[].features.on	[string]	free	default
 tool plugin list	runs_on[].kinds	[string]	free	default
 tool plugin list	runs_on[].name	string	free	default
+tool plugin list	runs_on[].plugin	string?	free	default
 tool plugin list	runs_on[].protocol	object?	free	default
 tool plugin list	runs_on[].protocol.heph	[number]	free	default
 tool plugin list	runs_on[].protocol.picked	number	free	default
 tool plugin list	runs_on[].protocol.plugin	[number]	free	default
 tool plugin list	runs_on[].requires	any	free	default
+tool plugin list	runs_on[].version	string?	free	default
 tool plugin list	skipped_entries	[string]	free	default
 tool plugin list	source	string	free	default
 tool plugin list	sources	[string]	free	default

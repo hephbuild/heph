@@ -408,7 +408,7 @@ fn host_fail_fast_drops_parts() {
 #[test]
 fn types_name_reserved() {
     let mut e = env();
-    let manifest = e.dir.path().join("types-plugin.json");
+    let manifest = e.dir.path().join("plugin-types.json");
     std::fs::write(
         &manifest,
         br#"{"manifest": 1, "name": "types", "version": "1.0.0",

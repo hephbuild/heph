@@ -132,7 +132,7 @@ fn signature_from_annotations() {
     let pos: Vec<_> = s
         .positional
         .iter()
-        .map(|p| (p.name, p.ty.clone()))
+        .map(|p| (&*p.name, p.ty.clone()))
         .collect();
     assert_eq!(
         pos,
@@ -144,8 +144,8 @@ fn signature_from_annotations() {
     );
     assert_eq!(s.positional[0].default, None);
     assert_eq!(s.positional[2].default, Some(Value::Int(3)));
-    assert_eq!(s.variadic.as_ref().map(|p| p.name), Some("rest"));
-    let named: Vec<_> = s.named.iter().map(|p| (p.name, p.ty.clone())).collect();
+    assert_eq!(s.variadic.as_ref().map(|p| &*p.name), Some("rest"));
+    let named: Vec<_> = s.named.iter().map(|p| (&*p.name, p.ty.clone())).collect();
     assert_eq!(
         named,
         vec![
@@ -261,7 +261,7 @@ fn load_into_lazy_asset_names_it() {
         ScriptedPlugin::parse("node", "0.1.0", "src/functions.star", &files).unwrap_err()
     );
     assert!(
-        err.contains("reaches asset \"docs\", which plugin \"node\" does not fetch at start-up"),
+        err.contains("reaches asset \"docs\", which no entry of plugin \"node\" on host"),
         "{err}"
     );
 }
@@ -284,13 +284,14 @@ fn requires_is_an_api_level() {
         (serde_json::json!(1.5), "1.5"),
         (serde_json::json!({"level": 1}), "{\"level\":1}"),
     ] {
+        // The manifest is what is wrong, and no plugin of another version helps.
         assert_eq!(
-            format!("{:#}", check_requires("node", &v).unwrap_err()),
-            format!(
-                "requires an API level of buildfile.starlark, a positive integer like 1; got \
-                 {got}. A manifest made for a newer heph may use a form this heph does not know; \
-                 if so, upgrade heph"
-            )
+            check_requires("node", &v),
+            Err(RequiresError::Misshapen(format!(
+                "host.requires for buildfile.starlark must be an API level, a positive integer \
+                 like 1; got {got}. A manifest made for a newer heph may use a form this heph \
+                 does not know; if so, upgrade heph"
+            )))
         );
     }
     assert_eq!(requires_summary(), "API level 1");

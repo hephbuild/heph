@@ -2,14 +2,18 @@
 //! of what they agreed on.
 //!
 //! The link to a plugin may lack something: a file system in common, a process.
-//! heph knows what its own link has ([`Over`]), and acts on it alone:
+//! heph knows what its own link has. A plugin may also run on a host that is a
+//! plugin itself. That one tells heph what it carries, and changes no hello: the
+//! two ends would agree on different things. What is lacking ([`Over`]) heph
+//! acts on alone:
 //!
 //! - A feature of heph's that is not carried is missing from the hello heph
 //!   sends to that plugin, so both ends see it off.
 //! - A feature of the plugin's stays on in the agreement, which the plugin
 //!   computes too, and heph does not use it. A sender may always do without.
 //!
-//! None of this is part of the agreement: [`agree`] does not know about links.
+//! None of this is part of the agreement: [`agree`] does not know about links
+//! and hosts.
 
 use super::off::{Off, OffReason, candidates, why_off};
 use super::{
@@ -21,37 +25,88 @@ use std::collections::BTreeSet;
 /// Whether a `link` feature works between two sides that share this much.
 pub type Crosses = fn(&Feature, Shares) -> bool;
 
-/// The link that heph reaches a plugin over, and what a protocol makes of it:
-/// [`Protocol::over`](crate::session::Protocol::over) gives it.
+/// What heph reaches a plugin over.
 #[derive(Debug, Clone, Copy)]
-pub struct Over {
-    shares: Shares,
-    crosses: Crosses,
+pub struct Over<'a>(Between<'a>);
+
+#[derive(Debug, Clone, Copy)]
+enum Between<'a> {
+    Link { shares: Shares, crosses: Crosses },
+    Host(Host<'a>),
 }
 
-impl Over {
+/// The host that a plugin runs on, where that is a plugin, too.
+#[derive(Debug, Clone, Copy)]
+pub struct Host<'a> {
+    /// As a manifest names it: `wasm.module`.
+    pub name: &'a str,
+    /// What it says that it carries: `link` features and raised limits. Any
+    /// other name in it says nothing, one that this heph does not know included.
+    pub carries: &'a BTreeSet<String>,
+    /// heph's connection with the host itself.
+    pub own: &'a Connection,
+}
+
+impl Over<'static> {
     /// Nothing is missing: for a side that judges by the two hellos alone.
-    pub(crate) const ANYTHING: Self = Self {
+    pub(crate) const ANYTHING: Self = Self(Between::Link {
         shares: Shares {
             files: true,
             process: true,
         },
         crosses: |_, _| true,
-    };
+    });
 
+    /// A link, and what a protocol makes of it:
+    /// [`Protocol::over`](crate::session::Protocol::over) gives it.
     #[must_use]
     pub fn new(link: Link, crosses: Crosses) -> Self {
-        Self {
-            shares: link.shares(),
-            crosses,
-        }
+        let shares = link.shares();
+        Self(Between::Link { shares, crosses })
+    }
+}
+
+impl<'a> Over<'a> {
+    /// For a guest of `host`.
+    #[must_use]
+    pub fn host(host: Host<'a>) -> Self {
+        Self(Between::Host(host))
     }
 
-    /// Only a `link` feature can fail to cross. The others are messages, or a
-    /// convention that no link may stop.
     fn lacks(&self, feature: &Feature) -> Option<OffReason> {
-        let lacks = feature.class == Class::Link && !(self.crosses)(feature, self.shares);
-        lacks.then_some(OffReason::Host)
+        match &self.0 {
+            // Only a `link` feature can fail to cross. The others are messages, or a
+            // convention that no link may stop.
+            Between::Link { shares, crosses } => {
+                let lacks = feature.class == Class::Link && !crosses(feature, *shares);
+                lacks.then_some(OffReason::Host)
+            }
+            Between::Host(host) => host.lacks(feature),
+        }
+    }
+}
+
+impl Host<'_> {
+    fn lacks(&self, feature: &Feature) -> Option<OffReason> {
+        match feature.class {
+            // Two ends that follow different conventions would not notice, and which
+            // kinds a guest can have the host says elsewhere.
+            Class::Always | Class::Marker | Class::Kind => return None,
+            Class::Link | Class::RaisedLimit => {}
+        }
+        let (side, name) = (feature.side, feature.name);
+        if !self.carries.contains(name) {
+            return Some(OffReason::Host);
+        }
+        if self.own.usable(side, name) {
+            return None;
+        }
+        // What does not get to the host can't get to its guest.
+        let own = self.own.off().get(&(side, name.to_owned()));
+        Some(match own {
+            Some(&switch @ OffReason::Switch(_)) => switch,
+            _ => OffReason::Host,
+        })
     }
 }
 
@@ -63,8 +118,8 @@ pub struct Offer<'a> {
     /// Every feature this build knows.
     pub features: &'a [&'a Feature],
     pub switches: &'a Switches,
-    /// The link to the plugin.
-    pub over: Over,
+    /// The link to the plugin, or its host.
+    pub over: Over<'a>,
 }
 
 impl Offer<'_> {
@@ -126,6 +181,10 @@ impl Offer<'_> {
             refusal,
             reasons,
             speaks: self.full.max,
+            host: match &self.over.0 {
+                Between::Link { .. } => None,
+                Between::Host(host) => Some(host.name.to_owned()),
+            },
         })
     }
 
@@ -137,8 +196,8 @@ impl Offer<'_> {
     /// Why one feature cannot be used. Both hellos are well formed and share a
     /// number.
     ///
-    /// The link is asked first: where it does not carry something, neither an
-    /// upgrade nor an unset variable would bring it. After that it is the
+    /// The link or the host is asked first: where it does not carry something,
+    /// neither an upgrade nor an unset variable would bring it. After that it is the
     /// variables, where the feature is on without them. What is left is told
     /// as if none were set, so that a variable is never mistaken for an old
     /// heph.
@@ -180,13 +239,15 @@ impl Offer<'_> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NoConnection {
     /// What the plugin computes too, with one exception: a feature of the
-    /// plugin's that heph needs and the link does not carry. Only heph
-    /// knows that, and it refuses alone.
+    /// plugin's that heph needs and the link or the host does not carry. Only
+    /// heph knows that, and it refuses alone.
     pub refusal: Refusal,
     /// Why each name in [`Refusal::Unmet`] is off.
     pub reasons: Off,
     /// The highest number this heph speaks when no variable holds it back.
     pub speaks: u32,
+    /// The name of the plugin's host, where that is a plugin, too.
+    pub host: Option<String>,
 }
 
 impl NoConnection {
@@ -205,7 +266,7 @@ impl NoConnection {
 pub struct Connection {
     agreed: Agreed,
     /// The plugin's features that are on and that heph does not use, because
-    /// the link does not carry them.
+    /// the link or the host does not carry them.
     unused: BTreeSet<&'static str>,
     off: Off,
 }

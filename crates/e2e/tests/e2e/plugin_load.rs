@@ -39,7 +39,7 @@ async fn native_requires_checked_before_download() {
             "checksum": format!("sha256:{}", "0".repeat(64)),
         }]},
     });
-    let path = ws.join("future-plugin.json");
+    let path = ws.join("plugin-future.json");
     std::fs::write(&path, manifest.to_string()).expect("write manifest");
 
     let mut engine = Engine::new(Config::for_tests(ws.clone())).expect("engine");
@@ -233,7 +233,7 @@ mod remote_writes {
         .await;
         assert_eq!(objects(&ws.remote), pushed, "nothing was written");
         let why = "remote cache writes are off: plugin \"devdrv\" provides drivers or runners \
-                   from a local asset";
+                   and has a local asset";
         assert_eq!(log.matches(why).count(), 1, "{log}");
         assert!(log.contains("remote_cache_writes: true"), "{log}");
     }

@@ -104,6 +104,7 @@ zstd = "0.14"
 sha2 = "0.11"
 hex = "0.4"
 serde_yaml = "0.9"
+shlex = "2"
 similar = "3"
 smallvec = "1.16"
 stacker = "0.1"
@@ -158,6 +159,11 @@ crate-type = ["cdylib"]
 [[example]]
 name = "every_kind"
 path = "tests/fixture/every_kind.rs"
+crate-type = ["cdylib"]
+
+[[example]]
+name = "every_host"
+path = "tests/fixture/every_host.rs"
 crate-type = ["cdylib"]
 
 [[example]]

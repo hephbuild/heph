@@ -10,14 +10,16 @@ plugin if that is a must (docs/PLUGIN_PROTOCOL.md).
 This script takes the other route — it installs the manifests published
 *alongside the binary that is running*, so host and plugins always come from one
 build. A released `manifest: 1` names its assets by urls *relative to the
-manifest* (`heph-go-plugin_darwin_arm64.dylib.zst`), each with a checksum.
+manifest* (`plugin-go-lib_darwin_arm64.zst`), each with a checksum.
 Installed for a `path:` entry, those resolve beside the installed manifest on
 disk, so the variant this host selects is downloaded there too, verified against
-its checksum. heph checks it again and copies it into its plugin store on first
-load (`heph tool resolve-plugins` forces that); the file is never used in place.
+its checksum. So is every other asset, such as the go plugin's `heph-govet`
+(`plugin-go-govet_darwin_arm64.tar.zst`), which a `url:` entry would only
+download once something lints. heph checks each again and copies it into its
+plugin store when it first needs it; the files are never used in place.
 
 Which plugins get installed is not a list kept here — it is whatever the release
-actually published (`heph-<name>-plugin.json` assets), so a new plugin needs no
+actually published (`plugin-<name>.json` assets), so a new plugin needs no
 change to this script.
 
 Usage:
@@ -43,8 +45,8 @@ import urllib.request
 
 REPO = "hephbuild/heph-artifacts-v1"
 API = f"https://api.github.com/repos/{REPO}/releases/tags/"
-# `heph-<name>-plugin.json` — the `.sha256` sidecar is fetched by name, not matched.
-MANIFEST_RE = re.compile(r"^heph-([a-z0-9][a-z0-9-]*)-plugin\.json$")
+# `plugin-<name>.json` — the `.sha256` sidecar is fetched by name, not matched.
+MANIFEST_RE = re.compile(r"^plugin-([a-z_][a-z0-9_]*)\.json$")
 
 
 def die(msg: str, *hints: str) -> typing.NoReturn:
@@ -157,15 +159,6 @@ def local_downloads(
         doc = json.loads(manifest)
     except json.JSONDecodeError as e:
         die(f"{manifest_name}: not JSON: {e}")
-    # Both forms that heph refuses as that: `artifacts` in place of a format
-    # version, and a version string where a library now says what it requires.
-    if ("artifacts" in doc and "manifest" not in doc) or isinstance(
-        doc.get("host", {}).get("requires"), str
-    ):
-        die(
-            f"{manifest_name} was built before heph's plugin protocol, and heph refuses it now: "
-            "upgrade heph, or give a newer release with --version"
-        )
     if doc.get("manifest") != 1:
         die(
             f"{manifest_name}: `manifest: {doc.get('manifest')}` is not one this script knows",
@@ -200,7 +193,7 @@ def write_file(path: str, data: bytes) -> None:
 def install_one(
     name: str, assets: dict[str, str], dest: str, dry_run: bool, host: tuple[str, str]
 ) -> str:
-    manifest_name = f"heph-{name}-plugin.json"
+    manifest_name = f"plugin-{name}.json"
     sidecar_name = manifest_name + ".sha256"
     manifest = fetch(assets[manifest_name])
     digest = "sha256:" + hashlib.sha256(manifest).hexdigest()
@@ -246,7 +239,12 @@ def install_one(
         if f in keep:
             continue
         path = os.path.join(plugin_dir, f)
-        if f.startswith(f"heph-{name}-plugin_") and f.endswith(".zst"):
+        if f in (f"heph-{name}-plugin.json", f"heph-{name}-plugin.json.sha256"):
+            # The manifest's name in older releases and dev installs.
+            os.remove(path)
+            if f.endswith(".json"):
+                print(f"  note: {f} is now {manifest_name}; change the path: in your .hephconfig")
+        elif f.startswith((f"plugin-{name}-", f"heph-{name}-plugin_")) and f.endswith(".zst"):
             # A previous release's download, written by this script.
             os.remove(path)
         elif f.endswith((".so", ".dylib")):
@@ -286,6 +284,12 @@ def main() -> None:
     names = sorted(
         {m.group(1) for m in (MANIFEST_RE.match(a) for a in assets) if m}
     )
+    # A release named them so before heph's plugin protocol.
+    if not names and any(re.fullmatch(r"heph-.*-plugin\.json", a) for a in assets):
+        die(
+            f"the plugins of release {version} were built before heph's plugin protocol, and heph "
+            "refuses them now: upgrade heph, or give a newer release with --version"
+        )
     if not names:
         die(
             f"release {version} publishes no plugin manifests",

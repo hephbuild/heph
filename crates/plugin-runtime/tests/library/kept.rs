@@ -30,25 +30,25 @@ impl After {
 }
 
 /// The file of a call that asks once it is over.
-struct Late(tempfile::TempDir);
+pub(super) struct Late(tempfile::TempDir);
 
 impl Late {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let dir = tempfile::tempdir().expect("a directory");
         std::fs::write(dir.path().join("heard"), "").expect("a file");
         Self(dir)
     }
 
-    fn file(&self) -> PathBuf {
+    pub(super) fn file(&self) -> PathBuf {
         self.0.path().join("heard")
     }
 
-    async fn begins(&self) {
+    pub(super) async fn begins(&self) {
         until(&self.file(), "begun\n").await;
     }
 
     /// What it heard, now that heph has let go of the call.
-    async fn heard(&self) -> Vec<String> {
+    pub(super) async fn heard(&self) -> Vec<String> {
         std::fs::write(self.file().with_extension("over"), "").expect("a file");
         let heard = async {
             loop {

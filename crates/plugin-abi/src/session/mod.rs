@@ -27,6 +27,7 @@ mod component;
 mod connect;
 mod create;
 pub mod error;
+mod guest;
 mod refs;
 mod serve;
 #[cfg(feature = "test-support")]
@@ -34,8 +35,10 @@ pub mod watch;
 
 pub use crate::link::Payload as Bytes;
 pub use call::{Pending, Remote};
-pub use connect::{Handshake, Protocol, accept, connect, encode_error, refuse};
+pub use connect::{Handshake, NotConnected, Protocol};
+pub use connect::{accept, accept_guest, connect, encode_error, refuse};
 pub use create::Open;
+pub use guest::{Connected, Connection, OpenError};
 pub use refs::{Own, Refs};
 pub use serve::{Answer, Arrived, Cx, Starts};
 
@@ -43,10 +46,10 @@ use crate::agree::Crosses;
 use crate::feature::{Feature, Features, Side};
 use crate::op::{self, Terms};
 use crate::{limits, link};
-use anyhow::ensure;
+use anyhow::{Context as _, ensure};
 use cancel::Reason;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
 
 /// The types in which this session holds what crosses.
 #[derive(Debug)]
@@ -130,11 +133,14 @@ struct Shared {
     sending: Terms,
     /// Of what it gets. The other side may send what this one must not, over a link that lacks it.
     receiving: Terms,
+    /// Of a guest's object, on heph's side: the guest's root ([`Line::holding_root`]).
+    root: Option<Arc<link::Remote>>,
 }
 
 /// What all lines of one connection share.
 struct Whole {
     schema: &'static Schema,
+    side: Side,
     /// The schema's, for this side.
     write_error: WriteError,
     references: usize,
@@ -143,6 +149,8 @@ struct Whole {
     state: create::State,
     /// The digest of what this side agreed on.
     agreed: [u8; 16],
+    /// Of a guest's session: the other side's root, which is not the link's.
+    guest: Option<Weak<link::Remote>>,
 }
 
 impl Whole {
@@ -152,9 +160,11 @@ impl Whole {
         limits: &Limits,
         state: create::State,
         agreed: [u8; 16],
+        guest: Option<Weak<link::Remote>>,
     ) -> Self {
         Self {
             schema,
+            side,
             write_error: match side {
                 Side::Heph => schema.write_heph_error,
                 Side::Plugin => schema.write_error,
@@ -164,6 +174,7 @@ impl Whole {
             unserved: AtomicU64::new(0),
             state,
             agreed,
+            guest,
         }
     }
 }
@@ -181,7 +192,7 @@ impl Line {
         limits: &Limits,
     ) -> Self {
         let state = create::State::open();
-        let whole = Whole::new(schema, Side::Plugin, limits, state, [0; 16]);
+        let whole = Whole::new(schema, Side::Plugin, limits, state, [0; 16], None);
         Self::of(whole, number, (sending, receiving), limits)
     }
 
@@ -195,6 +206,7 @@ impl Line {
             whole: Arc::new(whole),
             sending: limits.terms(number, sending),
             receiving: limits.terms(number, receiving),
+            root: None,
         }))
     }
 
@@ -216,9 +228,42 @@ impl Line {
         state.check_sends()
     }
 
-    /// The other side's root object.
+    /// The other side's root object. `peer` is the link's, which for a guest's session is another's.
     pub fn root(&self, peer: link::Peer) -> Remote {
         Remote::root(peer, self.clone())
+    }
+
+    /// Of a guest's session: the other side's root, unless it has ended. The outer `None` is for any
+    /// other session, whose root is the link's.
+    fn guests_root(&self) -> Option<Option<Arc<link::Remote>>> {
+        self.0.whole.guest.as_ref().map(Weak::upgrade)
+    }
+
+    /// The line for an object of the other side. On heph's side one of a guest's holds the guest's root,
+    /// so that heph ends the root after every other object of the guest: a [`Remote`] drops its line
+    /// last. What comes in over such a line gets the same one.
+    ///
+    /// Nothing is served with it: the guest would hold its own root by an object of heph's. A plugin's
+    /// line holds nothing, since a task of its own that kept an object would keep heph's root.
+    ///
+    /// It is no field of `Remote`, which every call of every plugin would pay for.
+    fn holding_root(self) -> anyhow::Result<Self> {
+        let Shared {
+            whole,
+            sending,
+            receiving,
+            root,
+        } = &*self.0;
+        if whole.side == Side::Plugin || whole.guest.is_none() || root.is_some() {
+            return Ok(self);
+        }
+        let root = self.guests_root().flatten();
+        Ok(Self(Arc::new(Shared {
+            whole: whole.clone(),
+            sending: sending.clone(),
+            receiving: receiving.clone(),
+            root: Some(root.context(create::HAS_ENDED)?),
+        })))
     }
 
     /// An object of this side. `route` is the generated function, with the object it serves.

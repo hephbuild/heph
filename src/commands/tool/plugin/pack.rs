@@ -11,7 +11,7 @@ use crate::engine::plugin_pack::{self, DirEncoding, PackOptions, Packed, PackedR
 #[derive(clap::Args, Clone)]
 pub struct Args {
     /// The plugin's directory, holding one `plugin.json` or
-    /// `<name>-plugin.json`, or the development manifest itself
+    /// `plugin-<name>.json`, or the development manifest itself
     pub dir: PathBuf,
     /// Where the published files go; default `dist` beside the manifest
     #[arg(long)]
@@ -19,6 +19,9 @@ pub struct Args {
     /// How a directory asset is written; a file is always `zstd`
     #[arg(long, value_enum, default_value_t = EncodingArg::TarZstd)]
     pub encoding: EncodingArg,
+    /// Publish this version, not the one in the development manifest
+    #[arg(long)]
+    pub version: Option<String>,
     /// Write absolute urls under this base instead of relative ones, for
     /// assets hosted apart from the manifest
     #[arg(long, value_name = "URL")]
@@ -151,9 +154,25 @@ pub fn options(args: &Args) -> anyhow::Result<(PathBuf, PackOptions)> {
         PackOptions {
             out,
             dir_encoding: args.encoding.into(),
+            version: args.version.clone(),
             base_url: args.base_url.clone(),
         },
     ))
+}
+
+/// [`plugin_pack::pack`], with a warning for each host of another plugin: no
+/// workspace is read here, so nothing can ask that host.
+pub fn pack(manifest: &Path, opts: &PackOptions) -> anyhow::Result<Packed> {
+    let mut packed = plugin_pack::pack(manifest, opts)?;
+    let of_heph = format!("buildfile.{}", crate::pluginbuildfile::scripted::HOST_LOCAL);
+    let unknown = packed.other_hosts.iter().filter(|host| **host != of_heph);
+    packed.warnings.extend(unknown.map(|host| {
+        format!(
+            "warning: plugin {:?}: host {host:?} is not known here, so its requires was not checked",
+            packed.name
+        )
+    }));
+    Ok(packed)
 }
 
 /// The text `pack` prints: each file written, then the upload line.
@@ -171,7 +190,7 @@ fn display(p: &Path) -> String {
 
 pub fn execute(args: &Args) -> anyhow::Result<()> {
     let (manifest, opts) = options(args)?;
-    let packed = plugin_pack::pack(&manifest, &opts)?;
+    let packed = pack(&manifest, &opts)?;
     {
         let mut err = std::io::stderr().lock();
         for w in &packed.warnings {

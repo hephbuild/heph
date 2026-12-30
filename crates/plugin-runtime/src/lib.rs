@@ -8,9 +8,12 @@
 //! by whatever forwards a plugin's lines. A second copy would stay empty and
 //! print credentials (`tests/root/plugin_log_table_gate.rs`).
 
+pub mod adapter;
 mod artifact;
 pub mod assets;
 mod attached;
+#[cfg(feature = "test-support")]
+pub mod built;
 mod call;
 pub mod components;
 mod config;
@@ -20,6 +23,8 @@ mod hold;
 pub mod host;
 mod kinds;
 pub mod load;
+mod loaded_parts;
+pub mod local_tree;
 pub mod logs;
 pub mod parts;
 pub mod processes;

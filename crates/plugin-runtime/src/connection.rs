@@ -1,6 +1,6 @@
 //! What heph and a loaded plugin have between them, for whoever asks about the plugin.
 
-use plugin_abi::agree::{self, Hello, OffReason, Spoken};
+use plugin_abi::agree::{self, Hello, OffReason, OnHost, Spoken};
 use plugin_abi::feature::{Feature, NO_UPGRADE, Side};
 use plugin_abi::protocol::features;
 
@@ -17,6 +17,8 @@ pub struct PluginConnection {
     /// The abilities that are on and that a component does without. An upgrade does not change that, so
     /// the plugin is none the worse for it.
     pub not_implemented: Vec<NotImplemented>,
+    /// Of a guest: the host that runs it.
+    pub host: Option<OnHost>,
 }
 
 /// A feature that is off on a connection.
@@ -44,6 +46,7 @@ impl PluginConnection {
         plugin: &Hello,
         agreement: &agree::Connection,
         not_implemented: Vec<NotImplemented>,
+        host: Option<OnHost>,
     ) -> Self {
         let on = [Side::Heph, Side::Plugin].into_iter().flat_map(|side| {
             let on = agreement.agreed().on(side).iter();
@@ -65,15 +68,19 @@ impl PluginConnection {
             on,
             off: off.collect(),
             not_implemented,
+            host,
         }
     }
 }
 
 impl FeatureOff {
-    /// The side whose upgrade turns it on, `heph` or `plugin`, if that is what it takes.
+    /// The side whose upgrade turns it on, `heph` or `plugin`, if that is what it takes. No upgrade of
+    /// a guest does if its host, which is `on`, answers for it.
     #[must_use]
-    pub fn upgrade(&self) -> Option<&'static str> {
-        self.reason.upgrade().map(Side::word)
+    pub fn upgrade(&self, on: Option<&OnHost>) -> Option<&'static str> {
+        let side = self.reason.upgrade();
+        let side = side.filter(|side| *side == Side::Heph || OnHost::answering(on).is_none());
+        side.map(Side::word)
     }
 
     /// The protocol number from which on the two sides are not the same.
@@ -86,16 +93,22 @@ impl FeatureOff {
     }
 
     /// Why it is off, what comes of it and what to do, for a line that has its name already. `plugin`
-    /// is what the user reads of the plugin, `go 0.42.0`.
+    /// is what the user reads of the plugin, `go 0.42.0`, and `on` the host of a guest.
     #[must_use]
-    pub fn said(&self, plugin: &str) -> String {
+    pub fn said(&self, plugin: &str, on: Option<&OnHost>) -> String {
+        let answers = OnHost::answering(on);
+        let host = answers.map(OnHost::full);
+        let newer = answers.map(|on| format!("install {}", on.newer()));
+        // Who has the plugin's side of it.
+        let plugin = host.as_deref().unwrap_or(plugin);
         let (why, help) = match self.reason {
             OffReason::Predates(Side::Heph) => {
                 ("this heph predates it".to_owned(), Side::Heph.upgrade())
             }
-            OffReason::Predates(Side::Plugin) => {
-                (format!("{plugin} predates it"), Side::Plugin.upgrade())
-            }
+            OffReason::Predates(Side::Plugin) => (
+                format!("{plugin} predates it"),
+                newer.as_deref().unwrap_or(Side::Plugin.upgrade()),
+            ),
             OffReason::Differs { at } => (
                 format!("{plugin} and this heph differ at protocol {at}"),
                 "build both from one commit, or use a released plugin",
@@ -112,7 +125,10 @@ impl FeatureOff {
                 "only its authors can change that",
             ),
             OffReason::Host => (
-                "what stands between it and heph does not carry it".to_owned(),
+                match on {
+                    Some(on) => format!("host {:?} does not carry it", on.host),
+                    None => "what stands between it and heph does not carry it".to_owned(),
+                },
                 NO_UPGRADE,
             ),
             OffReason::Switch(switch) => (format!("{} holds it back", switch.var()), "unset it"),
@@ -189,7 +205,8 @@ mod tests {
     fn a_line_names_the_side_that_lacks_it_and_what_to_do() {
         let at = |side, reason| {
             let off = off(side, reason);
-            (off.said("go 0.42.0"), off.upgrade(), off.differs_at())
+            let said = off.said("go 0.42.0", None);
+            (said, off.upgrade(None), off.differs_at())
         };
         let line = |text: &str| text.to_owned();
         assert_eq!(
@@ -242,6 +259,51 @@ mod tests {
             effect: None,
             ..off(Side::Plugin, OffReason::Predates(Side::Heph))
         };
-        assert_eq!(off.said("go 0.42.0"), "this heph predates it; upgrade heph");
+        assert_eq!(
+            off.said("go 0.42.0", None),
+            "this heph predates it; upgrade heph"
+        );
+    }
+
+    /// A guest lacks what the host that answers for it lacks, and what its host does not carry.
+    #[test]
+    fn a_line_about_a_guest_names_its_host() {
+        let said = |answers, reason| {
+            let on = OnHost {
+                host: "a.s".to_owned(),
+                plugin: "a".to_owned(),
+                version: Some("1.0.0".to_owned()),
+                answers,
+            };
+            let off = off(Side::Plugin, reason);
+            (off.said("fmt 0.3.0", Some(&on)), off.upgrade(Some(&on)))
+        };
+        let effect = "inputs are fetched first";
+        let predates = OffReason::Predates(Side::Plugin);
+        for (answers, reason, line, upgrade) in [
+            (
+                true,
+                predates,
+                format!(
+                    "host \"a.s\" of plugin \"a\" predates it: {effect}; install a newer release \
+                     of plugin \"a\""
+                ),
+                None,
+            ),
+            (
+                false,
+                predates,
+                format!("fmt 0.3.0 predates it: {effect}; install a newer release of the plugin"),
+                Some("plugin"),
+            ),
+            (
+                false,
+                OffReason::Host,
+                format!("host \"a.s\" does not carry it: {effect}; {NO_UPGRADE}"),
+                None,
+            ),
+        ] {
+            assert_eq!(said(answers, reason), (line, upgrade));
+        }
     }
 }

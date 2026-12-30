@@ -395,7 +395,8 @@ async fn a_query_names_the_package_that_cannot_be() {
         let args = [("label", "l"), ("not_below", odd), ("skip", "s")];
         let args = args.map(|(name, arg)| (name.to_owned(), arg.to_owned()));
         let addr = Addr::new("a".into(), "queries".to_owned(), args.into());
-        let why = format!("{:#}", failure(&provider, asks(addr, &heph)).await);
+        let why = failure(&provider, asks(addr, &heph)).await;
+        let why = words_of("fixture", &why);
         let blames = "plugin `fixture`: host callback `query` failed: ";
         assert!(why.starts_with(blames), "{why}");
         let shows = format!("Matcher.package_prefix is {odd:?}");
@@ -417,7 +418,7 @@ async fn an_answer_that_is_too_long_is_an_error() {
         ..Knows::default()
     });
     let why = failure(&provider, asks(about("states_under", "b"), &heph)).await;
-    let why = format!("{why:#}");
+    let why = words_of("fixture", &why);
     let blames = "plugin `fixture`: host callback `states_under` failed: \
                   the reply of executor.states_under: a message of ";
     assert!(why.starts_with(blames), "{why}");

@@ -417,9 +417,9 @@ fn the_pull_request_trigger_is_unfiltered() {
 /// A test-only cdylib (`crates/plugin-entrypoint-test-cdylib`) is built and
 /// uploaded by `build` for `bin_e2e`, and must never become a release asset.
 /// The exclusion is by name: it is uploaded as `test-*`, and everything that
-/// publishes or measures artifacts downloads `heph*`. A fixture renamed
-/// `heph-*`, or a download pattern widened past `heph`, would ship it silently
-/// in every Pre-release.
+/// publishes or measures artifacts downloads `heph*` or `plugins_*`. A fixture
+/// renamed, or a download pattern widened past those, would ship it silently in
+/// every Pre-release.
 #[test]
 fn test_fixtures_are_never_published() {
     let workflow = workflow();
@@ -456,11 +456,13 @@ fn test_fixtures_are_never_published() {
             let Some(pattern) = line.strip_prefix("pattern:") else {
                 continue;
             };
+            let pattern = pattern.trim().trim_matches('"');
             assert!(
-                pattern.trim().trim_matches('"').starts_with("heph"),
-                "{job} downloads `{}`, which is not limited to `heph*` and so \
-                 can pick up the test-only cdylib",
-                pattern.trim()
+                ["heph", "plugins_", "{heph*,plugins}_"]
+                    .iter()
+                    .any(|start| pattern.starts_with(start)),
+                "{job} downloads `{pattern}`, which is not limited to `heph*` and \
+                 `plugins_*` and so can pick up the test-only cdylib"
             );
         }
     }
@@ -1551,8 +1553,7 @@ fn only_release_promotes_to_mainline() {
     }
 }
 
-/// The workflow-level `CDYLIB_PLUGINS`: every plugin `build` ships as a
-/// cdylib and `manifests` writes a manifest for.
+/// The workflow-level `CDYLIB_PLUGINS`: every plugin library `build` compiles.
 fn cdylib_plugins(wf: &Value) -> Vec<&str> {
     env_of(wf, "CDYLIB_PLUGINS")
         .expect("heph.yml sets CDYLIB_PLUGINS at the workflow level")
@@ -1560,28 +1561,112 @@ fn cdylib_plugins(wf: &Value) -> Vec<&str> {
         .collect()
 }
 
-/// `CDYLIB_PLUGINS` names every `crates/plugin-<p>-cdylib` but the bin_e2e
-/// fixture, in any order. A plugin crate left out builds locally and never
-/// ships: no asset, no manifest, no upload.
+/// A folder that can hold a plugin: `crates/plugin-<name>-cdylib` or
+/// `plugins/<name>`.
+#[derive(Debug)]
+struct PluginFolder {
+    /// Below the repo's root.
+    dir: String,
+    name: String,
+    library: bool,
+    /// Its `plugin.json`: `manifests` packs every folder that has one.
+    manifest: Option<serde_json::Value>,
+}
+
+fn plugin_folders() -> Vec<PluginFolder> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut found = Vec::new();
+    for (parent, library) in [("crates", true), ("plugins", false)] {
+        for entry in std::fs::read_dir(root.join(parent)).expect("read the plugins' parent") {
+            let entry = entry.expect("an entry of the plugins' parent");
+            let folder = entry.file_name().into_string().expect("utf-8");
+            let name = if library {
+                folder
+                    .strip_prefix("plugin-")
+                    .and_then(|p| p.strip_suffix("-cdylib"))
+            } else {
+                Some(folder.as_str())
+            };
+            let Some(name) = name.filter(|_| entry.path().is_dir()) else {
+                continue;
+            };
+            let manifest = std::fs::read(entry.path().join("plugin.json")).ok();
+            found.push(PluginFolder {
+                dir: format!("{parent}/{folder}"),
+                name: name.to_owned(),
+                library,
+                manifest: manifest.map(|m| serde_json::from_slice(&m).expect("JSON")),
+            });
+        }
+    }
+    found
+}
+
+/// Every plugin folder has a `plugin.json`, or it is tested and never ships.
+/// The manifest has the folder's name, and no two have the same: the release's
+/// file names are made from it.
 #[test]
-fn cdylib_plugins_lists_every_plugin_crate() {
-    let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("crates");
-    let on_disk: BTreeSet<String> = std::fs::read_dir(&crates)
-        .expect("read crates/")
-        .filter_map(|e| e.ok()?.file_name().into_string().ok())
-        .filter_map(|name| {
-            name.strip_prefix("plugin-")?
-                .strip_suffix("-cdylib")
-                .map(str::to_owned)
-        })
+fn every_plugin_folder_has_a_manifest_of_its_name() {
+    let mut dirs: BTreeMap<String, String> = BTreeMap::new();
+    for plugin in plugin_folders() {
+        let PluginFolder { dir, name, .. } = plugin;
         // Test fixtures. `test-fixture` is never built for release at all.
-        .filter(|p| p != "entrypoint-test" && p != "test-fixture")
-        .collect();
+        if name == "entrypoint-test" || name == "test-fixture" {
+            assert!(plugin.manifest.is_none(), "{dir} would be released");
+            continue;
+        }
+        let manifest = plugin.manifest;
+        let manifest = manifest.unwrap_or_else(|| panic!("{dir} has no plugin.json"));
+        assert_eq!(manifest["name"], *name, "{dir}/plugin.json");
+        if let Some(other) = dirs.insert(name, dir.clone()) {
+            panic!("{dir} and {other} are plugins of one name");
+        }
+    }
+}
+
+/// `CDYLIB_PLUGINS` is every plugin library with a manifest, and each manifest
+/// has a variant for every platform of `build`, under the name `build` gives
+/// the library. A platform left out is a plugin that cannot load there.
+#[test]
+fn cdylib_plugins_match_the_libraries_manifests() {
     let wf = parsed();
-    let listed: BTreeSet<String> = cdylib_plugins(&wf).into_iter().map(str::to_owned).collect();
+    let platforms = coords(job(&wf, "build").expect("a `build` job"));
+    assert!(!platforms.is_empty(), "`build` has a matrix");
+    let mut with_manifest = Vec::new();
+    for plugin in plugin_folders().into_iter().filter(|p| p.library) {
+        let PluginFolder { dir, name, .. } = plugin;
+        let Some(manifest) = plugin.manifest else {
+            continue;
+        };
+        let mut built: Vec<String> = platforms
+            .iter()
+            .map(|platform| {
+                let darwin = platform.starts_with("darwin/");
+                let ext = if darwin { "dylib" } else { "so" };
+                let library = platform.replace('/', "_");
+                format!("{platform} plugin-{name}_{library}.{ext}")
+            })
+            .collect();
+        let variants = manifest["assets"]["lib"].as_array();
+        let mut declared: Vec<String> = variants
+            .unwrap_or_else(|| panic!("{dir}/plugin.json has no variants of `lib`"))
+            .iter()
+            .map(|v| {
+                let of = |key: &str| v[key].as_str().unwrap_or_default().to_owned();
+                format!("{}/{} {}", of("os"), of("arch"), of("local"))
+            })
+            .collect();
+        built.sort();
+        declared.sort();
+        assert_eq!(declared, built, "{dir}/plugin.json and the `build` matrix");
+        with_manifest.push(name);
+    }
+    let mut listed = cdylib_plugins(&wf);
+    listed.sort_unstable();
+    with_manifest.sort();
     assert_eq!(
-        listed, on_disk,
-        "CDYLIB_PLUGINS in heph.yml does not match the plugin cdylib crates"
+        listed, with_manifest,
+        "CDYLIB_PLUGINS in heph.yml does not match the crates/plugin-*-cdylib with a plugin.json"
     );
 }
 
@@ -1623,10 +1708,10 @@ fn cdylib_plugins_match_devenv() {
     );
 }
 
-/// Every asset family the old single `Pre-release` job published still has an
-/// upload step: the CLI in both flavours, heph-bench, each plugin cdylib in
-/// `CDYLIB_PLUGINS`, their manifests and checksums, and heph-govet — which the
-/// go plugin downloads from `releases/download/<version>/heph-govet_<os>_<arch>`.
+/// Every asset family of a release has an upload step: the CLI in both flavours,
+/// heph-bench, and all files of the packed plugins
+/// (`every_plugin_is_packed_for_the_release`), the go plugin's heph-govet among
+/// them.
 #[test]
 fn every_release_asset_has_an_uploader() {
     let wf = parsed();
@@ -1642,7 +1727,7 @@ fn every_release_asset_has_an_uploader() {
         "\"heph_${OS}_${ARCH}\"",
         "\"heph_debug_${OS}_${ARCH}\"",
         "\"heph-bench_${OS}_${ARCH}\"",
-        "dist/heph-govet_*",
+        "dist/plugins/*",
     ]
     .into_iter()
     .filter(|f| !all.contains(f))
@@ -1651,136 +1736,302 @@ fn every_release_asset_has_an_uploader() {
         missing.is_empty(),
         "no `gh release upload` publishes {missing:?}"
     );
-
-    // The plugin families are written once, inside a loop over the list.
-    for family in [
-        "\"heph-${p}-plugin_${OS}_${ARCH}.${EXT}\"",
-        "\"dist/heph-$p-plugin.json\" \"dist/heph-$p-plugin.json.sha256\"",
-    ] {
-        assert!(
-            uploads
-                .iter()
-                .any(|run| run.contains("for p in $CDYLIB_PLUGINS; do") && run.contains(family)),
-            "no `gh release upload` publishes {family} for every plugin in CDYLIB_PLUGINS"
-        );
-    }
 }
 
-/// GitHub runs at most ten steps of a `parallel:` block at once. An eleventh
-/// queues behind the others, silently. Adding a plugin cdylib is what pushes
-/// the build job's upload block past it, so group uploads instead.
+/// One artifact per platform holds the library of every plugin, by pattern, and
+/// `manifests` downloads those artifacts into the folder its step packs from.
 #[test]
-fn no_parallel_block_exceeds_the_concurrency_cap() {
-    const CAP: usize = 10;
+fn every_plugin_library_reaches_the_manifests_job() {
     let wf = parsed();
-    let mut over = Vec::new();
-    for id in job_ids(&wf) {
-        let Some(seq) = job(&wf, &id)
-            .and_then(|j| j.get("steps"))
-            .and_then(Value::as_sequence)
-        else {
+    let of_job = |id: &str, action: &str, name: &str, value: &str| -> Vec<Value> {
+        steps(job(&wf, id).expect("the job"))
+            .into_iter()
+            .filter(|s| field(s, "uses").starts_with(action))
+            .filter_map(|s| s.get("with").cloned())
+            .filter(|w| field(w, name).starts_with(value))
+            .collect()
+    };
+    let up = of_job("build", "actions/upload-artifact", "name", "plugins_${{");
+    let [up] = up.as_slice() else {
+        panic!("one step of `build` uploads the plugin libraries: {up:?}");
+    };
+    assert_eq!(
+        field(up, "path"),
+        "plugin-*_${{ matrix.os }}_${{ matrix.arch }}.*"
+    );
+    let down = of_job(
+        "manifests",
+        "actions/download-artifact",
+        "pattern",
+        "plugins_*",
+    );
+    let [down] = down.as_slice() else {
+        panic!("one step of `manifests` downloads the plugin libraries: {down:?}");
+    };
+    assert_eq!(field(down, "path"), "libs");
+    assert_eq!(
+        down.get("merge-multiple").and_then(Value::as_bool),
+        Some(true),
+        "the libraries land flat"
+    );
+}
+
+/// Runs the step of `manifests` that packs the plugins, in a tree with this
+/// repo's plugin manifests, an empty file for each library of `build`, and a
+/// heph whose `pack` fails for the plugin `fails` and otherwise writes the
+/// manifest, its checksum and `<p>-dir` with what the plugin's folder holds.
+/// Returns the tree, whether the step passed and its log.
+fn pack_plugins(fails: &str) -> (tempfile::TempDir, bool, String) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let wf = parsed();
+    let manifests = job(&wf, "manifests").expect("a `manifests` job");
+    let step = step_running(manifests, "tool plugin pack").expect("a step that packs");
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path();
+    std::fs::create_dir(root.join("libs")).expect("libs");
+    for plugin in plugin_folders() {
+        let dir = root.join(&plugin.dir);
+        std::fs::create_dir_all(&dir).expect("a plugin's folder");
+        let Some(manifest) = plugin.manifest else {
             continue;
         };
-        for group in seq
-            .iter()
-            .filter_map(|s| s.get("parallel").and_then(Value::as_sequence))
-        {
-            if group.len() > CAP {
-                over.push(format!("{id}: {} steps", group.len()));
-            }
+        std::fs::write(dir.join("plugin.json"), manifest.to_string()).expect("plugin.json");
+        for lib in manifest["assets"]["lib"].as_array().into_iter().flatten() {
+            let lib = lib["local"].as_str().expect("a local library");
+            std::fs::write(root.join("libs").join(lib), "").expect("a library");
+        }
+        // Downloaded beside the manifest, without the mode it was built with.
+        for tool in manifest["assets"]["govet"].as_array().into_iter().flatten() {
+            let tool = dir.join(tool["local"].as_str().expect("a local directory"));
+            std::fs::create_dir(&tool).expect("heph-govet's folder");
+            std::fs::write(tool.join("heph-govet"), "").expect("heph-govet");
         }
     }
-    assert!(
-        over.is_empty(),
-        "a `parallel:` block runs more than {CAP} steps: {over:?}"
-    );
+    let heph = root.join("heph_linux_amd64");
+    std::fs::write(
+        &heph,
+        r#"#!/bin/sh
+[ "$1 $2 $3 $5 $7 $8" = "tool plugin pack --out --version v1.2.3" ] || exit 64
+p=${4##*/}; p=${p#plugin-}; p=${p%-cdylib}
+echo "packing $p"
+if [ "$p" = "$FAILS" ]; then echo "$p is broken" >&2; exit 1; fi
+mkdir -p "$6" && ls "$4" > "$6/$p-dir"
+echo "manifest of $p" > "$6/plugin-$p.json" && echo sum > "$6/plugin-$p.json.sha256"
+"#,
+    )
+    .expect("the stand-in for heph");
+    std::fs::set_permissions(&heph, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+
+    let out = std::process::Command::new("bash")
+        .args(["--noprofile", "--norc", "-e", "-c", field(step, "run")])
+        .current_dir(root)
+        .env("RUNNER_TEMP", root)
+        .env("VERSION", "v1.2.3")
+        .env("FAILS", fails)
+        .output()
+        .expect("running the step with bash");
+    let log = [out.stdout, out.stderr].concat();
+    let log = String::from_utf8(log).expect("utf-8");
+    (tmp, out.status.success(), log)
 }
 
-/// Every plugin cdylib and its `.zst` reaches a workflow artifact, so
-/// `manifests` and `bin_e2e` (which download by pattern) see it.
+/// `manifests` packs every folder with a `plugin.json`, each library beside its
+/// manifest, and leaves all of it under `dist/plugins`, which is what it
+/// publishes. The manifests have the names `install-release-plugins` looks for.
 #[test]
-fn every_plugin_cdylib_is_uploaded_as_an_artifact() {
-    let wf = parsed();
-    let build = job(&wf, "build").expect("a `build` job");
-    let paths: String = steps(build)
-        .into_iter()
-        .filter(|s| field(s, "uses").starts_with("actions/upload-artifact"))
-        .filter_map(|s| s.get("with").map(|w| field(w, "path")))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let missing: Vec<String> = cdylib_plugins(&wf)
-        .into_iter()
-        .flat_map(|p| {
-            let out = format!("${{{{steps.build.outputs.plugin_{p}_name}}}}");
-            [format!("{out}\n"), format!("{out}.zst")]
-        })
-        .filter(|needle| !paths.contains(needle.as_str()))
-        .collect();
-    assert!(
-        missing.is_empty(),
-        "no `upload-artifact` step uploads {missing:?}"
-    );
-}
-
-/// Linking golangci-lint makes heph-govet GPL-3.0-only: its license, the
-/// notices of the modules it links, a deterministic tarball of the source it
-/// was built from and the note pointing at it are staged in `dist/` before the
-/// artifact upload, under names the `dist/heph-govet_*` globs that upload and
-/// publish the binaries also match. The tarball is the always-reachable source:
-/// a pull request's merge commit may not stay on GitHub.
-#[test]
-fn heph_govet_ships_its_license_and_notices() {
-    let wf = parsed();
-    let govet = job(&wf, "govet").expect("a `govet` job");
-    let steps = steps(govet);
-    let stage = steps
-        .iter()
-        .position(|s| field(s, "run").contains("dist/heph-govet_LICENSE"))
-        .expect("a step stages heph-govet's license");
-    let upload = steps
-        .iter()
-        .position(|s| field(s, "uses").starts_with("actions/upload-artifact@"))
-        .expect("the govet job uploads its artifact");
-    assert!(stage < upload, "the license is staged after the upload");
-    let run = field(steps[stage], "run");
-    for staged in [
-        "cp tools/heph-govet/LICENSE dist/heph-govet_LICENSE",
-        "cp tools/heph-govet/THIRD_PARTY_NOTICES dist/heph-govet_THIRD_PARTY_NOTICES",
-        "> dist/heph-govet_SOURCE",
-        "> dist/heph-govet_source.tar.gz",
-    ] {
-        assert!(run.contains(staged), "the staging step lacks `{staged}`");
+fn every_plugin_is_packed_for_the_release() {
+    let (tmp, passed, log) = pack_plugins("none");
+    assert!(passed, "{log}");
+    let packed = tmp.path().join("dist/plugins");
+    let mut expected = BTreeSet::new();
+    for plugin in plugin_folders() {
+        let Some(manifest) = plugin.manifest else {
+            continue;
+        };
+        let name = plugin.name;
+        expected.extend([
+            format!("{name}-dir"),
+            format!("plugin-{name}.json"),
+            format!("plugin-{name}.json.sha256"),
+        ]);
+        assert!(log.contains(&format!("manifest of {name}\n")), "{log}");
+        let beside = std::fs::read_to_string(packed.join(format!("{name}-dir")));
+        let beside = beside.unwrap_or_else(|e| panic!("{name} is not packed: {e}\n{log}"));
+        for lib in manifest["assets"]["lib"].as_array().into_iter().flatten() {
+            let lib = lib["local"].as_str().expect("a local library");
+            assert!(beside.lines().any(|l| l == lib), "no {lib} in:\n{beside}");
+        }
+        for tool in manifest["assets"]["govet"].as_array().into_iter().flatten() {
+            use std::os::unix::fs::PermissionsExt;
+            let tool = tool["local"].as_str().expect("a local directory");
+            let tool = tmp.path().join(&plugin.dir).join(tool).join("heph-govet");
+            let mode = std::fs::metadata(&tool).expect("stat").permissions().mode();
+            assert_eq!(mode & 0o111, 0o111, "{} can run", tool.display());
+        }
     }
-    // The same tree gives the same bytes: git's archive of the tree with a
-    // fixed mtime (git writes root ownership and tree order itself), and a
-    // gzip with no name or timestamp.
-    let archive = run
-        .lines()
-        .find(|l| l.contains("git archive"))
-        .expect("the source tarball is a `git archive`");
+    let written: BTreeSet<String> = std::fs::read_dir(&packed)
+        .expect("dist/plugins")
+        .map(|e| e.expect("a file").file_name().into_string().expect("utf-8"))
+        .collect();
+    assert_eq!(written, expected);
+}
+
+/// A plugin that cannot be packed fails the step, which names it right after
+/// what `pack` said about it.
+#[test]
+fn a_plugin_that_cannot_be_packed_fails_the_release() {
+    let (_tmp, passed, log) = pack_plugins("jq");
+    assert!(!passed, "{log}");
     assert!(
-        archive.contains("--mtime=") && archive.contains("HEAD:tools/heph-govet"),
-        "the source archive is of tools/heph-govet's tree with a fixed mtime: {archive}"
+        log.contains(
+            "packing jq\njq is broken\n\
+             ::error title=Pack the plugins::plugins/jq cannot be packed\n"
+        ),
+        "{log}"
     );
-    assert!(
-        run.contains("gzip -9n"),
-        "the source tarball's gzip must not stamp a name or a time"
+    assert_eq!(log.matches("::error").count(), 1, "{log}");
+}
+
+/// The go plugin's asset `govet` has a directory for each platform, which the
+/// `govet` job packages and `manifests` downloads beside the plugin's manifest.
+/// The build of the plugins doesn't wait for it.
+#[test]
+fn heph_govet_reaches_the_go_plugins_package() {
+    let wf = parsed();
+    let manifest = std::fs::read_to_string("crates/plugin-go-cdylib/plugin.json");
+    let manifest: Value = serde_yaml::from_str(&manifest.expect("read")).expect("a manifest");
+    let variants = manifest["assets"]["govet"].as_sequence();
+    let listed: BTreeSet<String> = variants
+        .expect("the asset `govet`")
+        .iter()
+        .map(|v| {
+            let (os, arch) = (field(v, "os"), field(v, "arch"));
+            assert_eq!(field(v, "local"), format!("govet_{os}_{arch}"));
+            format!("tools/heph-govet/package.sh dist {os} {arch}")
+        })
+        .collect();
+
+    let govet = steps(job(&wf, "govet").expect("a `govet` job"));
+    let packaged: BTreeSet<String> = govet
+        .iter()
+        .map(|s| field(s, "run"))
+        .filter(|run| run.contains("package.sh"))
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(packaged, listed);
+    let artifact = |id: &str, action: &str| -> String {
+        steps(job(&wf, id).expect("the job"))
+            .into_iter()
+            .filter(|s| field(s, "uses").starts_with(action))
+            .filter_map(|s| s.get("with"))
+            .find(|w| field(w, "name") == "heph-govet")
+            .map(|w| field(w, "path").to_owned())
+            .unwrap_or_else(|| panic!("no {action} of heph-govet in {id}"))
+    };
+    assert_eq!(artifact("govet", "actions/upload-artifact@"), "dist");
+    assert_eq!(
+        artifact("manifests", "actions/download-artifact@"),
+        "crates/plugin-go-cdylib"
     );
-    let source = run
-        .split_once("> dist/heph-govet_source.tar.gz")
-        .map_or("", |(_, rest)| rest);
-    assert!(
-        source.contains("heph-govet_source.tar.gz") && source.contains("> dist/heph-govet_SOURCE"),
-        "heph-govet_SOURCE must point at the source tarball"
+    let waits = |id: &str| -> bool {
+        let needs = job(&wf, id).and_then(|j| j.get("needs")?.as_sequence());
+        needs.is_some_and(|needs| needs.iter().any(|n| n.as_str() == Some("govet")))
+    };
+    assert!(waits("manifests"));
+    assert!(!waits("build"));
+}
+
+/// Linking golangci-lint makes heph-govet GPL-3.0-only: its license, the notices
+/// of the modules it links and its source are in the directory with the binary.
+/// All of them key every lint target, so `package.sh` gives the same bytes at
+/// another commit of the same tree. `go` is a stand-in here.
+#[test]
+fn heph_govet_ships_its_license_notices_and_source() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path();
+    let tool = root.join("repo/tools/heph-govet");
+    std::fs::create_dir_all(&tool).expect("mkdir");
+    let ours = Path::new(env!("CARGO_MANIFEST_DIR")).join("tools/heph-govet");
+    for file in ["package.sh", "LICENSE", "THIRD_PARTY_NOTICES", "main.go"] {
+        std::fs::copy(ours.join(file), tool.join(file)).expect("copy");
+    }
+    let bin = root.join("bin");
+    std::fs::create_dir(&bin).expect("mkdir");
+    let go = "#!/bin/sh\nwhile [ \"$1\" != -o ]; do shift; done\n\
+              echo \"$GOOS $GOARCH $CGO_ENABLED\" > \"$2\"; chmod +x \"$2\"\n";
+    std::fs::write(bin.join("go"), go).expect("the stand-in for go");
+    std::fs::set_permissions(bin.join("go"), std::fs::Permissions::from_mode(0o755))
+        .expect("chmod");
+    let path = std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(
+        &std::env::var_os("PATH").expect("PATH"),
+    )))
+    .expect("PATH");
+    let run = |program: &str, args: &[&str]| {
+        let out = std::process::Command::new(program)
+            .args(args)
+            .current_dir(root.join("repo"))
+            .env("PATH", &path)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output()
+            .expect("run");
+        let log = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{program} {args:?}: {log}");
+    };
+    let commit = |message: &str| {
+        let who = ["-c", "user.name=t", "-c", "user.email=t@example.com"];
+        let what = ["commit", "-q", "--allow-empty", "-m", message];
+        run("git", &[&who[..], &what[..]].concat());
+    };
+    run("git", &["init", "-q"]);
+    run("git", &["add", "."]);
+    commit("one");
+    let package = |out: &str| -> BTreeMap<String, Vec<u8>> {
+        // Through bash: CI's test jobs unpack the tree from an artifact, which has no execute bits.
+        let script = "tools/heph-govet/package.sh";
+        run("bash", &[script, out, "linux", "arm64"]);
+        let dir = root.join("repo").join(out).join("govet_linux_arm64");
+        std::fs::read_dir(dir)
+            .expect("the directory")
+            .map(|e| e.expect("a file"))
+            .map(|e| {
+                let name = e.file_name().into_string().expect("utf-8");
+                (name, std::fs::read(e.path()).expect("read"))
+            })
+            .collect()
+    };
+    let first = package("a");
+    assert_eq!(
+        first.keys().map(String::as_str).collect::<Vec<_>>(),
+        [
+            "LICENSE",
+            "THIRD_PARTY_NOTICES",
+            "heph-govet",
+            "source.tar.gz"
+        ]
     );
-    let path = steps[upload]
-        .get("with")
-        .map(|w| field(w, "path"))
-        .unwrap_or("");
-    assert!(
-        path.lines().any(|l| l.trim() == "dist/heph-govet_*"),
-        "the govet artifact no longer uploads `dist/heph-govet_*`: {path}"
+    assert_eq!(first["heph-govet"], b"linux arm64 0\n");
+    let source = std::process::Command::new("tar")
+        .args(["-tzf", "repo/a/govet_linux_arm64/source.tar.gz"])
+        .current_dir(root)
+        .output()
+        .expect("tar");
+    let source = String::from_utf8(source.stdout).expect("utf-8");
+    assert_eq!(
+        source.lines().collect::<Vec<_>>(),
+        [
+            "heph-govet/",
+            "heph-govet/LICENSE",
+            "heph-govet/THIRD_PARTY_NOTICES",
+            "heph-govet/main.go",
+            "heph-govet/package.sh"
+        ]
     );
+    commit("two");
+    assert!(first == package("b"), "the bytes moved with the commit");
 }
 
 /// A heph-govet test that calls `skipUnderRace` never runs in the race step,
@@ -1843,23 +2094,6 @@ fn heph_govet_race_skipped_tests_run_in_the_parity_step() {
     );
 }
 
-/// `manifests` writes a manifest for every plugin in `CDYLIB_PLUGINS`, from
-/// what the plugin's crate declares.
-#[test]
-fn a_manifest_is_written_for_every_plugin() {
-    let wf = parsed();
-    let manifests = job(&wf, "manifests").expect("a `manifests` job");
-    let step = step_running(manifests, "cd tools/pluginmanifest");
-    let run = field(step.expect("a step running pluginmanifest"), "run");
-    for part in [
-        "for p in $CDYLIB_PLUGINS; do",
-        "-crate \"../../crates/plugin-$p-cdylib\"",
-        "-name \"$p\"",
-    ] {
-        assert!(run.contains(part), "no `{part}` in:\n{run}");
-    }
-}
-
 /// Nothing at release compares a manifest with its library: a test of the
 /// plugin's crate does, so every released plugin has to have that test. One
 /// without would ship components that no heph sees, or that every heph refuses.
@@ -1879,7 +2113,7 @@ fn every_plugin_crate_tests_what_it_declares() {
     assert!(
         without.is_empty(),
         "no test of {without:?} calls `plugin_testkit::release_manifest`, so nothing holds its \
-         heph-plugin.json true"
+         plugin.json true"
     );
 }
 

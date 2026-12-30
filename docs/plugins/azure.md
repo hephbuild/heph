@@ -11,18 +11,18 @@ builds on, the chain, the generic sources and the presentation shapes, is in
 
 ## Setup
 
-The plugin ships as its own cdylib, `heph-azure-plugin`. A workspace that
+The plugin ships as its own cdylib, `plugin-azure`. A workspace that
 calls `heph.azure.*`, or has an Azure cache in `caches:`, adds its manifest to
 `plugins:` in `.hephconfig`:
 
 ```yaml
 plugins:
-  - url: https://github.com/hephbuild/heph-artifacts-v1/releases/download/<version>/heph-azure-plugin.json
+  - url: https://github.com/hephbuild/heph-artifacts-v1/releases/download/<version>/plugin-azure.json
     checksum: sha256:…   # pins the manifest; the manifest pins the cdylib
 ```
 
 It is not built into heph. `<version>` is a heph release, and the
-`checksum` is the content of the `heph-azure-plugin.json.sha256` asset that
+`checksum` is the content of the `plugin-azure.json.sha256` asset that
 release publishes beside the manifest. A local build is named with `path:` to
 its manifest instead of `url:`.
 

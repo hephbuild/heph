@@ -1,0 +1,31 @@
+{
+  "manifest": 1,
+  "name": "wasm",
+  "version": "0.0.0-dev",
+  "description": "Proof of concept, may change or go: runs plugins that are WebAssembly modules",
+  "host": {
+    "name": "core.native"
+  },
+  "entries": {
+    "hosts": "lib"
+  },
+  "assets": {
+    "lib": [
+      {
+        "os": "darwin",
+        "arch": "arm64",
+        "local": "plugin-wasm_darwin_arm64.dylib"
+      },
+      {
+        "os": "linux",
+        "arch": "amd64",
+        "local": "plugin-wasm_linux_amd64.so"
+      },
+      {
+        "os": "linux",
+        "arch": "arm64",
+        "local": "plugin-wasm_linux_arm64.so"
+      }
+    ]
+  }
+}

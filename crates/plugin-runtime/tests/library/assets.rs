@@ -137,7 +137,10 @@ async fn a_file_that_a_plugin_does_not_have_is_named() {
         let said = asked.expect_err("no such file");
         assert!(said.contains(why), "{said}");
     }
-    // Without a manifest there are none.
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plugin_without_a_manifest_has_no_files() {
     let bare = super::provider();
     let said = asks(&bare, "//a:asset@of=tool").await;
     let said = said.expect_err("no files");

@@ -65,8 +65,7 @@ fn shipped_binary_launches_outside_a_workspace() {
     // that matched nothing, yields an artifact which builds, launches and
     // prints a version — just the dev sentinel. An in-process test cannot see
     // it, because it never runs the patch/strip pipeline at all. A shipped
-    // binary reporting `v0.0.0-dev` silently never self-upgrades, and makes the
-    // go plugin resolve a govet target address no release publishes.
+    // binary reporting `v0.0.0-dev` silently never self-upgrades.
     assert!(
         !trimmed.contains(hcore_dev_version()),
         "shipped binary reports the unstamped dev version — the version slot \
@@ -554,14 +553,14 @@ fn plugin_load_failure_exits_1() {
     let dist = Dist::locate();
     let ws = near_miss_ws();
     ws.config(&format!(
-        "{}  - path: ./nope-plugin.json\n",
+        "{}  - path: ./plugin-nope.json\n",
         common::BASE_CONFIG
     ))
     .expect("config");
     let out = ws.run(&dist, &["run", "//pkg:abc"]).expect("run");
     assert_eq!(out.status.code(), Some(1), "{}", describe(&out));
     assert!(
-        String::from_utf8_lossy(&out.stderr).contains("nope-plugin.json"),
+        String::from_utf8_lossy(&out.stderr).contains("plugin-nope.json"),
         "{}",
         describe(&out)
     );

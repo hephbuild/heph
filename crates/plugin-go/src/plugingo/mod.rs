@@ -17,7 +17,7 @@ pub(crate) mod errors;
 mod factors;
 mod gen_testmain;
 pub mod gocache;
-mod govet;
+pub mod govet;
 mod host_toolchain;
 mod lint_staging;
 mod listed;

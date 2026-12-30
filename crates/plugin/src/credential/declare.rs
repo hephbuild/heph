@@ -483,7 +483,7 @@ pub fn pure_fn_positional(
     doc: impl Into<String>,
     call: PureCall,
 ) -> PluginFnDef {
-    named.sort_by_key(|p| p.name);
+    named.sort_by(|a, b| a.name.cmp(&b.name));
     PluginFnDef {
         name: name.to_string(),
         signature: FnSignature::returning(returns)

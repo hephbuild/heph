@@ -162,10 +162,7 @@ fn list_and_check_say_what_is_off() {
 fn check_by_name_has_the_plugins_options() {
     let ws = Ws::new();
     let said = stdout(&ws.heph("", &["tool", "plugin", "check", "acme"]));
-    assert!(
-        said.ends_with("loads, and every module evaluates\n"),
-        "{said}"
-    );
+    assert!(said.ends_with("\nloads\n"), "{said}");
     let alone = ws.heph("", &["tool", "plugin", "check", "./plugin.json"]);
     let said = text(&alone.stderr);
     assert_eq!(alone.status.code(), Some(1), "{said}");
@@ -212,7 +209,7 @@ fn a_run_that_needs_what_is_off_is_told_apart() {
         assert_eq!(said.matches(EFFECT).count(), 1, "{said}");
         assert!(said.contains(&want), "{said}");
         let absent = json!({
-            "plugin": "acme", "version": "1.2.3", "feature": OFF,
+            "plugin": "acme", "version": "1.2.3", "host": null, "feature": OFF,
             "reason": "host_lacks_feature", "upgrade": null,
         });
         assert_eq!(record["plugin_feature_absent"], absent, "{record}");

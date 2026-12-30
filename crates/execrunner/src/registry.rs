@@ -216,7 +216,7 @@ impl HostRoute for OnThisHost {
 /// treats drivers (`insert_driver`) and providers (`try_register_provider`) —
 /// all three are looked up by name, unlike hooks, which are only ever fanned
 /// out to and so need no uniqueness guard.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct RunnerRegistry {
     by_name: BTreeMap<String, Arc<dyn ExecRunner>>,
     /// [`RunnerCtx::visible_dirs`] of every call.
