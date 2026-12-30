@@ -3,24 +3,24 @@ name: Stack status
 # Lets a stack merge on its top's run.
 #
 # `gh stack merge` merges a stack atomically, and GitHub holds every layer in it
-# to the `master` ruleset's required status checks, not only the bottom. The
-# middle layers have none: `heph.yml`'s gate skips them, because the top's tree
-# holds every layer and one run there tests the whole stack. A skipped matrix
-# job does not even report its expanded name — `Test ${{ matrix.os }}/...`, not
-# `Test darwin/arm64` — so a middle layer's required checks are not "skipped",
-# they are missing, and the stack stays blocked until each layer is built on
-# its own: one full run per layer, queued behind each other, for results the
-# top's run already gave.
+# to the `master` ruleset's required status checks. Only the top has them:
+# `heph.yml`'s gate skips every layer below it, the bottom included, because the
+# top's tree holds every layer and one run there tests the whole stack. A
+# skipped matrix job does not even report its expanded name — `Test ${{
+# matrix.os }}/...`, not `Test darwin/arm64` — so a lower layer's required
+# checks are not "skipped", they are missing, and it stays blocked.
 #
 # So when a top-of-stack run completes, `tools/stack-status` posts each required
-# check's result from that run as a commit status, under the same name, on
-# every middle layer whose head commit is in the top's tree. The ruleset is
-# unchanged; what satisfies it on a middle layer is the result of a run that
-# built that layer's code, with everything above it. What it vouches for and
-# what it does not is in the program's doc comment; the one thing to know here:
-# a layer's code is tested together with the layers above it, never alone. That
-# is the premise of building only the top, and merging a prefix of a stack
-# (`gh stack merge <middle-pr>`) relies on it too.
+# check that run passed as a commit status, under the same name, on every lower
+# layer whose head commit is in the top's tree. The ruleset is
+# unchanged; what satisfies it on a lower layer is the result of a run that
+# built that layer's code, with everything above it. A check the layer's own run
+# was cancelled on, because another PR was stacked on it mid-build, is replaced
+# by a check run as well (hence `checks: write`). What it vouches for and what
+# it does not is in the program's doc comment; the one thing to know here: a
+# layer's code is tested together with the layers above it, never alone. That
+# is the premise of building only the top, and merging the bottom by itself or
+# a prefix of a stack (`gh stack merge <middle-pr>`) relies on it too.
 #
 # `workflow_run` runs this file from the default branch with a token that can
 # write statuses, even for a run on a PR. The checkout is the default branch's
@@ -43,6 +43,7 @@ on:
 
 permissions:
   statuses: write
+  checks: write
   pull-requests: read
   actions: read
   contents: read
@@ -50,8 +51,8 @@ permissions:
 jobs:
   mirror:
     name: Mirror
-    # A push to the default branch has no stack; a PR that targets it carries
-    # its own checks. Both are filtered here so they never take a runner.
+    # A push to the default branch has no stack; a PR that targets it has no
+    # layer under it. Both are filtered here so they never take a runner.
     # Same-repo PRs only list `pull_requests`; a fork's is empty and the
     # program turns it away.
     if: >-
