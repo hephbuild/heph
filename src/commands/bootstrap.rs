@@ -2,6 +2,7 @@ use std::sync::{Arc, Weak};
 use std::thread::available_parallelism;
 
 use anyhow::Context;
+use hcore::shutdown::CommandOver;
 use tokio::runtime::{Builder, Runtime};
 use tokio::sync::mpsc;
 
@@ -57,21 +58,22 @@ pub fn build_runtime() -> std::io::Result<Runtime> {
 /// The first Ctrl-C (or a TERM or HUP that heph caught) ends that wait. The
 /// command is over, so it cancels nothing, and heph exits as it was about to.
 pub fn block_on<F: Future>(fut: F) -> anyhow::Result<F::Output> {
-    block_on_draining(fut, &HOOKS, &ENDS)
+    block_on_draining(fut, &HOOKS, &ENDS, &COMMAND_OVER)
 }
 
-/// [`block_on`] over a given [`HookDrain`] and [`EngineEnds`], so a test can
-/// use its own.
+/// [`block_on`] over a given [`HookDrain`], [`EngineEnds`] and [`CommandOver`],
+/// so a test can use its own.
 fn block_on_draining<F: Future>(
     fut: F,
     hooks: &HookDrain,
     ends: &EngineEnds,
+    over: &CommandOver,
 ) -> anyhow::Result<F::Output> {
     let runtime = build_runtime().context("build tokio runtime")?;
     // After the runtime, so dropped before it.
     let ends = ends.open();
     let out = runtime.block_on(fut);
-    hcore::shutdown::command_over();
+    over.set();
     // On this runtime, not after it: a cdylib hook's delivery task was
     // spawned here, and dropping the runtime would cancel it. Not after the
     // ends: one over the new plugin interface is told to finish only here.
@@ -82,7 +84,7 @@ fn block_on_draining<F: Future>(
         tokio::select! {
             biased;
             _ = &mut last => false,
-            () = PRESSED_AFTER.notified() => true,
+            () = over.pressed() => true,
         }
     });
     // Only a runtime asked to record it has one (`HEPH_POLL_DELAY_TRACE=1`).
@@ -98,9 +100,10 @@ fn block_on_draining<F: Future>(
     Ok(out)
 }
 
-/// Told of each stop that is accepted once the command is over: it ends the
-/// wait for what the command left ([`block_on`]).
-static PRESSED_AFTER: tokio::sync::Notify = tokio::sync::Notify::const_new();
+/// Set once this process's command has returned, and told of each stop that is
+/// accepted after that: it ends the wait for what the command left
+/// ([`block_on`]).
+static COMMAND_OVER: CommandOver = CommandOver::new();
 
 /// Whether a stop ended that wait: heph then waits for nothing more
 /// ([`end_at_a_signal`]).
@@ -806,9 +809,9 @@ pub fn new_rebuildable_engine(
 pub fn cancel_on_ctrl_c(
     current: impl Fn() -> Option<Arc<engine::Engine>> + Send + 'static,
 ) -> ShutdownTrigger {
-    let (trigger, rx) = ShutdownTrigger::recording(&CANCEL_REQUESTED);
+    let (trigger, rx) = ShutdownTrigger::recording(&CANCEL_REQUESTED, &COMMAND_OVER);
     spawn_sigint_producer(trigger.clone());
-    spawn_shutdown_handler_with(current, rx);
+    spawn_shutdown_handler_with(current, rx, &COMMAND_OVER);
     trigger
 }
 
@@ -826,9 +829,9 @@ fn new_engine_at(
     HOOKS.add(engine.hooks());
     ENDS.add(&engine);
 
-    let (trigger, rx) = ShutdownTrigger::recording(&CANCEL_REQUESTED);
+    let (trigger, rx) = ShutdownTrigger::recording(&CANCEL_REQUESTED, &COMMAND_OVER);
     spawn_sigint_producer(trigger.clone());
-    spawn_shutdown_handler(Arc::downgrade(&engine), rx);
+    spawn_shutdown_handler(Arc::downgrade(&engine), rx, &COMMAND_OVER);
     Ok((engine, trigger))
 }
 
@@ -1135,8 +1138,12 @@ fn relay_one(
 /// alive past the command's natural lifetime. Must be called from inside a
 /// tokio runtime; `bootstrap::new_engine` is only invoked from command entry
 /// points already running on a `bootstrap::block_on` runtime.
-fn spawn_shutdown_handler(engine: Weak<engine::Engine>, rx: mpsc::UnboundedReceiver<()>) {
-    spawn_shutdown_handler_with(move || engine.upgrade(), rx);
+fn spawn_shutdown_handler(
+    engine: Weak<engine::Engine>,
+    rx: mpsc::UnboundedReceiver<()>,
+    over: &'static CommandOver,
+) {
+    spawn_shutdown_handler_with(move || engine.upgrade(), rx, over);
 }
 
 /// [`spawn_shutdown_handler`] cancelling whichever engine `engine` returns
@@ -1144,14 +1151,15 @@ fn spawn_shutdown_handler(engine: Weak<engine::Engine>, rx: mpsc::UnboundedRecei
 fn spawn_shutdown_handler_with(
     engine: impl Fn() -> Option<Arc<engine::Engine>> + Send + 'static,
     mut rx: mpsc::UnboundedReceiver<()>,
+    over: &'static CommandOver,
 ) {
     tokio::spawn(async move {
         let mut presses = 0usize;
         while rx.recv().await.is_some() {
             // Nothing is left to cancel: the press ends the wait for what the
             // command left, however many came before it.
-            if hcore::shutdown::is_command_over() {
-                PRESSED_AFTER.notify_one();
+            if over.is_set() {
+                over.press();
                 continue;
             }
             // Gated at trigger time, not here: a press accepted before an
@@ -1466,13 +1474,15 @@ mod tests {
             },
             &hooks,
             &EngineEnds::new(),
+            &CommandOver::new(),
         )
         .expect("runtime");
         assert!(hook.written.load(std::sync::atomic::Ordering::SeqCst));
 
         // Drained once: a second command in the same process does not wait on
         // the first one's hooks again.
-        block_on_draining(async {}, &hooks, &EngineEnds::new()).expect("runtime");
+        let (ends, over) = (EngineEnds::new(), CommandOver::new());
+        block_on_draining(async {}, &hooks, &ends, &over).expect("runtime");
         assert_eq!(hook.drains.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
@@ -1600,6 +1610,7 @@ mod tests {
                 },
                 &HookDrain::new(),
                 &ends,
+                &CommandOver::new(),
             )
             .expect("runtime");
             assert_eq!(
@@ -1634,6 +1645,7 @@ mod tests {
             async { engines.iter().for_each(|(e, _dir)| ends.add(e)) },
             &HookDrain::new(),
             &ends,
+            &CommandOver::new(),
         )
         .expect("runtime");
         assert!(started.elapsed() < BEFORE_THE_LIMIT);
@@ -1651,9 +1663,9 @@ mod tests {
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
         });
-        let ends = EngineEnds::new();
+        let (ends, over) = (EngineEnds::new(), CommandOver::new());
         let started = std::time::Instant::now();
-        block_on_draining(async { ends.add(&engine) }, &hooks, &ends).expect("runtime");
+        block_on_draining(async { ends.add(&engine) }, &hooks, &ends, &over).expect("runtime");
         assert!(started.elapsed() < BEFORE_THE_LIMIT);
     }
 
@@ -1675,6 +1687,7 @@ mod tests {
                 },
                 &HookDrain::new(),
                 &ends,
+                &CommandOver::new(),
             )
         }));
         assert!(panicked.is_err());
@@ -1689,9 +1702,9 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(200));
             seen.send(()).expect("send");
         });
-        let ends = EngineEnds::new();
+        let (ends, over) = (EngineEnds::new(), CommandOver::new());
         // One that is over is none that runs.
-        block_on_draining(async {}, &HookDrain::new(), &ends).expect("runtime");
+        block_on_draining(async {}, &HookDrain::new(), &ends, &over).expect("runtime");
         ends.add(&engine);
         drop(engine);
         assert_eq!(ended.try_iter().count(), 1);
@@ -2142,6 +2155,8 @@ fs:
     /// machine, but skip the SIGINT producer — tests drive the trigger
     /// directly to keep the path hermetic (no real signals).
     fn build_engine_with_trigger() -> (tempfile::TempDir, Arc<engine::Engine>, ShutdownTrigger) {
+        // Of a command that never returns: nothing sets it.
+        static OVER: CommandOver = CommandOver::new();
         let dir = tempfile::tempdir().expect("tempdir");
         let root = dir.path().to_path_buf();
         let engine = Arc::new(
@@ -2152,7 +2167,7 @@ fs:
             .expect("engine"),
         );
         let (trigger, rx) = ShutdownTrigger::new();
-        spawn_shutdown_handler(Arc::downgrade(&engine), rx);
+        spawn_shutdown_handler(Arc::downgrade(&engine), rx, &OVER);
         (dir, engine, trigger)
     }
 
@@ -2336,8 +2351,8 @@ fs:
         }
         block_on_draining(
             async {
-                let (trigger, rx) = ShutdownTrigger::recording(&CANCEL_REQUESTED);
-                spawn_shutdown_handler_with(|| None, rx);
+                let (trigger, rx) = ShutdownTrigger::recording(&CANCEL_REQUESTED, &COMMAND_OVER);
+                spawn_shutdown_handler_with(|| None, rx, &COMMAND_OVER);
                 if presses_twice {
                     trigger.trigger();
                     trigger.trigger();
@@ -2351,6 +2366,7 @@ fs:
             },
             &hooks,
             &ends,
+            &COMMAND_OVER,
         )
         .expect("runtime");
         // As `main` ends a command that failed, without a line break to flush
