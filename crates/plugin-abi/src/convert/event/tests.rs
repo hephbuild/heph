@@ -18,7 +18,7 @@ fn event(kind: Event) -> BuildEvent {
     }
 }
 
-/// What a hook gets of `e` over the plugin protocol.
+/// What a hook gets of `e` where both sides are at the newest number.
 fn told(e: &BuildEvent) -> Option<BuildEvent> {
     let mut got = events_request_from_pb(sent(&events_request_to_pb([e])));
     assert!(got.len() < 2, "{got:?}");
@@ -732,11 +732,9 @@ fn failure_without_what_the_schema_leaves_out() {
             outputs_not_kept: vec!["disk full".to_owned()],
             log_readable: Some(true),
             kept_more: 2,
-            log_fill_id: Some("f".to_owned()),
             ..record().left_behind.expect("there")
         }),
         log: Some(LogRef {
-            fill_id: Some("f".to_owned()),
             lines: 40,
             memory_tail: Some("MARKER".to_owned()),
             ..record().log.expect("there")
@@ -749,10 +747,10 @@ fn failure_without_what_the_schema_leaves_out() {
     assert_eq!(end.told(), end_of(record()));
 }
 
-/// The record's own log before the one that the end names beside it, and of
-/// neither the id of the run that wrote it.
+/// The record's own log before the one that the end names beside it, each with
+/// the id of the run that wrote it and never with the other's.
 #[test]
-fn failure_names_its_log_and_not_the_run_that_wrote_it() {
+fn failure_names_its_log_and_the_run_that_wrote_it() {
     let left = |path: &str, id: Option<&str>| {
         Some(LeftBehindData {
             log_path: Some(path.to_owned()),
@@ -769,22 +767,32 @@ fn failure_names_its_log_and_not_the_run_that_wrote_it() {
     };
     let none = || None::<LogRef>;
     for (beside, own, own_log, expected) in [
-        (left("/1", Some("one")), None, none(), Some("/1")),
-        (left("/1", None), None, none(), Some("/1")),
+        (
+            left("/1", Some("one")),
+            None,
+            none(),
+            Some(("/1", Some("one"))),
+        ),
+        (left("/1", None), None, none(), Some(("/1", None))),
         (
             left("/1", Some("one")),
             left("/2", None),
             none(),
-            Some("/2"),
+            Some(("/2", None)),
         ),
         (
             left("/1", Some("one")),
             None,
             log(Some("/2"), "two"),
-            Some("/2"),
+            Some(("/2", Some("two"))),
         ),
         // Of the record's two, the log's own.
-        (None, left("/1", None), log(Some("/2"), "two"), Some("/2")),
+        (
+            None,
+            left("/1", None),
+            log(Some("/2"), "two"),
+            Some(("/2", Some("two"))),
+        ),
         // An id and no log: there is nothing to read.
         (None, None, log(None, "two"), None),
     ] {
@@ -798,20 +806,17 @@ fn failure_names_its_log_and_not_the_run_that_wrote_it() {
             ..End::failed("m")
         }
         .told();
-        let path = expected.map(str::to_owned);
         assert_eq!(
             got.failure.and_then(|f| f.log),
-            path.clone().map(|path| LogRef {
-                path: Some(path),
+            expected.map(|(path, id)| LogRef {
+                path: Some(path.to_owned()),
+                fill_id: id.map(str::to_owned),
                 ..LogRef::default()
             })
         );
         assert_eq!(
             got.left_behind.map(|left| *left),
-            path.map(|path| LeftBehindData {
-                log_path: Some(path),
-                ..LeftBehindData::default()
-            })
+            expected.and_then(|(path, id)| left(path, id))
         );
     }
 
@@ -823,12 +828,21 @@ fn failure_names_its_log_and_not_the_run_that_wrote_it() {
     .told();
     let log = got.failure.and_then(|f| f.log).expect("there");
     assert_eq!(log.path.as_deref(), Some("/1"));
+    assert_eq!(log.fill_id.as_deref(), Some("one"));
+
+    // From a side that says no path all the same.
+    let failed = pb::Failure {
+        log: pb::FailureLog::default().with_fill_id("f").into(),
+        ..Default::default()
+    };
+    let got = super::end::failure_from_pb(failed, &typed_addr("//a:t"));
+    assert_eq!((got.log, got.left_behind), (None, None));
 }
 
-/// What crossing costs a hook that reads the log, as the GitHub comment does:
-/// it gets the log that is there, a newer run's too, and none that is gone.
+/// As the GitHub comment does: it gets the log of the run that it is told of,
+/// and none rather than a newer run's.
 #[test]
-fn a_hook_reads_the_log_that_is_there() {
+fn a_hook_reads_no_newer_runs_log() {
     let dir = tempfile::tempdir().expect("tempdir");
     let log = dir.path().join("log.txt");
     let fill = |id: &str, text: &str| {
@@ -842,7 +856,7 @@ fn a_hook_reads_the_log_that_is_there() {
         ..LogRef::default()
     };
     let got = end_of(FailureRecord {
-        log: Some(sent.clone()),
+        log: Some(sent),
         ..record()
     })
     .told();
@@ -851,13 +865,11 @@ fn a_hook_reads_the_log_that_is_there() {
 
     fill("mine", "mine\n");
     assert_eq!(read(&got).as_deref(), Some("mine"));
-    assert_eq!(read(&sent).as_deref(), Some("mine"));
 
-    // Whoever has the id can tell.
     fill("newer", "newer\n");
-    assert_eq!(read(&got).as_deref(), Some("newer"));
-    assert_eq!(read(&sent), None);
+    assert_eq!(read(&got), None);
 
+    fill("mine", "mine\n");
     std::fs::remove_file(&log).expect("a cleared slot");
     assert_eq!(read(&got), None);
 }

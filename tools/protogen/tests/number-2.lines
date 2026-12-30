@@ -1,0 +1,7 @@
+converter sha256=1d21218154451f3e098d862c27a65c5ac5765f44d2dcb02a95ce68caeb5e8807
+feature failure.log_id side=heph scope=connection fallback=drop
+field Failure.11 name=log type=message:FailureLog label=optional gate=replaces:Failure.9
+field FailureLog.1 name=path type=string label=optional gate=base
+field FailureLog.2 name=fill_id type=string label=optional gate=feature:failure.log_id
+message FailureLog
+retire field Failure.9

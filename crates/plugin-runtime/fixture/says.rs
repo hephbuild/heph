@@ -14,7 +14,8 @@ thread_local! {
 
 /// Plugins that this thread loads from now on say `edits`, with one comma between them: `-name` for a
 /// feature that this one does not have, `+name` for one that it has, `!name` for one that it needs of
-/// heph, and `newer` for one protocol number more, which no heph has. Nothing: what is true.
+/// heph, `newer` for one protocol number more, which no heph has, and `older` for none but the first.
+/// Nothing: what is true.
 ///
 /// # Safety
 /// `edits` is `len` bytes of UTF-8.
@@ -44,6 +45,9 @@ pub(super) fn edit(hello: &mut Hello) {
                 hello.provides.push(name.to_owned());
             } else if let Some(name) = edit.strip_prefix('!') {
                 hello.needs.push(name.to_owned());
+            } else if edit == "older" {
+                hello.max = hello.min;
+                hello.digests.truncate(DIGEST_BYTES);
             } else {
                 assert_eq!(edit, "newer", "no such edit");
                 hello.max += 1;

@@ -198,10 +198,21 @@ message Failure {
   TimedOut timed_out = 8;
   // The file on heph's machine with all that the run wrote. The next failed run of the target
   // replaces it, and a reader is not told that it did. Absent: there is none.
-  string log_file = 9;
+  string log_file = 9 [(heph.until) = 2];
   // A directory on heph's machine with the files that the target keeps when it fails, under their
-  // paths in the workspace. Replaced as `log_file` is. Absent: there are none.
+  // paths in the workspace. Replaced as the log is. Absent: there are none.
   string outputs_dir = 10;
+  // All that the run wrote. Absent: there is none.
+  FailureLog log = 11 [(heph.since) = 2];
+}
+
+// The log of a failed run.
+message FailureLog {
+  // The file on heph's machine. The next failed run of the target replaces it.
+  string path = 1;
+  // Which run wrote it. The directory of the file says the same in its manifest for as long as the
+  // file is that run's. Absent: not known, and the file may be a newer run's.
+  string fill_id = 2 [(heph.feature) = "failure.log_id"];
 }
 
 enum FailurePhase {

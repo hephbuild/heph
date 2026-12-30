@@ -55,8 +55,13 @@ async fn a_plugin_asks_what_heph_has() {
         let found = get(&provider, "//a:built_from").await.expect("a target");
         says(&found).expect("its text").to_owned()
     };
-    let all = ["artifact.local_path", "plugin.assets", "run.attached"];
-    for without in ["", all[0], all[1], all[2], &all.join(",")] {
+    let all = [
+        "artifact.local_path",
+        "failure.log_id",
+        "plugin.assets",
+        "run.attached",
+    ];
+    for without in ["", all[0], all[1], all[2], all[3], &all.join(",")] {
         let there = all.iter().filter(|name| !without.contains(**name));
         let there: std::collections::BTreeSet<_> = there.collect();
         let expected = all.map(|name| format!("{name}: {}", there.contains(&name)));
@@ -252,6 +257,23 @@ async fn a_newer_plugin_agrees_on_what_both_have() {
     assert_eq!(functions(&newer), functions(&same));
     let found = get(&only(newer), "//a:thread").await.expect("a target");
     assert_eq!(says(&found), Some("heph-plugin-worker"));
+}
+
+/// A plugin that cannot do without what number 2 has, and a heph that ends at 1.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plugin_that_needs_a_later_number_is_refused_by_an_older_heph() {
+    let of_heph = |max: Option<&str>| {
+        let home = tempfile::tempdir().expect("heph's home");
+        let mut given = given("fixture", home.path());
+        let own = heph_hello("heph").expect("its hello");
+        given.switches = Switches::parse(max.map(AsRef::as_ref), None, &own).expect("switches");
+        let load = || load(&library(), &given, Handle::current()).map(drop);
+        saying("!failure.log_id", load).expect("the library")
+    };
+    of_heph(None).expect("a plugin");
+    let refused = format!("{:#}", of_heph(Some("1")).expect_err("no plugin"));
+    let why = r#"needs "failure.log_id", which HEPH_PROTOCOL_MAX turns off. Unset it."#;
+    assert!(refused.contains(why), "{refused}");
 }
 
 /// Unlike one that only has them.

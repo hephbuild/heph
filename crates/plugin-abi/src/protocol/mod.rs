@@ -16,6 +16,8 @@
 mod converters_tests;
 mod hello;
 mod requires;
+#[path = "../revs/mod.rs"]
+mod revs;
 mod schema;
 pub use hello::{heph_hello, plugin_hello};
 pub use requires::Requires;

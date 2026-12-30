@@ -40,6 +40,7 @@ pub fn checkout() -> tempfile::TempDir {
     let abi =
         ["ledger", "marks", "exceptions"].map(|n| format!("crates/plugin-abi/protocol/{n}.txt"));
     copy(Path::new("buf.yaml"), dir.path());
+    copy(Path::new(protogen::vectors::REVS), dir.path());
     let goldens = (1..).map(seal::golden);
     for golden in goldens.take_while(|golden| root().join(golden).exists()) {
         copy(&golden, dir.path());

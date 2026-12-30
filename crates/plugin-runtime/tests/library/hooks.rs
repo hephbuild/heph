@@ -1,23 +1,33 @@
 //! A plugin's hook: what it hears of a build, and its end.
 
+use super::features::saying;
 use super::*;
 use hcore::events::{
     BuildEvent, BuildEventKind, CacheDisablePhase, CacheHitKind, CacheOutcomeKind, ExitData,
-    FailureRecord, OutputGroupSummary, SelectionGap, SelectionGapExample, YieldingToData,
+    FailureRecord, LogRef, OutputGroupSummary, SelectionGap, SelectionGapExample, YieldingToData,
 };
 use hplugin::diagnostic::{Diagnostic, Hint, HintKind, SourceLoc};
 use hplugin::hook::Hook;
+use plugin_abi::agree::Switches;
 use plugin_abi::convert::event::event_to_pb;
+use plugin_abi::protocol::heph_hello;
 
 /// The plugin's only hook, and the file it writes to. Nothing else of the plugin is kept.
 fn hook() -> (Arc<dyn Hook>, tempfile::TempDir, PathBuf) {
+    hook_by(&Switches::default(), "")
+}
+
+/// [`hook`], by a heph with `switches`, of a plugin that says `edits` in its hello.
+fn hook_by(switches: &Switches, edits: &str) -> (Arc<dyn Hook>, tempfile::TempDir, PathBuf) {
     let home = tempfile::tempdir().expect("heph's home");
     let file = home.path().join("heard");
     std::fs::write(&file, "").expect("the hook's file");
     let mut given = given("hooks", home.path());
     let path = file.to_str().expect("its path").to_owned();
     given.options.insert("file".to_owned(), path.into());
-    let loaded = load(&library(), &given, Handle::current()).expect("a plugin");
+    given.switches = switches.clone();
+    let loaded = saying(edits, || load(&library(), &given, Handle::current()));
+    let loaded = loaded.expect("the library").expect("a plugin");
     let [(name, hook)] = <[_; 1]>::try_from(loaded.hooks).ok().expect("one hook");
     assert_eq!(name, "tells");
     assert_eq!(hook.name(), "tells");
@@ -51,6 +61,82 @@ async fn until(file: &Path, done: impl Fn(&str) -> bool) {
 async fn ends(hook: &dyn Hook) {
     let drained = tokio::time::timeout(LONG, hook.drain()).await;
     drained.expect("it is drained");
+}
+
+/// What a failed target's hook reads of its log after another run has replaced it, in the way of the
+/// GitHub comment. Number 1 has the path alone, on whichever side: the hook then shows what is there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_newer_runs_log_is_known_where_both_have_the_id() {
+    let heph = |max: Option<&str>, without: Option<&str>| {
+        let own = heph_hello("heph").expect("its hello");
+        let switches = Switches::parse(max.map(AsRef::as_ref), without.map(AsRef::as_ref), &own);
+        switches.expect("switches")
+    };
+    let log = |dir: &Path, id: &str| {
+        std::fs::write(dir.join("log.txt"), id).expect("the log");
+        let manifest = format!(r#"{{"version":1,"addr":"//a:t","failed_at":1,"fill_id":"{id}"}}"#);
+        std::fs::write(dir.join("manifest.json"), manifest).expect("the manifest");
+    };
+    for (switches, plugin, id) in [
+        (heph(None, None), "", Some("mine")),
+        // An older plugin, an older heph, and both.
+        (heph(None, None), "older", None),
+        (heph(Some("1"), None), "", None),
+        (heph(Some("1"), None), "older", None),
+        // Of one number, and without the feature.
+        (heph(None, Some("failure.log_id")), "", None),
+    ] {
+        let at = format!("{switches:?}, plugin: {plugin:?}");
+        let (hook, home, file) = hook_by(&switches, plugin);
+        let path = home.path().join("log.txt").display().to_string();
+        let diagnostic = Diagnostic::new(hplugin::diagnostic::Stage::Run, "m");
+        let kind = BuildEventKind::ResultEnd {
+            addr: hcore::events::test_support::addr("//a:t"),
+            error: Some("m".to_owned()),
+            upstream_of: None,
+            upstream_file: None,
+            path: Vec::new(),
+            exit_status: None,
+            exit_code: None,
+            log_tail: None,
+            timed_out: None,
+            cancelled: false,
+            duplicate: false,
+            left_behind: None,
+            failure: Some(Box::new(FailureRecord {
+                log: Some(LogRef {
+                    path: Some(path.clone()),
+                    fill_id: Some("mine".to_owned()),
+                    ..LogRef::default()
+                }),
+                ..FailureRecord::new(diagnostic)
+            })),
+        };
+        hook.on_event(&BuildEvent {
+            at_unix_ms: 1,
+            kind,
+            fetch: None,
+        });
+        until(&file, |heard| heard.ends_with('\n')).await;
+        let told: serde_json::Value = serde_json::from_str(&heard(&file)).expect("an event");
+        let told: BuildEvent = serde_json::from_value(told).expect("an event");
+        let BuildEventKind::ResultEnd { failure, .. } = told.kind else {
+            panic!("{at}: another event");
+        };
+        let told = failure.and_then(|failure| failure.log).expect("its log");
+        assert_eq!(told.path, Some(path), "{at}");
+        assert_eq!(told.fill_id.as_deref(), id, "{at}");
+
+        let read = || hcore::failure_log::read_tail(&told, 10, 1024).map(|tail| tail.text);
+        log(home.path(), "mine");
+        assert_eq!(read().as_deref(), Some("mine"), "{at}");
+        log(home.path(), "newer");
+        let shown = id.is_none().then_some("newer");
+        assert_eq!(read().as_deref(), shown, "{at}");
+        // It writes to its file until then, which is in `home`.
+        drop(hook);
+        until(&file, |heard| heard.ends_with("gone\n")).await;
+    }
 }
 
 /// The hook is busy with the first event while more come than fit in two requests. None of them waits

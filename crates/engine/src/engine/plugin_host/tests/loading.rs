@@ -571,7 +571,11 @@ fn a_guest_without_its_host_says_why() {
         format!("plugin \"x\" 1.0.0 (manifest {SRC}): entries.functions needs host \"{host}\"")
     };
     let unknown = |host: &str| format!("{}, which is not registered", needs(host));
-    let registered = "; registered hosts: core.native (protocol 1), top.s (level 1)";
+    let newest = hplugin_abi::protocol::heph_hello("heph");
+    let newest = newest.expect("its hello").max;
+    let registered =
+        format!("; registered hosts: core.native (protocol 1 to {newest}), top.s (level 1)");
+    let registered = registered.as_str();
     let add = |name: &str| {
         format!(". Add the plugin \"{name}\" to .hephconfig, before or after this one")
     };
