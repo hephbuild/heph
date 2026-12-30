@@ -9,6 +9,8 @@ use hplugin::credential::declare::testing::call_with;
 use hplugin::credential::kit::testing::material;
 use hplugin::diagnostic::{Diagnostic, Stage};
 use hplugin::hook::Hook;
+use plugin_abi::agree::Switches;
+use plugin_abi::protocol::heph_hello;
 use plugin_testkit::same::{self, Args};
 use plugin_testkit::{Components, Loaded, Plugin};
 use serde_json::json;
@@ -22,6 +24,8 @@ pub(crate) enum Seam {
     Direct,
     /// As a loaded plugin's.
     Loaded,
+    /// As that of one loaded by a heph that speaks no newer protocol than number 1.
+    LoadedAtOne,
 }
 
 pub(crate) const SEAMS: [Seam; 2] = [Seam::Direct, Seam::Loaded];
@@ -35,9 +39,15 @@ impl Seam {
         let mut loaded: Option<Loaded> = None;
         let there: Arc<dyn Hook> = match self {
             Self::Direct => hook,
-            Self::Loaded => {
+            Self::Loaded | Self::LoadedAtOne => {
                 let make = move |_| Ok(Plugin::new().hook(hook));
-                let made = plugin_testkit::loaded("gh", home.path(), home.path(), make);
+                let mut load = plugin_testkit::load("gh", home.path(), home.path());
+                if matches!(self, Self::LoadedAtOne) {
+                    let own = heph_hello("heph").expect("heph's hello");
+                    let one = Switches::parse(Some("1".as_ref()), None, &own);
+                    load.switches = one.expect("number 1");
+                }
+                let made = plugin_testkit::loaded_with(load, make);
                 let made = loaded.insert(made.expect("load"));
                 let (name, hook) = made.hooks.first().expect("the hook");
                 assert_eq!(name, "gha");
@@ -83,6 +93,7 @@ fn end(of: &str, how: End<'_>) -> BuildEventKind {
             let mut record = FailureRecord::new(Diagnostic::new(Stage::Run, message));
             record.log = log.map(|log| LogRef {
                 path: Some(log.display().to_string()),
+                fill_id: Some("f".to_owned()),
                 ..LogRef::default()
             });
             (Some(message.to_owned()), None, Some(Box::new(record)))
@@ -233,6 +244,35 @@ async fn a_failed_build_is_reported_as_by_the_hook_itself() {
     assert_eq!(json["targets"]["blocked"], 2, "{json}");
     // The summary has its first line alone.
     assert_eq!(json["failures"][0]["message"], MESSAGE, "{json}");
+}
+
+/// Another run has replaced the failed target's log by the time of the report. The report leaves it
+/// out, unless heph at number 1 could not say which run the failure's log was of: then it shows what
+/// is there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_log_that_a_newer_run_replaced_is_left_out_where_the_id_arrives() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let log = dir.path().join("log.txt");
+    let events = failed_build(Some(&log));
+    for (id, seam, shown) in [
+        ("f", Seam::Direct, true),
+        ("f", Seam::Loaded, true),
+        ("f", Seam::LoadedAtOne, true),
+        ("newer", Seam::Direct, false),
+        ("newer", Seam::Loaded, false),
+        ("newer", Seam::LoadedAtOne, true),
+    ] {
+        std::fs::write(&log, "x.c:3: error: from the log\n").expect("the log");
+        let manifest =
+            format!(r#"{{"version":1,"addr":"//a:broken","failed_at":1,"fill_id":"{id}"}}"#);
+        std::fs::write(dir.path().join("manifest.json"), manifest).expect("the manifest");
+        let [Some(summary), Some(_)] = report(seam, dir.path(), &events).await else {
+            panic!("no report: {id}, {seam:?}");
+        };
+        assert!(summary.contains("//a:broken"), "{id}, {seam:?}: {summary}");
+        let has = summary.contains("from the log");
+        assert_eq!(has, shown, "{id}, {seam:?}: {summary}");
+    }
 }
 
 /// A command that builds nothing leaves nothing, over either.

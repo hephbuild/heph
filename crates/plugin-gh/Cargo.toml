@@ -57,6 +57,8 @@ hcore = { package = "core", path = "../core", features = ["test-support"] }
 hmodel = { package = "model", path = "../model" }
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros"] }
 # The plugin as heph has it once it is loaded.
+# A heph at an older protocol number.
+plugin-abi = { path = "../plugin-abi" }
 plugin-testkit = { path = "../plugin-testkit" }
 # What a mint logs, down to the HTTP client's TRACE.
 tracing-subscriber = "0.3"
