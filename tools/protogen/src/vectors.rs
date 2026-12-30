@@ -16,14 +16,27 @@ pub const REVS: &str = "crates/plugin-abi/src/revs";
 const RECORD: &str = "give it examples in `crates/plugin-abi/src/protocol/converters_tests.rs`, record them with \
      `HEPH_VECTORS_UPDATE=1 cargo test -p plugin-abi --lib converters`, then run `cargo run -p protogen -- seal`";
 
+/// The tests that each converter has in its own file, and what they hold. The vectors record what a
+/// converter does, and these say that it is right: that nothing is lost on the way.
+const LAWS: [(&str, &str); 2] = [
+    (
+        "down_up_is_identity",
+        "converted up and down again, each old value has to be what it was",
+    ),
+    (
+        "up_down_is_identity",
+        "converted down and up again, each new value has to be what it was",
+    ),
+];
+
 /// The vectors files of a protocol.
 #[derive(Debug, Default)]
 pub struct Vectors {
     /// The SHA-256 of each converter's file, by its number.
     pub hashes: BTreeMap<u32, [u8; 32]>,
-    /// The converters of which something isn't recorded, and the files without a converter. Not an
-    /// error of [`read`]: a new converter's file is written by a test, which needs the generated
-    /// code, and so a sealed ledger, before there is one.
+    /// The converters of which something isn't recorded or tested, and the files without a
+    /// converter. Not an error of [`read`]: a new converter's file is written by a test, which needs
+    /// the generated code, and so a sealed ledger, before there is one.
     pub wrong: Problems,
 }
 
@@ -36,6 +49,7 @@ pub fn read(dir: &Path, protocol: &Protocol) -> anyhow::Result<Vectors> {
         if functions.is_empty() {
             continue;
         }
+        laws(dir, number, &mut out.wrong)?;
         let file = format!("r{number:04}.vectors");
         let Some(bytes) = files.remove(&file) else {
             let what = format!("number {number} has a converter, and nothing records what it does");
@@ -58,6 +72,29 @@ pub fn read(dir: &Path, protocol: &Protocol) -> anyhow::Result<Vectors> {
         );
     }
     Ok(out)
+}
+
+/// Adds the [`LAWS`] that the converter of `number` has no test for. Only a test that always runs
+/// counts, as rustfmt writes one: `#[test]`, and `fn` on the next line.
+fn laws(dir: &Path, number: u32, wrong: &mut Problems) -> anyhow::Result<()> {
+    let file = format!("r{number:04}.rs");
+    let path = dir.join(&file);
+    let source = match std::fs::read_to_string(&path) {
+        Err(err) if err.kind() == ErrorKind::NotFound => String::new(),
+        source => source.with_context(|| format!("reading {}", path.display()))?,
+    };
+    let lines = || source.lines().map(str::trim);
+    for (law, what) in LAWS {
+        let head = format!("fn {law}()");
+        let tested = |(before, line): (&str, &str)| before == "#[test]" && line.starts_with(&head);
+        if !lines().zip(lines().skip(1)).any(tested) {
+            wrong.add(
+                &file,
+                format_args!("number {number}'s converter has no test `{law}`: {what}"),
+            );
+        }
+    }
+    Ok(())
 }
 
 /// The files in `dir` whose names end in `.vectors`.
