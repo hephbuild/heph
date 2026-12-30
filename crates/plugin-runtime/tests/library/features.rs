@@ -276,6 +276,28 @@ async fn a_plugin_that_needs_a_later_number_is_refused_by_an_older_heph() {
     assert!(refused.contains(why), "{refused}");
 }
 
+/// Once heph's own lowest number has gone up, which it has not: it is told to say so here.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plugin_that_ends_below_what_heph_needs_is_refused() {
+    let by_heph_from = |min: u32, edits: &str| {
+        let home = tempfile::tempdir().expect("heph's home");
+        let mut given = given("fixture", home.path());
+        given.switches = Switches::default().needing(min);
+        let load = || load(&library(), &given, Handle::current()).map(drop);
+        saying(edits, load).expect("the library")
+    };
+    assert_eq!(heph_hello("heph").expect("its hello").min, 1);
+    by_heph_from(1, "older").expect("a plugin at 1, by this heph");
+    by_heph_from(2, "").expect("a plugin at 2");
+    let refused = by_heph_from(2, "older").expect_err("no plugin");
+    let refused = format!("{refused:#}");
+    // Of one that runs on a host, the host is said in between.
+    assert!(refused.starts_with("plugin \"fixture\" "), "{refused}");
+    let why = " speaks up to protocol 1; this heph needs 2 or newer. Install a newer release of \
+               \"fixture\".";
+    assert!(refused.ends_with(why), "{refused}");
+}
+
 /// Unlike one that only has them.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_plugin_that_needs_what_no_heph_has_is_refused() {
