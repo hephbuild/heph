@@ -30,15 +30,16 @@ That is about built plugins, not about their source code. A new major version of
 Each addition goes the same way. Only the first and the last step differ:
 
 1. Change the schema and declare a feature with the next number (`since`), as shown below.
-2. Say in `crates/plugin-abi/protocol/marks.txt` what each new message and field is for: see [Cache keys](#cache-keys). `protogen` names each line that is missing. The lines are sorted.
+2. Say in `crates/plugin-abi/protocol/marks.txt` what each new message and field is for: see [Cache keys](#cache-keys). `cargo run -p protogen -- check` names each line that is missing. Mark a new message first: in one that is `display_only`, no field has a mark, though `check` asks for one until then. The lines are sorted.
 3. Append a line to `crates/plugin-abi/protocol/ledger.txt`, with any digest: `2 0000000000000000 a target can give way to others`.
 4. `cargo run -p protogen -- seal` writes the digest, and the file `tools/protogen/tests/number-2.lines`. Read that file: it is all that your number adds. Commit it.
-5. `gen`. It refuses a ledger that is not sealed, so it comes after `seal`.
+5. `gen`. It refuses a ledger that is not sealed, so it comes after `seal`. In a shell that is older than the checkout it is an old `gen`: use `devenv shell -- gen`.
 6. `cargo check --workspace --all-targets --keep-going` lists what has to know about it. Fix each place.
 7. Run the tests of `protogen`, `plugin-abi`, `plugin-runtime`, `plugin-sdk` and `plugin-test-fixture`. Some fail until they know your addition:
-   - any feature: a row in `REFUSED` or `SAME` of `crates/plugin-runtime/tests/library/features_off.rs`, and the counts in `all_off.rs`;
-   - a feature of heph's: a line in `protocol/heph.txt`, and the names in `features.rs`;
-   - an op: a scenario in `crates/plugin-test-fixture/tests/conformance` that calls it (`every_op.rs`), and one where its answer comes late (`late.rs`).
+   - any feature: a row in `REFUSED` or `SAME` of `crates/plugin-runtime/tests/library/features_off.rs`, and the counts there and in `all_off.rs`;
+   - a feature of heph's: a line in `protocol/heph.txt`, a constant in `plugin_sdk::heph`, and the names in `features.rs`;
+   - an op: a scenario in `crates/plugin-test-fixture/tests/conformance` that calls it (`every_op.rs`), and one where its answer comes late (`late.rs`);
+   - anything a scenario there says differently now: `HEPH_FIXTURE_UPDATE=1 cargo test -p plugin-test-fixture --test conformance` records it in `recorded/2/`, only the lines that differ from the number before. Read them. The scenarios are played at every number, and the recordings of the older ones never change: if one of those fails, heph does something else for plugins that are built.
 8. `cargo run -p protogen -- check`, then `scripts/protocol-frozen.sh`.
 
 If you change the schema again before the merge, repeat 4 and 5. If somebody else merges your number first, take the next one: change `since` and your ledger line, rename your `.lines` file, take over the merged line and file, and repeat 4 and 5.
@@ -112,12 +113,12 @@ Only for what bytes cannot carry, such as an open file descriptor. Add one line 
 
 What the converter does is recorded beside it, in `r0004.vectors`: messages, and what each becomes. The number's digest has the hash of that file, so nobody can change by accident how a merged number is converted. After steps 1 to 3 above, in place of 4 and 5:
 
-1. Write `r0004.rs`. The first converter also declares the module, in `src/protocol/mod.rs`: `#[path = "../revs/mod.rs"] mod revs;`, on two lines.
-2. In the same file, write its examples: `#[cfg(test)] pub fn examples(to: &mut Recording)`. For a changed message, `to.message(older, newer)`; for an op, `to.inbound`, `to.outbound` or `to.removed` (`src/vectors/record.rs`; `crates/plugin-abi/tests/toy/vectors.rs` has one of each). Give each old value, the field left out, and each thing that the converter refuses. What no example shows can still change unnoticed. An example has only features of the numbers before.
+1. `cargo run -p protogen -- seal`, then `gen`. `seal` says `left:` for the vectors and the tests of the converter, which are not there yet. Now `src/protocol/generated/reshapes.rs` has the trait, with the functions that you have to write.
+2. Write `r0004.rs`, with `use crate::protocol::{reshapes::Reshape0004, wire};`, and add `pub mod r0004;` and `pub use r0004::R0004;` to `revs/mod.rs`. The first converter also adds that file, and declares it in `src/protocol/mod.rs`: `#[path = "../revs/mod.rs"] mod revs;`, on two lines. In `r0004.rs`, write its examples too: `#[cfg(test)] pub fn examples(to: &mut Recording)`. For a changed message, `to.message(older, newer)`; for an op, `to.inbound`, `to.outbound` or `to.removed` (`src/vectors/record.rs`; `crates/plugin-abi/tests/toy/vectors.rs` has one of each). Give each old value, the field left out, and each thing that the converter refuses. What no example shows can still change unnoticed. An example has only features of the numbers before. Its two tests are in the file too: `down_up_is_identity` and `up_down_is_identity`. The examples record what the converter does, and these say that nothing is lost on the way.
 3. List it in `CONVERTERS` of `src/protocol/converters_tests.rs`: `(4, revs::r0004::examples)`.
-4. `cargo run -p protogen -- seal`, then `gen`. `seal` says `left:` for the vectors, which are not there yet.
+4. Fix what does not compile any more, as in step 6 above: heph's own code goes over to the new shape.
 5. `HEPH_VECTORS_UPDATE=1 cargo test -p plugin-abi --lib converters` writes `r0004.vectors`. Read it: this is what stays forever.
-6. `cargo run -p protogen -- seal` once more, for the hash. Commit the vectors with the rest.
+6. `cargo run -p protogen -- seal` once more, for the hash, and `gen`. Commit the vectors with the rest, and go on with step 7 above.
 
 If you change the converter or its examples before the merge, repeat 5 and 6.
 
@@ -128,7 +129,7 @@ If you change the converter or its examples before the merge, repeat 5 and 6.
 | change or remove anything merged: a field's type, name or number, an op, a feature, its fallback, a digest | `protogen seal` and `check`; `scripts/protocol-frozen.sh` compares with `origin/master` |
 | revert a merged number | the same. Stop using what it added, or reshape it back with the next number |
 | change what a merged converter does | the test `protocol::converters_tests`; if its vectors are edited too, `protogen check` and `scripts/protocol-frozen.sh` |
-| add a converter without vectors, or vectors without a converter | `protogen check` |
+| add a converter without vectors or without its two tests, or vectors without a converter | `protogen check` |
 | add without a feature, or two features with one number | `protogen check` |
 | change `hello.proto`, or anything in the C layer but the end of a table | `scripts/protocol-frozen.sh`, `tests/root/hello_gate.rs`, `tools/c-layer/run.sh` |
 | take a feature away from heph, raise the lowest number it speaks, or need something of every plugin | the tests over `protocol/heph.txt` |
