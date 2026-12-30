@@ -40,18 +40,18 @@
 //! - A format, once read, is read forever: format 1 has the fields of
 //!   [`RawManifest`], [`HostRef`], [`OwnHostEntry`] and [`RawVariant`], and
 //!   none of them gets another meaning (`format_1_is_read_forever`).
-//! - A key that this heph does not know is passed over in `entries`
-//!   (`unknown_entry_kind_is_skipped`) and in the `requires` of [`CORE_NATIVE`]
-//!   (`skips_unknown_requires_key`), so either may gain one. What every heph
-//!   understands in that `requires` is `protocol` and `needs`
-//!   (`hplugin_abi::protocol::Requires`).
-//! - So is one in a `host` object (`unknown_host_keys_are_skipped`). A later key
-//!   there is advice: what an earlier heph must not miss goes into `requires`.
+//! - A key that this heph does not know is passed over at every level
+//!   (`unknown_keys_are_ignored`), in `entries` (`unknown_entry_kind_is_skipped`),
+//!   in a `host` object (`unknown_host_keys_are_skipped`) and in the `requires`
+//!   of [`CORE_NATIVE`] (`skips_unknown_requires_key`) too, so format 1 may gain
+//!   one anywhere. What every heph understands in that `requires` is `protocol`
+//!   and `needs` (`hplugin_abi::protocol::Requires`).
+//! - An earlier heph says nothing of a later key, so such a key is one it can do
+//!   without. What it must not miss, since it would have the wrong files used
+//!   for example, goes into `requires`, or into a new format, which it answers
+//!   with "upgrade heph" (`manifest_version_read_first`).
 //! - No manifest is refused for what its `description` or a `host.url` says,
 //!   only for one that is no string.
-//! - A new field anywhere else is a new format, which an earlier heph answers
-//!   with "upgrade heph" (`manifest_version_read_first`). Passed over, it could
-//!   have the wrong files used without a word.
 
 pub mod path;
 pub mod url;

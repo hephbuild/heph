@@ -1476,7 +1476,8 @@ whose `core.native` `requires` is a version string. For a plugin's author:
   removes it.
 
 A manifest of a newer format is refused with "this heph reads up to 1;
-upgrade heph". A later kind of component is a new `entries` key, which an
-older heph skips; a later field or meaning is a new `manifest` number, and
-`pack` writes the lowest number that expresses the manifest, so no publisher
-cuts off older hephs by accident.
+upgrade heph". A later kind of component is a new `entries` key and a later
+field a new key: an older heph ignores both. What it must not miss goes into
+`requires` or into a new `manifest` number, and so does a new meaning of a key
+it knows. `pack` writes the lowest number that expresses the manifest, so no
+publisher cuts off older hephs by accident.
