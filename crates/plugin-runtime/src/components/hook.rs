@@ -1,6 +1,7 @@
 //! A plugin's hook, as heph's own [`Hook`].
 
 use crate::call::Caller;
+use crate::errors::blanked;
 use crate::hold::ProcessHold;
 use crate::load::Created;
 use futures::FutureExt as _;
@@ -8,7 +9,7 @@ use futures::future::{BoxFuture, Shared};
 use hcore::events::BuildEvent;
 use hplugin::diagnostic::Stage;
 use hplugin::hook::Hook;
-use plugin_abi::convert::event::event_to_pb;
+use plugin_abi::convert::event::{event_to_pb, texts_mut};
 use plugin_abi::limits::EVENTS_MAX;
 use plugin_abi::protocol::ops::hook;
 use plugin_abi::protocol::pb;
@@ -72,7 +73,13 @@ impl Hook for RemoteHook {
             return;
         }
         // Written on the emitter's own thread, before the queue: no emitter waits for another.
-        if let Some(event) = event_to_pb(event) {
+        if let Some(mut event) = event_to_pb(event) {
+            // The engine has blanked what it knew when it wrote the text. This is the one place that
+            // every event of a hook passes, whoever wrote it.
+            let texts = texts_mut(&mut event);
+            if !texts.is_empty() {
+                blanked(|blank| blank.map(|blank| texts.into_iter().for_each(blank)));
+            }
             // Nobody takes it once the hook is closed.
             let _unheard = self.tell.send(Some(event));
         }

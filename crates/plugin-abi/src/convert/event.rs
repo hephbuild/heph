@@ -20,6 +20,9 @@
 //! - the `error` of a target that did not itself fail is a text made here.
 
 mod end;
+mod texts;
+
+pub use texts::texts_mut;
 
 use super::addr::{addr_from_pb, addr_to_pb};
 use crate::protocol::pb;

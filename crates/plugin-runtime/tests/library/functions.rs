@@ -20,6 +20,8 @@ enum Hephs {
     Says(&'static str),
     /// Has the plugin's `relays` call it again, without end.
     Circles(Arc<OnceLock<Weak<FunctionRegistry>>>),
+    /// Fails with this text.
+    Fails(&'static str),
 }
 
 #[async_trait::async_trait]
@@ -44,6 +46,7 @@ impl PluginFn for Hephs {
                 let all = all.get().and_then(Weak::upgrade).expect("the functions");
                 return call(&all, "relays", &["x", "begun"]).await;
             }
+            Self::Fails(says) => anyhow::bail!("no access with {says}"),
         }
         Ok(outcome)
     }
@@ -152,6 +155,18 @@ async fn a_functions_failure_says_whose_it_is() {
     let why = format!("{:#}", why.expect_err("there is none"));
     assert!(why.contains("`x.nothing`"), "{why}");
     assert!(why.contains("available: begun, declares"), "{why}");
+}
+
+/// The plugin passes on what it heard, so its own error shows it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plugin_does_not_hear_a_secret_in_the_error_of_a_function() {
+    const SECRET: &str = "function-secret-0123456789";
+    logs::add_log_redaction("functions", [SECRET]);
+    let all = every_function_and(Hephs::Fails(SECRET));
+    let why = call(&all, "relays", &["x", "begun"]).await;
+    let why = format!("{:#}", why.expect_err("it fails"));
+    assert!(!why.contains(SECRET), "{why}");
+    assert!(why.ends_with("no access with [redacted]"), "{why}");
 }
 
 /// One library, loaded by two engines of one process. Once an engine is gone, its plugin calls nothing any

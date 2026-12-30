@@ -51,6 +51,9 @@ pub struct Faults {
     pub list_builds: Vec<(String, Addr)>,
     /// What a `get` or a `list` does when what it builds first fails.
     pub on_failed_build: OnFailedBuild,
+    /// Gets what the executor failed each of `builds` with: the target that
+    /// was built, and all that the provider can read in the error.
+    pub heard: Option<Heard>,
     /// A `get` of `.0` that goes on past a failed build answers what the
     /// provider has as `.1`: a provider that makes do without what it could
     /// not build.
@@ -138,6 +141,9 @@ pub struct Faults {
     /// under args nobody accepts.
     pub address_args: Option<Vec<String>>,
 }
+
+/// [`Faults::heard`].
+pub type Heard = Arc<parking_lot::Mutex<Vec<(Addr, String)>>>;
 
 /// [`Faults::on_failed_build`].
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -545,6 +551,11 @@ impl Provider for FaultProvider {
                     req.executor.result(through).await
                 };
                 if let Err(e) = built {
+                    if let Some(heard) = &self.faults.heard {
+                        heard
+                            .lock()
+                            .push((through.clone(), format!("{e:#}\n{e:?}")));
+                    }
                     match self.faults.on_failed_build {
                         OnFailedBuild::Fail => return Err(GetError::Other(e)),
                         OnFailedBuild::GoOn => {

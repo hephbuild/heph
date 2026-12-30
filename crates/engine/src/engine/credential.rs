@@ -7853,7 +7853,9 @@ pub(crate) async fn bounded_probe(
 }
 
 /// A failed credential command's stderr, scrubbed of whatever its stdout
-/// holds and of `request`'s values, before the tail is kept (D35).
+/// holds, of `request`'s values and of the material this process holds, before
+/// the tail is kept (D35). A command names the token that lapsed, say, which
+/// heph got from it earlier.
 ///
 /// The command failed, so its stdout was never made into material, and
 /// what it would have been is unknown: a mapping can fail on a document it
@@ -7888,6 +7890,7 @@ fn scrubbed_stderr(
     }
     let mut scrub = request.clone();
     scrub.extend(values);
+    scrub.extend_live(hplugin_runtime::logs::live_needles().as_deref());
     scrub.apply(&stderr).into_owned()
 }
 
@@ -9867,6 +9870,21 @@ mod tests {
             assert!(!tail.text.contains(TOKEN), "{stdout:?}: {tail:?}");
             assert!(!tail.text.contains(HELD), "{stdout:?}: {tail:?}");
         }
+    }
+
+    /// A command says which token has lapsed: one that heph got from it before, and that is neither
+    /// on its stdout nor handed to it. Blanked before the tail is cut, which could halve it.
+    #[test]
+    fn a_fetch_stderr_is_scrubbed_of_what_heph_got_before() {
+        const LAPSED: &str = "LAPSED-TOKEN-SECRET-99";
+        hplugin_runtime::logs::add_log_redaction("a-fetch-stderr", [LAPSED]);
+        let nothing = crate::engine::failure_record::Scrub::default();
+        let rest = "x".repeat(STDERR_BYTES - 4);
+        let stderr = format!("token {LAPSED}{rest}");
+        let kept = scrubbed_stderr(stderr.as_bytes(), b"", &nothing);
+        let tail = StderrTail::of(kept.as_bytes());
+        assert_eq!(kept, format!("token [redacted]{rest}"));
+        assert!(!tail.text.contains("T-99"), "half a secret: {tail:?}");
     }
 
     #[test]

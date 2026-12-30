@@ -21,6 +21,8 @@
 //! A plugin's lines reach the host unredacted, so the host scrubs each one of
 //! the credential material this process holds ([`add_log_redaction`], D14).
 
+use base64::Engine as _;
+use base64::engine::general_purpose::{STANDARD_NO_PAD, URL_SAFE_NO_PAD};
 use hdriver_support::redact::{MaterialHistory, Needles, redact_str};
 use hplugin::driver::REDACT_MIN_LEN;
 use plugin_abi::protocol::pb;
@@ -164,7 +166,7 @@ pub fn emit(level: Level, target: &str, message: &str) {
     // Both of the event's fields: the message carries the plugin's own fields,
     // which its SDK renders into the line before sending it, and the target is
     // re-emitted as the `plugin` field and the callsite's target.
-    let needles = live_needles();
+    let needles = log_needles();
     let target = &*scrub(needles.as_ref(), target);
     let message = &*scrub(needles.as_ref(), message);
     show(level, target, message);
@@ -193,7 +195,7 @@ pub fn emit_event<'a>(
     if level > LevelFilter::current() {
         return;
     }
-    let needles = live_needles();
+    let needles = log_needles();
     let needles = needles.as_ref();
     let mut line = scrub(needles, message).into_owned();
     for field in fields.take(MOST_FIELDS) {
@@ -246,7 +248,8 @@ fn show(level: Level, target: &str, message: &str) {
 /// a set that only grew would hold every token a long-lived host (the
 /// editor's language server) ever refreshed. A refresh replaces a value,
 /// so the one dropped is the one longest replaced. Each value is a secret of
-/// a kilobyte or so, so the set stays within a few megabytes.
+/// a kilobyte or so, so the set stays within a few megabytes, and its encoded
+/// forms, once an error or an event needs them, within a few tens.
 const MAX_LOG_REDACTIONS: usize = 1024;
 
 /// The secret values every plugin log line is scrubbed of: the credential
@@ -265,9 +268,11 @@ struct LiveRedactions {
     /// The [escaped forms](escaped_forms) of each of `order` that has any:
     /// written once, when the value comes in, and gone with it.
     escaped: HashMap<Arc<str>, Vec<String>>,
-    /// The scrubber over `order` and `escaped`; `None` when it is empty. Rebuilt on each
-    /// change, which is an acquire, never a log line.
+    /// The scrubber of log lines, over `order` and `escaped`; `None` when it is empty. Rebuilt on
+    /// each change, which is an acquire, never a log line.
     needles: Option<Arc<Needles>>,
+    /// [`all_needles`](Self::all_needles), once somebody has asked for it since the last change.
+    all: OnceLock<Option<Arc<Needles>>>,
     /// Which credential's materials hold each of `order`: every value comes
     /// in attributed to the credential it is material of, and leaves only
     /// once no kept material of any credential has it.
@@ -343,8 +348,21 @@ impl LiveRedactions {
         if changed {
             let escaped = self.escaped.values().flatten().map(String::as_str);
             self.needles = Needles::new(self.order.iter().map(|v| &**v).chain(escaped));
+            self.all = OnceLock::new();
         }
         changed
+    }
+
+    /// The scrubber of errors and events: each value and its [`encoded_forms`]. A text is searched
+    /// once for each form, so the many log lines go without base64. It is the same one until the next
+    /// change.
+    fn all_needles(&self) -> Option<Arc<Needles>> {
+        let build = || {
+            let encoded: Vec<String> = self.order.iter().flat_map(|v| encoded_forms(v)).collect();
+            let encoded = encoded.iter().map(String::as_str);
+            Needles::new(self.order.iter().map(|v| &**v).chain(encoded))
+        };
+        self.all.get_or_init(build).clone()
     }
 
     /// Whether every value in `values` is already held, or under the floor.
@@ -355,9 +373,22 @@ impl LiveRedactions {
     }
 }
 
+/// Every form that an error or an event is scrubbed of for `secret`, beside `secret` itself: escaped,
+/// as a part of a URL and in base64. None for one too short to be scrubbed ([`REDACT_MIN_LEN`]). The
+/// one place that says which, for the live redaction set and for what a request alone knows.
+pub fn encoded_forms(secret: &str) -> Vec<String> {
+    if secret.len() < REDACT_MIN_LEN {
+        return Vec::new();
+    }
+    let mut forms = escaped_forms(secret);
+    forms.extend(base64_forms(secret));
+    forms
+}
+
 /// `secret` as a log line may hold it between quotes, where that is not
 /// `secret` itself: as Rust's `Debug` writes it, which is how a plugin's SDK
-/// renders a text or debug field, and as JSON does, when that differs.
+/// renders a text or debug field, and as JSON does, when that differs. And as a URL holds it, which
+/// an HTTP client's error quotes.
 fn escaped_forms(secret: &str) -> Vec<String> {
     let unquoted = |quoted: String| -> Option<String> {
         let inner = quoted.strip_prefix('"')?.strip_suffix('"')?;
@@ -369,6 +400,48 @@ fn escaped_forms(secret: &str) -> Vec<String> {
         && !forms.contains(&json)
     {
         forms.push(json);
+    }
+    forms.extend(percent_encoded(secret));
+    forms
+}
+
+/// `secret` as a part of a URL, with everything encoded that is not always plain there (RFC 3986,
+/// 2.3): in upper case, as most write it, and in lower case where that differs. Empty if nothing is
+/// encoded.
+fn percent_encoded(secret: &str) -> Vec<String> {
+    let plain = |b: u8| b.is_ascii_alphanumeric() || b"-._~".contains(&b);
+    if secret.bytes().all(plain) {
+        return Vec::new();
+    }
+    let mut forms = [(); 2].map(|()| String::with_capacity(secret.len() * 3));
+    let [upper, lower] = &mut forms;
+    for b in secret.bytes() {
+        if plain(b) {
+            upper.push(char::from(b));
+            lower.push(char::from(b));
+        } else {
+            upper.push_str(&format!("%{b:02X}"));
+            lower.push_str(&format!("%{b:02x}"));
+        }
+    }
+    let mut forms = Vec::from(forms);
+    forms.dedup();
+    forms
+}
+
+/// What a text in base64 has of `secret`, wherever in the encoded text that begins: three bytes are
+/// four characters, so there are three ways to begin, each in two alphabets. The characters that have
+/// a bit of what is before or behind the secret are left out, since that is not known.
+fn base64_forms(secret: &str) -> Vec<String> {
+    let mut forms = Vec::with_capacity(6);
+    for before in 0..3 {
+        let mut bytes = vec![0; before];
+        bytes.extend_from_slice(secret.as_bytes());
+        let whole = (before * 8).div_ceil(6)..bytes.len() * 8 / 6;
+        for alphabet in [&STANDARD_NO_PAD, &URL_SAFE_NO_PAD] {
+            let encoded = alphabet.encode(&bytes);
+            forms.extend(encoded.get(whole.clone()).map(str::to_owned));
+        }
     }
     forms
 }
@@ -390,12 +463,13 @@ fn live_redactions() -> &'static RwLock<LiveRedactions> {
 /// ([`rotate_log_redaction`]).
 ///
 /// Best-effort, as the run log's tee is: each event is scrubbed whole, so a
-/// secret a plugin splits across two events, or transforms (base64, a
-/// URL-encoding), passes through. Two transforms do not: a value is also
-/// scrubbed as Rust's `Debug` escapes it, which is how the SDK renders a
-/// field, and as JSON does. Escaped twice (the `Debug` of a JSON text holding
-/// it), it passes through. So does a line forwarded before the value was added, such as a
-/// source plugin logging the material it is about to return.
+/// secret a plugin splits across two events, or transforms (base64), passes
+/// through. Three transforms do not: a value is also scrubbed as Rust's
+/// `Debug` escapes it, which is how the SDK renders a field, as JSON does,
+/// and percent-encoded, as a URL holds it, in either case. Base64 is only
+/// looked for in errors and events ([`live_needles`]), which are few. Escaped
+/// twice (the `Debug` of a JSON text holding it), it passes through. So does a
+/// line forwarded before the value was added, such as a source plugin logging the material it is about to return.
 pub fn add_log_redaction<'a>(key: &str, values: impl IntoIterator<Item = &'a str>) {
     let values: Vec<&str> = values.into_iter().collect();
     let set = live_redactions();
@@ -468,7 +542,19 @@ pub fn log_redaction_holds(value: &str) -> bool {
             .contains(value)
 }
 
-fn live_needles() -> Option<Arc<Needles>> {
+/// The scrubber of errors and events over the live redaction set ([`add_log_redaction`]), `None` when
+/// it is empty. Its values are those that heph knows as secrets, whoever has them, so the engine
+/// blanks what it says of a failure with it too. It has more forms of each than a log line is searched
+/// for: base64 too. It is the same one until the set changes, and another one then.
+pub fn live_needles() -> Option<Arc<Needles>> {
+    live_redactions()
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .all_needles()
+}
+
+/// The scrubber of log lines over the live redaction set.
+fn log_needles() -> Option<Arc<Needles>> {
     live_redactions()
         .read()
         .unwrap_or_else(PoisonError::into_inner)
@@ -755,6 +841,7 @@ mod filter_tests {
 
 #[cfg(test)]
 mod tests {
+    use super::redact_str;
     use std::sync::{Arc, Mutex};
     use tracing::field::{Field, Visit};
     use tracing::{Event, Level, Subscriber};
@@ -1015,6 +1102,138 @@ mod tests {
                 "{secret:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_secret_in_a_url_is_scrubbed() {
+        super::add_log_redaction("plugtest-url", ["ab+cd/ef==ü-url"]);
+        let upper = "https://h/?t=ab%2Bcd%2Fef%3D%3D%C3%BC-url&x=1";
+        let lower = "https://h/?t=ab%2bcd%2fef%3d%3d%c3%bc-url&x=1";
+        let seen = capture("plugtest_redact_url=info", || {
+            log(3, "plugtest_redact_url", upper);
+            log(3, "plugtest_redact_url", lower);
+        });
+        let shown = "https://h/?t=[redacted]&x=1";
+        assert_eq!(
+            messages(seen),
+            [(); 2].map(|()| format!("{shown} plugin=plugtest_redact_url"))
+        );
+        let needles = super::live_needles();
+        for url in [upper, lower] {
+            assert_eq!(super::scrub(needles.as_ref(), url), shown);
+        }
+        assert!(super::percent_encoded("A-z_0.9~").is_empty());
+        // No letter in a code, so there is one form.
+        assert_eq!(super::percent_encoded("a b"), ["a%20b"]);
+    }
+
+    /// `text` in base64 with what every client may choose: the alphabet, and whether it is padded.
+    fn in_base64(text: &str) -> [String; 4] {
+        use base64::Engine as _;
+        use base64::engine::general_purpose as b64;
+        [
+            b64::STANDARD.encode(text),
+            b64::STANDARD_NO_PAD.encode(text),
+            b64::URL_SAFE.encode(text),
+            b64::URL_SAFE_NO_PAD.encode(text),
+        ]
+    }
+
+    /// As an `Authorization: Basic` header has it, behind a user of any length. All that stays of the
+    /// base64 text are the characters that have a bit of what is around the secret.
+    #[test]
+    fn a_secret_in_base64_is_scrubbed_wherever_it_begins() {
+        // The first is another text in each alphabet.
+        for (n, secret) in ["~~~???~~~???", "8 bytes?", "ünïcödé-tök"]
+            .into_iter()
+            .enumerate()
+        {
+            super::add_log_redaction(&format!("plugtest-b64-{n}"), [secret]);
+            let needles = super::live_needles();
+            for (before, after) in (0..7).flat_map(|b| (0..4).map(move |a| (b, a))) {
+                let around = |len: usize| "user:x:".get(..len).expect("so many");
+                let text = format!("{}{secret}{}", around(before), around(after));
+                for encoded in in_base64(&text) {
+                    let header = format!("Authorization: Basic {encoded}\r\nHost: h");
+                    let shown = super::scrub(needles.as_ref(), &header).into_owned();
+                    let at = format!("{before} {after} {encoded}: {shown}");
+                    let rest = shown.strip_prefix("Authorization: Basic ").expect(&at);
+                    let rest = rest.strip_suffix("\r\nHost: h").expect(&at);
+                    let (left, right) = rest.split_once("[redacted]").expect(&at);
+                    assert!(
+                        encoded.starts_with(left) && encoded.ends_with(right),
+                        "{at}"
+                    );
+                    assert_eq!(left.len(), (before * 8).div_ceil(6), "{at}");
+                    let whole = (before + secret.len()) * 8 / 6;
+                    assert_eq!(right.len(), encoded.len() - whole, "{at}");
+                }
+            }
+        }
+    }
+
+    /// Log lines are many, so they are not searched for base64. An error and an event are.
+    #[test]
+    fn a_log_line_is_searched_for_fewer_forms_than_an_error() {
+        let secret = "tok-b64-log-0123456789";
+        super::add_log_redaction("plugtest-b64-log", [secret]);
+        let [encoded, ..] = in_base64(secret);
+        let seen = capture("plugtest_redact_b64=info", || {
+            log(3, "plugtest_redact_b64", &format!("{encoded} {secret}"));
+        });
+        let line = format!("{encoded} [redacted] plugin=plugtest_redact_b64");
+        assert_eq!(messages(seen), [line]);
+        let shown = super::scrub(super::live_needles().as_ref(), &encoded).into_owned();
+        assert!(shown.starts_with("[redacted]"), "{shown}");
+    }
+
+    /// A secret of the least length has forms of ten characters. They are in no text by chance, and one
+    /// that is shorter has none at all.
+    #[test]
+    fn ordinary_text_is_not_scrubbed_of_encoded_forms() {
+        let mut set = super::LiveRedactions::default();
+        let short = "tok7sh?";
+        assert!(short.len() < hplugin::driver::REDACT_MIN_LEN);
+        assert!(!set.add("short", &[short], 1024));
+        assert!(set.all_needles().is_none(), "nothing is scrubbed for it");
+        assert!(set.add("a", &["a secret", "password"], 1024));
+        let needles = set.all_needles().expect("needles");
+        let least = needles.values().map(<[u8]>::len).min();
+        assert_eq!(least, Some(hplugin::driver::REDACT_MIN_LEN));
+
+        let [short, ..] = in_base64(short);
+        let [near, ..] = in_base64("a secre, passwor, A SECRET, PASSWORD");
+        let text = format!(
+            "{short} {near} https://h/a%20secre?q=pass%20word&of=sha256:9f86d081884c7d659a2feaa0c55\n\
+             \ta secre t, pass word, PASSWORD +/+/+/+/ ==== %2f%2F"
+        );
+        assert_eq!(redact_str(&needles, &text), text);
+    }
+
+    /// The engine takes a scrubber that is another one for a changed set, and builds its own anew then.
+    #[test]
+    fn the_scrubber_of_errors_is_one_until_the_set_changes() {
+        let mut set = super::LiveRedactions::default();
+        assert!(set.all_needles().is_none());
+        let first = "tok-first-0123456789";
+        assert!(set.add("a", &[first], 1024));
+        let one = set.all_needles().expect("needles");
+        assert!(!set.add("a", &[first], 1024));
+        let same = set.all_needles().expect("needles");
+        assert!(super::Arc::ptr_eq(&one, &same), "nothing has changed");
+
+        for i in 1..=5 {
+            let was = set.all_needles().expect("needles");
+            assert!(set.rotate("a", [], &[format!("tok-{i}-0123456789").as_str()], 1024));
+            let is = set.all_needles().expect("needles");
+            assert!(!super::Arc::ptr_eq(&was, &is), "{i}");
+        }
+        // The first one has left, and its encoded forms with it.
+        let needles = set.all_needles().expect("needles");
+        let [gone, ..] = in_base64(first);
+        let [kept, ..] = in_base64("tok-5-0123456789");
+        let shown = redact_str(&needles, &format!("{gone} {kept}"));
+        assert!(shown.starts_with(&format!("{gone} [redacted]")), "{shown}");
     }
 
     /// The escaped forms leave with their secret, evicted or rotated out,

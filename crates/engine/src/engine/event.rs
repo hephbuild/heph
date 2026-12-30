@@ -158,14 +158,16 @@ impl ErrorDetail {
         d
     }
 
-    /// [`from_error`](Self::from_error) for an event: its message scrubbed
-    /// of what the request was handed to scrub, and within the message cap
+    /// [`from_error`](Self::from_error) for an event: its message, and how
+    /// its process ended, which can be a driver's own words, scrubbed of
+    /// every secret heph knows and within the message cap
     /// ([`RequestStateData::scrub_event_text`], I7). Every detail an event
     /// carries is built here: the event reaches `events.ndjson`, the session
     /// store and hook plugins.
     pub(crate) fn for_event(e: &anyhow::Error, data: &RequestStateData) -> Self {
         let mut d = Self::from_error(e);
         d.message = data.scrub_event_text(&d.message);
+        d.exit_status = d.exit_status.map(|s| data.scrub_event_text(&s));
         d
     }
 

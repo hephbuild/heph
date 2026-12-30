@@ -1,8 +1,13 @@
 //! A plugin's hook: what it hears of a build, and its end.
 
 use super::*;
-use hcore::events::{BuildEvent, BuildEventKind};
+use hcore::events::{
+    BuildEvent, BuildEventKind, CacheDisablePhase, CacheHitKind, CacheOutcomeKind, ExitData,
+    FailureRecord, OutputGroupSummary, SelectionGap, SelectionGapExample, YieldingToData,
+};
+use hplugin::diagnostic::{Diagnostic, Hint, HintKind, SourceLoc};
 use hplugin::hook::Hook;
+use plugin_abi::convert::event::event_to_pb;
 
 /// The plugin's only hook, and the file it writes to. Nothing else of the plugin is kept.
 fn hook() -> (Arc<dyn Hook>, tempfile::TempDir, PathBuf) {
@@ -129,6 +134,277 @@ async fn a_hook_that_heard_nothing_is_closed_too() {
     hook.on_close();
     ends(&*hook).await;
     assert!(heard(&file).starts_with("closed\ndrained\n"));
+}
+
+/// The kinds of event that a hook can be told, by their names in the schema.
+fn kinds() -> Vec<&'static str> {
+    let schema = include_str!("../../../../proto/protocol/event.proto");
+    let kinds = schema.split_once("message BuildEvent {\n");
+    let kinds = kinds.and_then(|(_, event)| event.split_once("  oneof kind {\n"));
+    let kinds = kinds.and_then(|(_, kinds)| kinds.split_once("  }\n"));
+    let (kinds, _) = kinds.expect("the kinds of an event");
+    let name = |line: &'static str| Some(line.split_once(" = ")?.0.split_once(' ')?.1);
+    kinds.lines().filter_map(|line| name(line.trim())).collect()
+}
+
+/// heph's events of this kind, with `text` wherever words can stand. An address, a name out of the
+/// user's configuration and a path of heph's own are none: a hook looks things up by them.
+#[expect(clippy::panic, reason = "a new kind has to fail the test")]
+fn events_of(kind: &str, text: &str) -> Vec<BuildEventKind> {
+    use BuildEventKind as E;
+    let (addr, scratch) = ("//a:b".to_owned(), "//a:scratch".to_owned());
+    let typed = parse_addr(&addr).expect("an address");
+    let text = || text.to_owned();
+    let failure = || {
+        let location = SourceLoc::file_only(text()).expect("a location");
+        let diagnostic = Diagnostic::new(Stage::Run, text())
+            .with_location(location)
+            .with_snippet(text())
+            .with_hint(Hint::new(HintKind::Other, text()))
+            .with_plugin(text());
+        Some(Box::new(FailureRecord {
+            causes: vec![text(), text()],
+            exit: Some(ExitData {
+                code: Some(3),
+                signal: None,
+                status: text(),
+            }),
+            ..FailureRecord::new(diagnostic)
+        }))
+    };
+    let ends = |failure, upstream_file, exit_status| E::ResultEnd {
+        addr: typed.clone(),
+        error: Some(text()),
+        upstream_of: None,
+        upstream_file,
+        path: Vec::new(),
+        exit_status,
+        exit_code: None,
+        log_tail: None,
+        timed_out: None,
+        cancelled: false,
+        duplicate: false,
+        left_behind: None,
+        failure,
+    };
+    vec![match kind {
+        "build_config" => E::RequestConfig {
+            max_workers: 1,
+            fail_fast: true,
+            scratch_disabled: false,
+            resources: [("cpu".to_owned(), Some(1))].into(),
+            units: Default::default(),
+        },
+        "targets_matched" => E::Matched {
+            addrs: vec![addr],
+            complete: true,
+        },
+        "selection_incomplete" => E::SelectionIncomplete {
+            skipped: 1,
+            groups: vec![SelectionGap {
+                stage: String::new(),
+                provider: "buildfile".to_owned(),
+                count: 1,
+                examples: vec![SelectionGapExample {
+                    scope: text(),
+                    cause: text(),
+                }],
+            }],
+        },
+        "families_skipped" => E::FamiliesSkipped { count: 1 },
+        "target_start" => E::ResultStart { addr },
+        "target_end" => {
+            let mut stopped = ends(None, Some(text()), None);
+            if let E::ResultEnd { cancelled, .. } = &mut stopped {
+                *cancelled = true;
+            }
+            return vec![
+                ends(failure(), None, None),
+                // From a heph, or for a failure, that has no record.
+                ends(None, None, Some(text())),
+                ends(None, Some(text()), None),
+                stopped,
+            ];
+        }
+        "target_outputs" => E::ResultOutputs {
+            addr,
+            groups: vec![OutputGroupSummary {
+                group: "out".to_owned(),
+                size: Some(1),
+                hash: None,
+                artifacts: 0,
+            }],
+        },
+        "file_failed" => E::FileFailed {
+            file: text(),
+            entry: typed,
+            error: text(),
+            path: Vec::new(),
+            failure: failure(),
+        },
+        "execute_start" => E::ExecuteStart {
+            addr,
+            driver: "bash".to_owned(),
+            cache: true,
+            declared: None,
+            reserved: Some([("cpu".to_owned(), 1)].into()),
+            queued_ms: None,
+            admitted: None,
+            output_groups: Vec::new(),
+            log_not_streamed: false,
+        },
+        "execute_end" => E::ExecuteEnd {
+            addr,
+            error: Some(text()),
+        },
+        "cache_lookup" => E::RemoteCacheHit {
+            addr,
+            cache: Some("shared".to_owned()),
+        },
+        "cache_outcome" => E::CacheOutcome {
+            addr,
+            outcome: CacheOutcomeKind::Miss,
+            reason: Some(text()),
+            stale_host_path: Some(text()),
+        },
+        "cache_hit_rebuilt" => E::CacheHitRebuilt {
+            addr,
+            was: CacheHitKind::Local,
+        },
+        "local_cache_write_start" => E::LocalCacheWriteStart { addr },
+        "local_cache_write_end" => E::LocalCacheWriteEnd {
+            addr,
+            error: Some(text()),
+        },
+        "remote_cache_read_start" => E::RemoteCacheReadStart { addr },
+        "remote_cache_read_end" => E::RemoteCacheReadEnd {
+            addr,
+            error: Some(text()),
+        },
+        "remote_cache_write_start" => E::RemoteCacheWriteStart { addr },
+        "remote_cache_write_end" => E::RemoteCacheWriteEnd {
+            addr,
+            error: Some(text()),
+        },
+        "remote_cache_disabled" => E::RemoteCacheDisabled {
+            cache: "shared".to_owned(),
+            credential: addr,
+            phase: CacheDisablePhase::Refresh,
+            reason: text(),
+            remedy: vec!["login".to_owned(), text()],
+        },
+        "cache_credential_wait_start" => E::RemoteCacheCredentialWaitStart {
+            addr,
+            credential: scratch,
+        },
+        "cache_credential_wait_end" => E::RemoteCacheCredentialWaitEnd {
+            addr,
+            credential: scratch,
+            outcome: Default::default(),
+        },
+        "result_lock_wait_start" => E::ResultLockWaitStart {
+            addr,
+            holder_pid: None,
+            in_use_by_readers: false,
+        },
+        "result_lock_wait_end" => E::ResultLockWaitEnd { addr },
+        "admission_wait_start" => E::AdmissionWaitStart {
+            addr,
+            pool: "cpu".to_owned(),
+            need: 1,
+            free: 0,
+            ahead: 0,
+            removals_pending: None,
+            yielding_to: Some(YieldingToData {
+                pool: "cpu".to_owned(),
+                need: 1,
+            }),
+        },
+        "admission_wait_end" => E::AdmissionWaitEnd { addr },
+        "pool_usage" => E::PoolUsage {
+            pool: "cpu".to_owned(),
+            held: 1,
+            capacity: 1,
+            waiting: 0,
+            removals_pending: 0,
+        },
+        "scratch_lock_wait_start" => E::ScratchLockWaitStart {
+            addr,
+            scratch,
+            access: text(),
+            holder_pid: None,
+        },
+        "scratch_lock_wait_end" => E::ScratchLockWaitEnd { addr, scratch },
+        "scratch_prepare_start" => E::ScratchPrepareStart { addr, scratch },
+        "scratch_prepare_end" => E::ScratchPrepareEnd {
+            addr,
+            scratch,
+            outcome: text(),
+            bytes: 0,
+            path_mismatch: false,
+            error: Some(text()),
+        },
+        new => panic!("{new:?} is a new kind of event: say here where words can stand in it"),
+    }]
+}
+
+/// Whoever wrote the text, and whether or not the engine has blanked it before. For every kind of the
+/// schema, and all of its texts at once: what a hook hears of them is what it would hear had
+/// `[redacted]` been there from the start, so nothing else is changed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hook_hears_a_secret_in_no_event() {
+    const SECRET: &str = "hooks-secret-0123456789";
+    logs::add_log_redaction("hooks", [SECRET]);
+    let (hook, _home, file) = hook();
+    let (mut told, mut arms) = (Vec::new(), std::collections::HashSet::new());
+    for kind in kinds() {
+        let secret = events_of(kind, &format!("a/{SECRET}/b"));
+        let blanked = events_of(kind, "a/[redacted]/b");
+        for (secret, blanked) in secret.into_iter().zip(blanked) {
+            for kind in [secret, blanked] {
+                let event = BuildEvent { kind, ..event("") };
+                let sent = event_to_pb(&event).and_then(|sent| sent.kind);
+                arms.insert(std::mem::discriminant(&sent.expect("it is sent")));
+                hook.on_event(&event);
+            }
+            told.push(kind);
+        }
+    }
+    assert_eq!(arms.len(), kinds().len(), "a case is not of its kind");
+    ends(&*hook).await;
+
+    let heard = heard(&file);
+    let heard: Vec<_> = heard.lines().take(told.len() * 2).collect();
+    let (pairs, []) = heard.as_chunks::<2>() else {
+        panic!("{} events", heard.len());
+    };
+    assert_eq!(pairs.len(), told.len());
+    let mut texts = Vec::new();
+    let mut leaks = Vec::new();
+    for (kind, [secret, blanked]) in told.iter().zip(pairs) {
+        if blanked.contains("[redacted]") {
+            texts.push(*kind);
+        }
+        if secret.contains(SECRET) {
+            leaks.push(*kind);
+        } else {
+            assert_eq!(secret, blanked, "{kind}");
+        }
+    }
+    assert!(leaks.is_empty(), "the secret is in {leaks:?}");
+    // Else a case above has lost its texts.
+    let end = "target_end";
+    let some = [
+        "selection_incomplete",
+        end,
+        end,
+        end,
+        end,
+        "file_failed",
+        "cache_outcome",
+        "remote_cache_disabled",
+    ];
+    assert_eq!(texts, some);
 }
 
 /// As when an engine goes and nobody waits for its hooks.

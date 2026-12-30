@@ -121,6 +121,29 @@ async fn a_cache_asks_for_its_material_each_time() {
     assert_eq!(kept, 1, "nobody holds heph's side of a closed cache");
 }
 
+/// heph's error is that of a credential source, which is another plugin's. This reply has an error of
+/// its own, beside those that a call fails with. The backend still learns what to do about it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_backend_does_not_hear_a_secret_in_the_error_of_its_material() {
+    const HELD: &str = "material-secret-0123456789";
+    struct Lapsed;
+    #[async_trait::async_trait]
+    impl BackendContext for Lapsed {
+        async fn material(&self) -> anyhow::Result<Material> {
+            let why = anyhow::anyhow!("{HELD} has expired");
+            Err(BackendFailure::skip(why))
+        }
+    }
+    logs::add_log_redaction("caches", [HELD]);
+    let opened = backend().open(Arc::new(Lapsed), asks(&[])).await;
+    let cache = opened.expect("a cache").backend;
+    let why = cache.read_small("material").await.expect_err("it lapsed");
+    assert_eq!(BackendFailure::kind_of(&why), FailureKind::Skip, "{why:?}");
+    let why = format!("{why:#}");
+    assert!(!why.contains(HELD), "{why}");
+    assert!(why.contains("[redacted] has expired"), "{why}");
+}
+
 /// Closing a cache ends the plugin's way to its credential, whatever the plugin has kept of it, and also
 /// where somebody in heph still holds heph's side: the test does, all the while.
 #[tokio::test(flavor = "multi_thread")]

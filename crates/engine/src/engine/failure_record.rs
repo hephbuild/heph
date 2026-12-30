@@ -39,11 +39,17 @@ use std::sync::{Arc, OnceLock};
 /// knows for sure is a secret is scrubbed (U20). Request-scoped (it lives on the `RequestState`), never on a def, so
 /// nothing about it reaches a hash.
 ///
+/// Each is scrubbed in every form an error or an event can have it in
+/// ([`encoded_forms`](hplugin_runtime::logs::encoded_forms)).
+///
 /// Its `Debug` says how many values it holds, never what they are.
 #[derive(Clone, Default)]
 pub struct Scrub {
     values: Vec<String>,
-    /// The scrubber over `values`, built on first use and dropped by every
+    /// What the process's own table scrubs ([`Self::extend_live`]): its
+    /// values and their forms, so none is encoded once more.
+    live: Vec<String>,
+    /// The scrubber over all of them, built on first use and dropped by every
     /// change (FQ-15), so a `Scrub` used more than once builds it once: the
     /// request's union, which every failure event's text is scrubbed with
     /// ([`RequestStateData::scrub_event_text`](crate::engine::request_state::RequestStateData::scrub_event_text)).
@@ -56,7 +62,7 @@ impl Scrub {
     pub fn new(values: impl IntoIterator<Item = String>) -> Self {
         Self {
             values: values.into_iter().collect(),
-            needles: OnceLock::new(),
+            ..Self::default()
         }
     }
 
@@ -87,10 +93,23 @@ impl Scrub {
 
     /// Also scrub what `other` scrubs.
     pub fn extend_from(&mut self, other: &Self) {
+        self.live.extend(other.live.iter().cloned());
         self.extend(other.values.iter().cloned());
     }
 
-    /// The values scrubbed.
+    /// Also scrub what `live`, the process's own table of secrets
+    /// ([`live_needles`](hplugin_runtime::logs::live_needles)), scrubs. In one
+    /// scrubber with the rest, so a value that begins like a longer one of
+    /// the other set leaves no half of it behind.
+    pub(crate) fn extend_live(&mut self, live: Option<&Needles>) {
+        let values = live.into_iter().flat_map(Needles::values);
+        let values = values.map(|v| String::from_utf8_lossy(v).into_owned());
+        self.live.extend(values);
+        self.needles = OnceLock::new();
+    }
+
+    /// The values scrubbed, without their encoded forms and without
+    /// [`Self::extend_live`]'s: what a run's log is searched for.
     pub(crate) fn values(&self) -> impl Iterator<Item = &str> {
         self.values.iter().map(String::as_str)
     }
@@ -98,15 +117,19 @@ impl Scrub {
     /// Whether there is nothing to scrub.
     #[cfg(test)]
     pub fn is_empty(&self) -> bool {
-        self.values.is_empty()
+        self.values.is_empty() && self.live.is_empty()
     }
 
-    /// The scrubber over these values; `None` when none is long enough to be
-    /// scrubbed ([`REDACT_MIN_LEN`](hplugin::driver::REDACT_MIN_LEN)).
+    /// The scrubber over these values and their encoded forms; `None` when
+    /// none is long enough to be scrubbed
+    /// ([`REDACT_MIN_LEN`](hplugin::driver::REDACT_MIN_LEN)).
     fn needles(&self) -> Option<Arc<Needles>> {
-        self.needles
-            .get_or_init(|| Needles::new(&self.values))
-            .clone()
+        let build = || {
+            let forms = |v: &String| hplugin_runtime::logs::encoded_forms(v);
+            let encoded: Vec<String> = self.values.iter().flat_map(forms).collect();
+            Needles::new(self.values.iter().chain(&self.live).chain(&encoded))
+        };
+        self.needles.get_or_init(build).clone()
     }
 
     /// `s` with every value replaced; `s` itself when there is nothing to
@@ -130,6 +153,15 @@ fn scrub_text<'s>(needles: Option<&Arc<Needles>>, s: &'s str) -> Cow<'s, str> {
         return Cow::Borrowed(s);
     };
     Cow::Owned(redact_str(needles, s))
+}
+
+/// `s` scrubbed of the credential material this process holds
+/// ([`live_needles`](hplugin_runtime::logs::live_needles)), where there is no
+/// request, whose own values
+/// [`known_scrub`](crate::engine::request_state::RequestStateData::known_scrub)
+/// has too.
+pub(crate) fn scrub_live(s: &str) -> Cow<'_, str> {
+    scrub_text(hplugin_runtime::logs::live_needles().as_ref(), s)
 }
 
 /// What a `warn` or louder log line on a target's failure path prints for
@@ -2389,6 +2421,21 @@ mod tests {
             s.apply("another-secret hunter2-hunter2"),
             "[redacted] [redacted]"
         );
+    }
+
+    /// The process's table has its forms already. Encoded once more, each of
+    /// its values would be searched for dozens of times.
+    #[test]
+    fn the_live_table_is_not_encoded_again() {
+        let live = Needles::new(["hunter2/hunter2", "hunter2%2Fhunter2"]).expect("needles");
+        let mut s = Scrub::default();
+        s.extend_live(Some(&live));
+        assert_eq!(s.needles().expect("needles").len(), live.len());
+        assert_eq!(s.values().count(), 0);
+        let mut both = Scrub::new(["another-secret".to_owned()]);
+        both.extend_from(&s);
+        let text = "another-secret hunter2%2Fhunter2";
+        assert_eq!(both.apply(text), "[redacted] [redacted]");
     }
 
     /// FQ round 2: a scrub with nothing to scrub hands the text back uncopied.
