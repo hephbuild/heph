@@ -983,7 +983,7 @@ impl Engine {
             .wants_remote_scratch(rs, addr, &target.inputs, false)
             .await;
         self.bootstrap_cache_credentials(rs, addr, remote_scratch)
-            .await;
+            .await?;
         // Acquired before the sandbox exists, as a build's are; presented
         // inside it by `run_in_sandbox`. An invocation takes no admission (no
         // cpu, no `sandbox` slot), so nothing waits between acquiring and

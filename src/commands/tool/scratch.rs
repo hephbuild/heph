@@ -755,12 +755,16 @@ async fn head_body(
 ) -> anyhow::Result<()> {
     let rs = request_state(&engine, &ctx);
     if out.enabled() {
-        let trace = head_trace(&engine, rs.clone(), &addr, fail_fast, warn_skip).await?;
+        let trace = head_trace(&engine, rs.clone(), &addr, fail_fast, warn_skip).await;
+        let trace = match trace {
+            Ok(trace) => trace,
+            Err(e) => return report_once(&ctx, &rs, Err(e)).await,
+        };
         let cancelled = || rs.ctoken().is_cancelled();
         return out.record(&trace.view(), &cancelled);
     }
     let text = BufferedStdout::new(&ctx);
-    let res = head_trace(&engine, rs, &addr, fail_fast, |a, err| {
+    let res = head_trace(&engine, rs.clone(), &addr, fail_fast, |a, err| {
         text.println(skip_line(a, err))
     })
     .await
@@ -770,7 +774,23 @@ async fn head_body(
         }
     });
     text.close().await;
-    res
+    report_once(&ctx, &rs, res).await
+}
+
+/// `res`, whose failed target (a tool of a cache's credential) is reported as
+/// `heph run` reports one: not again when it was printed as it failed.
+async fn report_once(
+    ctx: &AppContext,
+    rs: &Arc<RequestState>,
+    res: anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    let failed_target = res
+        .as_ref()
+        .is_err_and(|e| hcore::hmemoizer::find::<crate::engine::error::TargetFailure>(e).is_some());
+    if !failed_target {
+        return res;
+    }
+    crate::commands::errors::finalize(ctx, rs, res, None, |()| Ok(())).await
 }
 
 async fn head_trace(
@@ -1051,9 +1071,18 @@ async fn push(
                 .enabled()
                 .then(|| out.printer().start_list())
                 .transpose()?;
-            let res = push_selected(&engine, rs, &selected, force, &producer, &text, list).await;
+            let res = push_selected(
+                &engine,
+                rs.clone(),
+                &selected,
+                force,
+                &producer,
+                &text,
+                list,
+            )
+            .await;
             text.close().await;
-            res
+            report_once(&ctx, &rs, res).await
         },
     )
     .await
@@ -1072,6 +1101,9 @@ async fn push_selected<W: std::io::Write>(
 ) -> anyhow::Result<()> {
     let scope = engine.scratch_scope().to_string();
     let mut failed = 0usize;
+    // The target a cache's credential needs and that failed: the command's
+    // error, so its report has the target's log. A row has only its message.
+    let mut broken = None;
     for slot in selected {
         let name = slot
             .meta
@@ -1118,10 +1150,18 @@ async fn push_selected<W: std::io::Write>(
             }
             None => text.println(pushed.line(name)),
         }
+        if let Pushed::Failed(err) = pushed
+            && hcore::hmemoizer::find::<crate::engine::error::TargetFailure>(&err).is_some()
+        {
+            broken.get_or_insert(err);
+        }
     }
     if let Some(list) = list {
         // Whole even when a publish failed: every row is in it.
         list.finish(&|| rs.ctoken().is_cancelled())?;
+    }
+    if let Some(err) = broken {
+        return Err(err);
     }
     if failed > 0 {
         anyhow::bail!("{failed} scratch cache(s) failed to publish");
@@ -1212,10 +1252,17 @@ async fn pull(
                 .enabled()
                 .then(|| out.printer().start_list())
                 .transpose()?;
-            let res =
-                pull_selected(&engine, rs, addr.as_deref(), global.fail_fast, &text, list).await;
+            let res = pull_selected(
+                &engine,
+                rs.clone(),
+                addr.as_deref(),
+                global.fail_fast,
+                &text,
+                list,
+            )
+            .await;
             text.close().await;
-            res
+            report_once(&ctx, &rs, res).await
         },
     )
     .await
@@ -2110,6 +2157,16 @@ mod tests {
     /// whose credential's one source runs `script` after appending a line to
     /// the returned file. Nothing in these tests reaches the cache itself.
     fn credentialed_engine(root: &Path, script: &str) -> anyhow::Result<(Arc<Engine>, PathBuf)> {
+        credentialed_engine_with(root, script, None)
+    }
+
+    /// [`credentialed_engine`], whose source has the tool `//tools:cli`, built
+    /// by the script `tool`, when there is one.
+    fn credentialed_engine_with(
+        root: &Path,
+        script: &str,
+        tool: Option<&str>,
+    ) -> anyhow::Result<(Arc<Engine>, PathBuf)> {
         use hcore::htvalue::Value;
         let s = |v: &str| Value::String(v.to_string());
         let ran = root.join("cred-ran");
@@ -2142,6 +2199,10 @@ mod tests {
                     "fields".to_string(),
                     Value::Map([("token".to_string(), s("token"))].into()),
                 ),
+                (
+                    "tools".to_string(),
+                    Value::List(tool.iter().map(|_| s("//tools:cli")).collect()),
+                ),
             ]
             .into(),
         );
@@ -2169,7 +2230,16 @@ mod tests {
                 .into(),
                 ..Default::default()
             },
+            hbuiltins::pluginstatictarget::Target {
+                addr: "//tools:cli".to_string(),
+                driver: "bash".to_string(),
+                run: tool.map(str::to_string),
+                ..Default::default()
+            },
         ])?;
+        engine.register_managed_driver(|_| {
+            Box::new(hplugin_exec::pluginexec::Driver::new_bash().with_host_path())
+        })?;
         engine.register_provider(move |_| Box::new(provider))?;
         Ok((Arc::new(engine), ran))
     }
@@ -2263,6 +2333,57 @@ mod tests {
             );
         }
         assert_eq!(runs(&ran), 1, "one fetch for both");
+        Ok(())
+    }
+
+    /// What the command prints for `err`, a tool of the credential that failed
+    /// to build: the tool, why it was built, and its log.
+    fn assert_shows_the_broken_tool(err: &anyhow::Error) {
+        let shown = crate::commands::errors::render_error_to_string(err, false)
+            .expect("the error has a box");
+        for part in [
+            "✗ //tools:cli · exit status 1",
+            "built for //auth:cache, the credential of the remote cache `shared`",
+            "│ no compiler",
+        ] {
+            assert!(shown.contains(part), "{part}: {shown}");
+        }
+    }
+
+    /// A tool of the credential that fails to build is the push's error, with
+    /// its log; every selected cache still has its row.
+    #[tokio::test]
+    async fn push_fails_with_the_broken_tool_of_a_credential() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let (engine, ran) =
+            credentialed_engine_with(root.path(), "true", Some("echo 'no compiler' >&2; exit 1"))?;
+        let selected = vec![slot("//cache:go", true), slot("//cache:rust", true)];
+        let (res, printed) = push_json(&engine, selected, |_| async {}).await?;
+        assert_shows_the_broken_tool(&res.expect_err("nothing was published"));
+        let rows: serde_json::Value = serde_json::from_str(&printed)?;
+        assert_eq!(rows.as_array().map(Vec::len), Some(2), "{rows}");
+        assert_eq!(rows[1]["outcome"], "failed");
+        assert_eq!(runs(&ran), 0, "the command never ran");
+        Ok(())
+    }
+
+    /// [`push_fails_with_the_broken_tool_of_a_credential`], for `pull`.
+    #[tokio::test]
+    async fn pull_fails_with_the_broken_tool_of_a_credential() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let (engine, ran) =
+            credentialed_engine_with(root.path(), "true", Some("echo 'no compiler' >&2; exit 1"))?;
+        let res = bounded(move |ctx| async move {
+            let rs = request_state(&engine, &ctx);
+            let text = BufferedStdout::new(&ctx);
+            let list = None::<output::ListWriter<'_, PullRow<'static>, Vec<u8>>>;
+            let res = pull_selected(&engine, rs, None, false, &text, list).await;
+            text.close().await;
+            res
+        })
+        .await;
+        assert_shows_the_broken_tool(&res.expect_err("nothing was fetched"));
+        assert_eq!(runs(&ran), 0, "the command never ran");
         Ok(())
     }
 

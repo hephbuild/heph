@@ -8,9 +8,11 @@
 //! tools build. A fully local run never gets there and acquires nothing.
 //!
 //! The fetch resolves tools, runs the source, then checks the material's kind
-//! against the cache's scheme (I14) and enables the cache. Any failure,
-//! mismatch included, disables only this cache for the run and the build goes
-//! on (I12). A cancelled fetch leaves the cache as it found it (D30).
+//! against the cache's scheme (I14) and enables the cache. A failure of the
+//! credential itself, mismatch included, disables only this cache for the run
+//! and the build goes on (I12). A target the fetch builds and that fails is a
+//! failed target: whatever needed the cache fails with it, and no cache is
+//! turned off. A cancelled fetch leaves the cache as it found it (D30).
 //!
 //! The kinds a cache's material must be are its backend's declaration
 //! (`BackendDecl::accepts`); the check against them is
@@ -21,7 +23,7 @@ use crate::engine::credential::{Acquired, Chain, CredentialCell, Material};
 use crate::engine::credential_refresh::Clock;
 use crate::engine::credential_store::{CredentialStore, store_stamp};
 use crate::engine::driver::targetdef::InputOrigin;
-use crate::engine::error::CycleError;
+use crate::engine::error::{Culprit, CycleError, UpstreamFailed};
 use crate::engine::live_credential::{Held, Refresher, Remembered, SharedRefresh, refresh_shared};
 use crate::engine::remote_cache_credential::{
     Accepts, KindMismatch, UnregisteredCacheKind, fit_kind,
@@ -29,6 +31,7 @@ use crate::engine::remote_cache_credential::{
 use crate::engine::request_state::{Needed, RequestState};
 use anyhow::Context as _;
 use hbuiltins::plugincredential::{DRIVER_NAME, parse_declaration};
+use hcore::diagnostic::{Hint, HintKind};
 pub use hcore::events::CacheDisablePhase;
 use hcore::events::{BuildEventKind, CacheSkipCause, CredentialWaitOutcome};
 use hcore::hasync::StdCancellationToken;
@@ -1329,8 +1332,11 @@ async fn wait_for_walk_unless_needed(
 
 /// How a first fetch ended when it settled no cache: it left each as it
 /// found it (D30).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum PutBack {
+    /// A target it builds failed, `root` or what `root` needs: a failed
+    /// target like any other, not a failed sign-in.
+    TargetFailed { root: Culprit },
     /// It reached a target that waits on it: a [`CycleError`].
     Cycle,
     /// It was cancelled, or its work dropped. The request may live on: what
@@ -1340,10 +1346,13 @@ enum PutBack {
 
 impl std::fmt::Display for PutBack {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::Cycle => "the cache credential's fetch reached its requester",
-            Self::Abandoned => "the cache credential's fetch was abandoned",
-        })
+        match self {
+            Self::TargetFailed { root } => {
+                write!(f, "a target the cache credential needs failed: {root}")
+            }
+            Self::Cycle => f.write_str("the cache credential's fetch reached its requester"),
+            Self::Abandoned => f.write_str("the cache credential's fetch was abandoned"),
+        }
     }
 }
 
@@ -1447,19 +1456,22 @@ impl Engine {
     /// A skip there is for the lookup only: the target's upload asks again
     /// ([`Self::bootstrap_cache_credentials_for_upload`]).
     ///
-    /// Never fails the target (I12): a failed fetch disables the cache with a
-    /// warning naming the sign-in command, and is remembered: no later lookup
-    /// in this root request fetches again, nor one in a later request until
-    /// the material store changed (D37).
+    /// A credential that cannot be acquired never fails the target (I12): the
+    /// failed fetch disables the cache with a warning naming the sign-in
+    /// command, and is remembered: no later lookup in this root request
+    /// fetches again, nor one in a later request until the material store
+    /// changed (D37). A target the fetch builds and that fails is a failed
+    /// target: the error is `target`'s, as a failed dependency's would be.
     pub(crate) async fn bootstrap_cache_credentials(
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
         target: &Addr,
         remote: bool,
-    ) {
+    ) -> anyhow::Result<()> {
         if remote {
-            self.bootstrap_at(rs, target, Point::PreLock).await;
+            self.bootstrap_at(rs, target, Point::PreLock).await?;
         }
+        Ok(())
     }
 
     /// Before a target's upload, in its detached upload task: for a target
@@ -1485,18 +1497,92 @@ impl Engine {
     ///
     /// Counts no skip of its own: the lookup counted its own, and an upload
     /// that still finds the cache off counts one per operation it skips.
+    ///
+    /// Fails nothing: the target has run and its result stays in the local
+    /// cache. A target the fetch builds and that fails is one error in the
+    /// log ([`Self::report_unuploaded`]), and the upload skips the cache.
     pub(crate) async fn bootstrap_cache_credentials_for_upload(
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
         target: &Addr,
     ) {
-        self.bootstrap_at(rs, target, Point::Upload).await;
+        if let Err(e) = self.bootstrap_at(rs, target, Point::Upload).await {
+            tracing::debug!(target_addr = %target, error = %e, "cache credential not fetched for the upload");
+        }
     }
 
-    async fn bootstrap_at(self: &Arc<Self>, rs: &Arc<RequestState>, target: &Addr, point: Point) {
+    /// `root`, a target `credential` needs, failed when only an upload needed
+    /// the credential: say so once per request, and put its record where
+    /// `heph inspect failure` reads it.
+    fn report_unuploaded(&self, rs: &RequestState, credential: &Addr, root: &Culprit) {
+        // The command takes a target: for a source file, one it broke.
+        let Some((shows, claim)) = rs.say_fetch_failure(root) else {
+            return;
+        };
+        if let Some(claim) = claim {
+            crate::engine::result::write_claim_for(rs, claim);
+        }
+        tracing::error!(
+            cache = %self.caches_naming(&credential.format()).join(", "),
+            credential = %credential,
+            failed = %root,
+            "nothing is uploaded to this remote cache: a target its credential needs failed; \
+             `heph inspect failure {shows}` shows why"
+        );
+    }
+
+    /// The names of the caches that name `credential`.
+    fn caches_naming(&self, credential: &str) -> Vec<&str> {
+        self.remote_caches
+            .credential_cells()
+            .filter(|c| c.credential.format() == credential)
+            .map(|c| c.cache.as_str())
+            .collect()
+    }
+
+    /// What the report of a target that failed under `credential`'s fetch
+    /// adds: what needed it, and how to build without that.
+    pub(crate) fn cache_fetch_hints(&self, credential: &str) -> [Hint; 2] {
+        let caches = self.caches_naming(credential);
+        let named: Vec<String> = caches.iter().map(|c| format!("`{c}`")).collect();
+        let off: Vec<String> = caches
+            .iter()
+            .map(|c| format!("{c}: {{read: false, write: false}}"))
+            .collect();
+        let (cache, that) = match caches.as_slice() {
+            [_] => ("cache", "that cache"),
+            _ => ("caches", "those caches"),
+        };
+        [
+            Hint::new(
+                HintKind::Other,
+                format!(
+                    "built for {credential}, the credential of the remote {cache} {}",
+                    named.join(", ")
+                ),
+            ),
+            // The YAML is whole, to paste as it is.
+            Hint::new(
+                HintKind::Other,
+                format!(
+                    "to build without {that}, put `caches: {{{}}}` in nocache.hephconfig \
+                     and run with HEPH_PROFILES=nocache",
+                    off.join(", ")
+                ),
+            ),
+        ]
+    }
+
+    /// Fails only at [`Point::PreLock`], for a failed target the fetch needs.
+    async fn bootstrap_at(
+        self: &Arc<Self>,
+        rs: &Arc<RequestState>,
+        target: &Addr,
+        point: Point,
+    ) -> anyhow::Result<()> {
         let count = point == Point::PreLock;
         let mut done: Vec<&Addr> = Vec::new();
-        for cell in self.remote_caches.credential_cells() {
+        for cell in self.remote_caches.used_credential_cells() {
             let credential = &cell.credential;
             if done.contains(&credential) {
                 continue;
@@ -1618,6 +1704,14 @@ impl Engine {
                         continue;
                     }
                     let put_back = wait.on(self.fetch_once(rs, credential)).await;
+                    if let Some(PutBack::TargetFailed { root }) = put_back {
+                        wait.end(CredentialWaitOutcome::Answered);
+                        if point == Point::PreLock {
+                            return Err(UpstreamFailed { root }.into());
+                        }
+                        self.report_unuploaded(rs, credential, &root);
+                        continue;
+                    }
                     let cancelled = hcore::hasync::Cancellable::is_cancelled(rs.ctoken());
                     let (reason, cause) = match put_back {
                         // Skipped as a member of the closure set would be.
@@ -1660,6 +1754,7 @@ impl Engine {
                 }
             }
         }
+        Ok(())
     }
 
     /// Join the request's one first fetch of `credential`, until a lapse hands
@@ -1695,7 +1790,7 @@ impl Engine {
             .map(|e| {
                 tracing::debug!(credential = %credential, error = %e, "cache credential fetch settled nothing");
                 hcore::hmemoizer::find::<PutBack>(&e)
-                    .copied()
+                    .cloned()
                     .unwrap_or(PutBack::Abandoned)
             })
     }
@@ -1704,7 +1799,8 @@ impl Engine {
     /// that uses the caches itself instead of running a target (`heph tool
     /// scratch push`): no target's pre-lock point fetches for it. Returns the
     /// caches that stay off, and why; the caller decides whether that is an
-    /// error.
+    /// error. A target a credential needs and that fails is one: that
+    /// target's failure, recorded for the report.
     ///
     /// `rs` is the command's root request. No closure walk is needed first
     /// (D36): no target asks here, so there is none the fetch could come back
@@ -1729,6 +1825,10 @@ impl Engine {
                 let put_back = self.fetch_once(rs, &cell.credential).await;
                 if hcore::hasync::Cancellable::is_cancelled(rs.ctoken()) {
                     return Err(hplugin::error::CancelledError.into());
+                }
+                if let Some(PutBack::TargetFailed { root }) = put_back {
+                    let e = UpstreamFailed { root }.into();
+                    return Err(crate::engine::result::surface_top(true, rs, e));
                 }
                 fetched.insert(&cell.credential, put_back);
             }
@@ -1803,8 +1903,9 @@ impl Engine {
         }
         // Under the fetch's scope (D30): the tools it builds report as the
         // fetch's work, on the requester's stream and cancel token.
+        let fetch = rs.for_cache_fetch(credential);
         let fetched = self
-            .acquire_credential(&rs.for_cache_fetch(credential), credential, &Chain::root())
+            .acquire_credential(&fetch, credential, &Chain::root())
             .await;
         // What a lapse re-runs, installed with the material (D29), in the
         // credential's own cell: the one a run or helper holding the
@@ -1839,6 +1940,11 @@ impl Engine {
             if hcore::hmemoizer::find::<CycleError>(e).is_some() {
                 tracing::debug!(credential = %credential, error = %e, "cache credential fetch reached its requester");
                 return Err(PutBack::Cycle);
+            }
+            // A target the fetch builds failed: the user's broken target, not
+            // a sign-in to make again, so no cache is turned off for it.
+            if let Some(root) = crate::engine::result::failed_target(&fetch, credential, e) {
+                return Err(PutBack::TargetFailed { root });
             }
         }
         for claim in claims {
@@ -2657,7 +2763,7 @@ mod tests {
         let mut lookup = std::pin::pin!(engine.bootstrap_cache_credentials(&rs, &app, true));
         assert!(futures::poll!(lookup.as_mut()).is_pending());
         closures.abandon(&cred);
-        lookup.await;
+        lookup.await.expect("a skip fails nothing");
         assert_eq!(
             told(&mut rx),
             "end Released, skip closure_pending Some(Abandoned)"
@@ -2699,10 +2805,10 @@ mod tests {
             let mut lookup = std::pin::pin!(engine.bootstrap_cache_credentials(&rs, &app, true));
             assert!(futures::poll!(lookup.as_mut()).is_pending());
             settle.send(()).expect("the fetch waits");
-            lookup.await;
+            lookup.await.expect("a skip fails nothing");
             assert_eq!(told(&mut rx), want);
             let cell = engine.remote_caches.credential_cells().next();
-            assert_eq!(cell.expect("a cell").skip_count(counted), 1, "{put_back}");
+            assert_eq!(cell.expect("a cell").skip_count(counted), 1, "{want}");
         }
     }
 

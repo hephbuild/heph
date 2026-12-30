@@ -3027,7 +3027,10 @@ fn classify_failure_fresh(
             let marker = StoppedAt { addr: of.clone() };
             return (anyhow::Error::new(CancelledError).context(marker), false);
         }
-        FailureFate::Upstream(root) => return (UpstreamFailed { root }.into(), false),
+        FailureFate::Upstream(root) => {
+            promote_fetch_failure(rs, &root);
+            return (UpstreamFailed { root }.into(), false);
+        }
         FailureFate::Shell(shell) => return (anyhow::Error::new(shell.clone()), false),
         FailureFate::Each {
             members, culprit, ..
@@ -3473,8 +3476,12 @@ fn record_culprit_ref(
     // it (an input whose def failed, a declarer reached through a group or a
     // transitive dep, a source file): the claim's winner announces it, so
     // every live view sees the failure once. This target's own failure is
-    // announced by its caller (its scope's end, or `fail_unscoped`).
-    let announce = (unclaimed && !matches!(&culprit, Culprit::Target(c) if c == addr)).then(|| {
+    // announced by its caller (its scope's end, or `fail_unscoped`), except
+    // under a cache credential's fetch: that end is the fetch's, and the run
+    // announces the failure when a target of its own fails for it.
+    let fetch = rs.fetch_scope();
+    let own = matches!(&culprit, Culprit::Target(c) if c == addr);
+    let announce = (unclaimed && (fetch.is_some() || !own)).then(|| {
         (
             crate::engine::event::ErrorDetail::for_event(e, &rs.data),
             path.clone(),
@@ -3483,7 +3490,18 @@ fn record_culprit_ref(
     });
     // Compacted once, here, for the claim's winner only: the one choke point
     // where a failure is scrubbed and bounded (D7b, I7).
-    let record = unclaimed.then(|| Arc::new(culprit_record(rs, addr, e, &culprit, &entry, &path)));
+    let record = unclaimed.then(|| {
+        let mut record = culprit_record(rs, addr, e, &culprit, &entry, &path);
+        if let Some(fetch) = &fetch
+            && let Some(engine) = rs.data.engine.upgrade()
+        {
+            record
+                .diagnostic
+                .hints
+                .extend(engine.cache_fetch_hints(&fetch.credential));
+        }
+        Arc::new(record)
+    });
     let claim = record
         .as_ref()
         .filter(|r| !r.surface_top && !material)
@@ -3510,25 +3528,35 @@ fn record_culprit_ref(
     if let Some(record) = record {
         failure = failure.with_record(record);
     }
-    let fresh = rs.record_failure(
-        culprit.clone(),
-        Arc::new(
-            failure
-                .with_path(path)
-                .with_file(match &culprit {
-                    Culprit::File(file) => Some(Arc::clone(file)),
-                    Culprit::Target(_) => None,
-                })
-                .with_log(log)
-                .with_outputs(outputs)
-                .with_fixes(fixes)
-                .with_sandbox(sandbox)
-                .with_streamed(streamed)
-                .with_wrote_nothing(wrote_nothing)
-                .with_revision_changed(revision_changed(e))
-                .with_refusal(crate::engine::params::kept_refusal(e)),
-        ),
+    let failure = Arc::new(
+        failure
+            .with_path(path)
+            .with_file(match &culprit {
+                Culprit::File(file) => Some(Arc::clone(file)),
+                Culprit::Target(_) => None,
+            })
+            .with_log(log)
+            .with_outputs(outputs)
+            .with_fixes(fixes)
+            .with_sandbox(sandbox)
+            .with_streamed(streamed)
+            .with_wrote_nothing(wrote_nothing)
+            .with_revision_changed(revision_changed(e))
+            .with_refusal(crate::engine::params::kept_refusal(e)),
     );
+    if fetch.is_some() {
+        if let Some((detail, _, _)) = announce {
+            let kept = crate::engine::request_state::FetchFailure {
+                failure,
+                claim,
+                detail,
+                said: false,
+            };
+            rs.keep_fetch_failure(culprit.clone(), kept);
+        }
+        return (UpstreamFailed { root: culprit }.into(), false);
+    }
+    let fresh = rs.record_failure(culprit.clone(), failure);
     if fresh && let Some(claim) = claim {
         write_claim_for(rs, claim);
     }
@@ -3536,6 +3564,44 @@ fn record_culprit_ref(
         announce_culprit(rs, &culprit, &entry, detail, &path);
     }
     (UpstreamFailed { root: culprit }.into(), fresh)
+}
+
+/// The target whose own failure is why `credential` could not be fetched
+/// under `rs`, a remote cache credential's fetch: a tool, or what a tool
+/// needs, already kept by its own scope, or the target that produces the
+/// credential, kept here. `None` when the credential itself failed (its
+/// command, its session).
+pub(crate) fn failed_target(
+    rs: &RequestState,
+    credential: &Addr,
+    e: &anyhow::Error,
+) -> Option<Culprit> {
+    use hcore::hmemoizer::find;
+    if let Some(uf) = find::<UpstreamFailed>(e) {
+        return Some(uf.root.clone());
+    }
+    if let Some(tf) = find::<TargetFailure>(e) {
+        return Some(tf.culprit());
+    }
+    find::<crate::engine::credential::ProducerRunFailed>(e)?;
+    let (culprit, entry) = blame(credential, e);
+    record_culprit_ref(rs, credential, e, culprit.clone(), entry);
+    Some(culprit)
+}
+
+/// A target of the run fails for `root`: when `root` failed under a remote
+/// cache credential's fetch, its failure becomes the run's own here, once,
+/// however many targets fail for it. Nothing for any other root, whose
+/// failure is recorded already, nor under the fetch itself.
+fn promote_fetch_failure(rs: &RequestState, root: &Culprit) {
+    let Some(kept) = rs.take_fetch_failure(root) else {
+        return;
+    };
+    if let Some(claim) = kept.claim {
+        write_claim_for(rs, claim);
+    }
+    let failure = &kept.failure;
+    announce_culprit(rs, root, &failure.addr, kept.detail, &failure.path);
 }
 
 /// Whether to ask if `heph log` can read the recorded culprit `addr`'s log,
@@ -3568,7 +3634,7 @@ fn revision_changed(e: &anyhow::Error) -> Option<RevisionChangedError> {
 /// that request wrote it.
 ///
 /// [`failure_slot::write_claim`]: crate::engine::failure_slot::write_claim
-fn write_claim_for(rs: &RequestState, claim: crate::engine::failure_slot::ClaimWrite) {
+pub(crate) fn write_claim_for(rs: &RequestState, claim: crate::engine::failure_slot::ClaimWrite) {
     let Some(engine) = rs.data.engine.upgrade() else {
         return;
     };
@@ -4386,6 +4452,10 @@ pub(crate) fn surface_top(is_top: bool, rs: &RequestState, e: anyhow::Error) -> 
         || downcast_chain_ref::<MultiError>(&e).is_some();
     if !is_marker {
         return e;
+    }
+    // A requested target that failed first under a cache credential's fetch.
+    if let Some(uf) = downcast_chain_ref::<UpstreamFailed>(&e) {
+        promote_fetch_failure(rs, &uf.root);
     }
     // Prefer the rich failure for the marker's named root.
     if let Some(tf) =
@@ -6206,7 +6276,7 @@ impl Engine {
         if rs.unrealized(opts.realize) {
             self.realize(rs, opts.realize).await?;
         }
-        self.bootstrap_for_build(rs, def, opts.no_scratch).await;
+        self.bootstrap_for_build(rs, def, opts.no_scratch).await?;
         self.refuse_build_cycle(rs, addr).await?;
         let gateway = self.lock_for_build(rs, addr).await?;
 
@@ -6297,21 +6367,22 @@ impl Engine {
 
     /// The first fetch of a credentialed remote cache, for a target that would
     /// look in it or write to it, or whose run would restore a scratch from it.
-    /// Before the gateway (D18). A failed fetch disables the cache, never the
-    /// target (I12).
+    /// Before the gateway (D18). A credential that cannot be acquired disables
+    /// the cache, never the target; a target it needs that fails is this
+    /// one's failure too (I12).
     async fn bootstrap_for_build(
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
         def: &LinkedTargetDef,
         no_scratch: bool,
-    ) {
+    ) -> anyhow::Result<()> {
         let addr = &def.target.addr;
         let remote = (def.target.cache.remote()
             && (self.remote_caches.has_readable() || self.remote_caches.has_writable()))
             || self
                 .wants_remote_scratch(rs, addr, &def.target.inputs, no_scratch)
                 .await;
-        self.bootstrap_cache_credentials(rs, addr, remote).await;
+        self.bootstrap_cache_credentials(rs, addr, remote).await
     }
 
     /// The artifacts of `outputs` as `manifest` names them, pulling only the
@@ -6730,7 +6801,7 @@ impl Engine {
             let scratch = self
                 .wants_remote_scratch(&rs, addr, &def.target.inputs, opts.no_scratch)
                 .await;
-            self.bootstrap_cache_credentials(&rs, addr, scratch).await;
+            self.bootstrap_cache_credentials(&rs, addr, scratch).await?;
             let gateway = if skip_lock {
                 None
             } else {
@@ -6845,7 +6916,7 @@ impl Engine {
             return Err(HashUnknownError { addr: addr.clone() }.into());
         }
         drop(read);
-        self.bootstrap_for_build(&rs, def, opts.no_scratch).await;
+        self.bootstrap_for_build(&rs, def, opts.no_scratch).await?;
         // A miss that is about to run first realizes its set (H3), and never
         // under the gateway (I3): the first pass that settles on running drops
         // it, realizes, and goes round once more, since the entry may have been

@@ -261,9 +261,10 @@ pub struct BuildEvent {
     pub kind: BuildEventKind,
     /// Set on every event emitted under a remote cache credential's first
     /// fetch (the build of its tools, D30): the work belongs to the fetch,
-    /// not to the targets the user asked for, and a failure there turns the
-    /// cache off rather than failing the run. `None` for everything else, and
-    /// from a host that predates it; left off the wire when `None`.
+    /// not to the targets the user asked for. A target that fails there and
+    /// fails the run is announced again without it, as the run's own failure.
+    /// `None` for everything else, and from a host that predates it; left off
+    /// the wire when `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fetch: Option<FetchScope>,
 }

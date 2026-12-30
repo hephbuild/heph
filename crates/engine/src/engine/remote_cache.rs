@@ -1705,6 +1705,15 @@ impl RemoteCacheSet {
         self.caches.iter().filter_map(|c| c.credential.as_ref())
     }
 
+    /// [`credential_cells`](Self::credential_cells) without the caches turned
+    /// off for reads and writes both: a run never fetches for those.
+    pub(crate) fn used_credential_cells(&self) -> impl Iterator<Item = &Arc<CacheCredentialCell>> {
+        self.caches
+            .iter()
+            .filter(|c| c.def.read || c.def.write)
+            .filter_map(|c| c.credential.as_ref())
+    }
+
     /// [`credential_cells`](Self::credential_cells), of the caches configured
     /// for `need` only.
     pub(crate) fn credential_cells_for(

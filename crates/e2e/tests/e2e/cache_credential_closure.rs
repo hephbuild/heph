@@ -2238,6 +2238,72 @@ async fn a_skipped_lookup_is_logged_with_its_target_and_reason() -> anyhow::Resu
     Ok(())
 }
 
+/// I12: `//app:a1`, which the walk needs, is not looked up and runs; then its
+/// upload fetches the credential, whose first source's tool fails to build.
+/// The target has run, so nothing fails: its result stays in the local cache
+/// and the log has one error, which names the failed target, the cache and
+/// how to see why.
+#[tokio::test]
+async fn an_upload_never_fails_for_a_broken_fetch_tool() -> anyhow::Result<()> {
+    let (ws, counters, cache, _dir) = setup_gen(&Gen {
+        b_deps: &["//app:a1"],
+        build: true,
+        ..Gen::default()
+    })?;
+    ws.write_build_file(
+        "broken",
+        r#"target(name = "cli", driver = "bash", out = "broken-cli",
+       run = "echo 'no compiler' >&2; exit 1")"#,
+    );
+    // The walk reaches `//app:a1` through the second source, which the fetch
+    // never tries.
+    write_credential(
+        &ws,
+        "cache",
+        &format!(
+            r#"heph.auth.exec(["broken-cli"], fields = {{"token": "token"}}, tools = ["//broken:cli"]), {TOOL_SOURCE}"#
+        ),
+    );
+    let rs = ws.engine.new_state();
+    let (ran, log) = capture_warnings(run_in(
+        &ws.engine,
+        rs.clone(),
+        "//app:a1",
+        "//auth:cache",
+        false,
+    ))
+    .await;
+    ran?.context("the walk ran")?;
+
+    let errors: Vec<&str> = log.lines().filter(|l| l.contains("ERROR")).collect();
+    let [error] = errors.as_slice() else {
+        anyhow::bail!("one error, not {}: {log}", errors.len());
+    };
+    for part in [
+        "cache=shared",
+        "credential=//auth:cache",
+        "failed=//broken:cli",
+        "heph inspect failure //broken:cli",
+    ] {
+        assert!(error.contains(part), "{part}: {error}");
+    }
+    assert!(!log.contains("auth login"), "no sign-in to make: {log}");
+    assert!(rs.failures().is_empty(), "no failure of the run");
+    assert!(
+        ws.engine
+            .failure_slots()
+            .read(&addr("//broken:cli"))
+            .is_some(),
+        "`heph inspect failure` finds it"
+    );
+    assert_eq!(lines(&counters.ran), 0);
+    assert!(cache.seen().is_empty(), "{:?}", cache.seen());
+
+    let again = run(&ws.engine, "//app:a1", "//auth:cache", false).await?;
+    assert_eq!(again, None, "a local hit: no walk, no fetch");
+    Ok(())
+}
+
 /// D2, the cycle the spec feared: `//app:a1` starts the walk and would wait
 /// on it; the walk resolves `//gen:a`, whose provider builds `//gen:b`
 /// through its executor; `//gen:b` depends on `//app:a1`. Walk → provider

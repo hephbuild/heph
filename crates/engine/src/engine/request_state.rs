@@ -868,6 +868,18 @@ struct Scrubs {
     all: Option<Arc<crate::engine::failure_record::Scrub>>,
 }
 
+/// A culprit met under a remote cache credential's fetch: its failure, and
+/// what recording it as the run's own takes.
+pub(crate) struct FetchFailure {
+    pub failure: Arc<TargetFailure>,
+    /// Its failure slot's write, as a recorded failure's; `None` when that
+    /// one would make none.
+    pub claim: Option<crate::engine::failure_slot::ClaimWrite>,
+    pub detail: crate::engine::event::ErrorDetail,
+    /// The log said it already ([`RequestState::say_fetch_failure`]).
+    pub said: bool,
+}
+
 /// The credentials a cycle check met below a target.
 type CredentialsMet = Result<Arc<[Addr]>, ArcErr>;
 
@@ -1089,6 +1101,10 @@ pub struct RequestStateData {
     /// execution for rendering. Shared via `Arc<RequestStateData>`, so
     /// `with_parent` / `with_skip_provider` children record into the same map.
     pub failures: Mutex<indexmap::IndexMap<Culprit, Arc<TargetFailure>>>,
+    /// The culprits met under a remote cache credential's fetch, first
+    /// writer wins. Not failures of the run yet: one moves to `failures` when
+    /// a target of the run fails for it ([`RequestState::take_fetch_failure`]).
+    fetch_failures: Mutex<FxHashMap<Culprit, FetchFailure>>,
     /// The secret values each target was handed this request (its
     /// credentials' material when it ran; never a deferred value, U20), which
     /// its recorded failure is scrubbed of
@@ -2009,10 +2025,11 @@ impl RequestState {
     /// targets), the existing one is kept. Whether this call was the one
     /// that recorded it: the claim to announce the failure.
     pub fn record_failure(&self, culprit: impl Into<Culprit>, failure: Arc<TargetFailure>) -> bool {
-        // A failure under a remote cache credential's fetch is the fetch's:
-        // it turns the cache off with its own report (I12, D28) and stays
-        // out of the run's failure report (D30). Unclaimed, its end is
-        // neither boxed nor counted.
+        // A failure under a remote cache credential's fetch is not the run's
+        // until a target of the run fails for it: one source of the
+        // credential may fail and the next one work. Kept apart
+        // ([`Self::keep_fetch_failure`]); unclaimed, its end is neither boxed
+        // nor counted.
         if self.fetch.is_some() {
             return false;
         }
@@ -2023,6 +2040,45 @@ impl RequestState {
                 true
             }
         }
+    }
+
+    /// Keep `failure`, met under a remote cache credential's fetch, for the
+    /// target of the run that fails for it.
+    pub(crate) fn keep_fetch_failure(&self, culprit: Culprit, failure: FetchFailure) {
+        self.data
+            .fetch_failures
+            .lock()
+            .entry(culprit)
+            .or_insert(failure);
+    }
+
+    /// `culprit` failed for an upload, which fails no target: the target it
+    /// failed under (itself, unless it is a source file) and its slot's
+    /// write, for the one caller that says so in the log. `None` when it was
+    /// said, or is a failure of the run.
+    pub(crate) fn say_fetch_failure(
+        &self,
+        culprit: &Culprit,
+    ) -> Option<(Addr, Option<crate::engine::failure_slot::ClaimWrite>)> {
+        let mut kept = self.data.fetch_failures.lock();
+        let failure = kept.get_mut(culprit)?;
+        (!std::mem::replace(&mut failure.said, true))
+            .then(|| (failure.failure.addr.clone(), failure.claim.take()))
+    }
+
+    /// Record `culprit`'s kept failure as the run's own. Its caller announces
+    /// what is returned. `None` when there is nothing to record: no fetch met
+    /// it, another target recorded it, or this subtree is itself a fetch's.
+    pub(crate) fn take_fetch_failure(&self, culprit: &Culprit) -> Option<FetchFailure> {
+        if self.fetch.is_some() {
+            return None;
+        }
+        // Held over the record, so a target that finds nothing kept finds it
+        // recorded.
+        let mut kept = self.data.fetch_failures.lock();
+        let failure = kept.remove(culprit)?;
+        self.record_failure(culprit.clone(), Arc::clone(&failure.failure))
+            .then_some(failure)
     }
 
     /// Scrub `values` out of `addr`'s recorded failure, and out of any
@@ -3831,6 +3887,7 @@ impl Engine {
             bg_pending: Arc::clone(&bg_pending),
             sandbox_removals: crate::engine::sandbox_cleaner::PendingCounter::default(),
             failures: Mutex::new(indexmap::IndexMap::new()),
+            fetch_failures: Mutex::new(FxHashMap::default()),
             scrubs: Mutex::new(Scrubs::default()),
             source_indexes: Mutex::new(FxHashMap::default()),
             not_found_listings: Mutex::new(FxHashMap::default()),

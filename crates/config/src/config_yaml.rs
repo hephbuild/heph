@@ -412,7 +412,8 @@ pub struct RemoteCacheConfig {
     /// The address of a credential (`//auth:cache`) whose material signs this
     /// cache's requests. Fetched at the cache's first remote lookup, not at
     /// startup; a cache whose credential cannot be acquired is skipped for the
-    /// run and the build goes on. Unset: the environment, as above.
+    /// run and the build goes on. A target the credential needs that fails to
+    /// build stops the build. Unset: the environment, as above.
     pub credential: Option<String>,
 }
 
@@ -456,7 +457,8 @@ pub struct RemoteCacheConfigPatch {
     /// cache's requests: a material kind the cache's backend accepts (a
     /// plugin backend declares its own), a bearer token or a username and
     /// password for `http(s)://`. Fetched at the cache's first remote lookup;
-    /// if it cannot be acquired the cache is skipped for the run.
+    /// if it cannot be acquired the cache is skipped for the run. A target it
+    /// needs that fails to build stops the build.
     #[serde(default)]
     pub credential: Option<String>,
 }
