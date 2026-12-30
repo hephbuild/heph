@@ -115,9 +115,6 @@ impl Engine {
     /// finalized — so a bad declaration fails at definition time, before any
     /// result resolution or execution, and the error is the same on every path
     /// (cache hit or miss). `names` are the inputs' ([`notice_name`]).
-    ///
-    /// An entrypoint's `approval` is refused before this
-    /// ([`entrypoint_fields`](crate::engine::entrypoint_fields)).
     pub(crate) fn validate_approval<'a>(
         spec: &TargetSpec,
         addr: &Addr,

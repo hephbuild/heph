@@ -11,7 +11,8 @@
 //!
 //! `invoke` resolves the def, refuses undeclared args before any dep builds
 //! (N5), builds the closure through the ordinary `result_addr`, drains the
-//! cache writes those builds queued (E15), then runs the shared sandbox block
+//! cache writes those builds queued (E15), asks for the target's `approval` if
+//! it requires one, then runs the shared sandbox block
 //! ([`Engine::run_in_sandbox`]) with an invocation lease (R11, R12).
 //!
 //! What it deliberately leaves out, against `execute`: the request memoizer
@@ -31,6 +32,7 @@ use crate::engine::invoke_sandbox::{
     BUILD_SANDBOX_PREFIX, IdLock, IdLockError, InvocationHolder, InvocationId, InvokeSandbox,
     invoke_parent,
 };
+use crate::engine::link::LinkedTargetDef;
 use crate::engine::request_state::RequestState;
 use crate::engine::result::{OutputMatcher, ResultOptions};
 use anyhow::Context;
@@ -671,7 +673,8 @@ impl Engine {
             &req.endpoints,
             false,
         )?;
-        let inputs = self.build_closure(&rs, addr, &target).await?;
+        // Runs nothing, so an `approval` is not asked for here.
+        let (inputs, _linked) = self.build_closure(&rs, addr, &target).await?;
 
         // The plain path: an invocation never goes through FUSE.
         let sandbox = invoke_parent(&self.home, addr).join(req.invocation.dir_name());
@@ -806,14 +809,15 @@ impl Engine {
     }
 
     /// Build an invocation's closure, as a run needs it: the runtime inputs
-    /// for their artifacts (returned, in input order), and every other input,
-    /// then drain the local cache writes those builds queued.
+    /// for their artifacts (returned, in input order, with the linked def they
+    /// were built from), and every other input, then drain the local cache
+    /// writes those builds queued.
     async fn build_closure(
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
         addr: &Addr,
         target: &Arc<crate::engine::driver::targetdef::TargetDef>,
-    ) -> anyhow::Result<Vec<hplugin::driver::RunInput>> {
+    ) -> anyhow::Result<(Vec<hplugin::driver::RunInput>, LinkedTargetDef)> {
         // For the closure only: the tool then runs for as long as it likes, and
         // the reads on its inputs are what keeps them.
         let _resolving = self.resolving(rs).await?;
@@ -878,7 +882,7 @@ impl Engine {
             }
             () = self.sqlite_writes.drain_queued_writes() => {}
         }
-        Ok(inputs)
+        Ok((inputs, linked))
     }
 
     /// Everything after resolution. The outer `Err` is heph's; the inner one
@@ -944,7 +948,18 @@ impl Engine {
             }
         };
 
-        let inputs = self.build_closure(rs, addr, &target).await?;
+        let (inputs, linked) = self.build_closure(rs, addr, &target).await?;
+
+        // Asked before every run, once its deps (which a notice shows) are
+        // built, and before the run takes a scratch slot, a credential, a
+        // sandbox or the terminal. The wait is covered as a build's is: the
+        // notice is read from the store while the question is open.
+        if spec.approval.required {
+            let _resolving = self.resolving(rs).await?;
+            self.gate_approval(rs, spec, &linked)
+                .await
+                .with_context(|| format!("approval {addr}"))?;
+        }
 
         // An entrypoint reserves nothing (it runs in the caller's terminal, one
         // at a time) and is told the whole cpu capacity, plus what it declared

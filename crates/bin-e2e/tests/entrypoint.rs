@@ -164,6 +164,55 @@ fn entrypoint_stdin_passes_through() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// An entrypoint with `approval` and no TUI: the answer is `--auto-approve` and
+/// never read from stdin, which is the program's. Refused, the run leaves every
+/// byte for the next reader; approved, the program gets them all. Neither puts
+/// a word of the approval on stdout.
+#[test]
+fn approval_never_reads_the_programs_stdin() -> anyhow::Result<()> {
+    let dist = Dist::locate();
+    let ws = workspace()?;
+    ws.write(
+        "gated/BUILD",
+        r#"target(name = "plan", driver = "bash", run = "echo the-plan > $OUT", out = "plan.txt")
+target(name = "cat", driver = "bash", entrypoint = True, deps = {"plan": ":plan"},
+       approval = {"required": True, "notice": ["plan"]}, run = "echo program; cat")
+"#,
+    )?;
+    ws.write("data", "y\ny\nrest\n")?;
+    let run = |args: &str| {
+        output(via_shell(
+            &ws,
+            &dist,
+            &format!(r#"exec <data; "$0" run //gated:cat {args}; echo "status=$?"; exec cat"#),
+            &[],
+        ))
+    };
+    for mode in ["--raw", "--no-tui"] {
+        let refused = run(mode)?;
+        assert_eq!(
+            String::from_utf8_lossy(&refused.stdout),
+            "status=1\ny\ny\nrest\n",
+            "{mode}: {}",
+            describe(&refused)
+        );
+        assert!(
+            String::from_utf8_lossy(&refused.stderr).contains("pass --auto-approve"),
+            "{mode}: {}",
+            describe(&refused)
+        );
+
+        let approved = run(&format!("{mode} --auto-approve"))?;
+        assert_eq!(
+            String::from_utf8_lossy(&approved.stdout),
+            "program\ny\ny\nrest\nstatus=0\n",
+            "{mode}: {}",
+            describe(&approved)
+        );
+    }
+    Ok(())
+}
+
 /// A descriptor above 2 the caller gave heph reaches the program, on macOS too,
 /// where heph's children are given nothing else of heph's
 /// (`hproc::descriptors`): `heph run //x -- <(cmd)` is one.

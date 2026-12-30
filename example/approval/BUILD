@@ -10,8 +10,8 @@
 # Deps have names on the drivers built into heph, such as `exec` and `bash`. A dep
 # of a plugin's driver has none: a notice can't show the `image` of an `oci.push`.
 #
-# An entrypoint (`entrypoint = True`) can't declare `approval`: running one never
-# asks. Gate a target it depends on instead, with `cache = False` as below.
+# An entrypoint (`entrypoint = True`) with `approval` asks before each run, once
+# its deps are built: see `psql_prod` below.
 #
 # In the interactive TUI the prompt renders on the live view ([y] approve /
 # [n] reject / enter to read the notice). In non-TUI mode the notice is logged
@@ -59,6 +59,15 @@ target(
     deps = {"plan": plan},
     cache = False,
     run = "echo 'applying migration to prod...'; cat $SRC_PLAN; echo 'done.'",
+)
+
+# Gated entrypoint: asks before each run, then hands over your terminal.
+target(
+    name = "psql_prod",
+    driver = "bash",
+    entrypoint = True,
+    approval = True,
+    run = "echo 'connected to prod.'",
 )
 
 # Gated destructive action with no notice — just a bare confirmation prompt.
