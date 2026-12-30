@@ -1682,7 +1682,12 @@ fn load_refused_fixture(dist: &Dist, source: &str) -> (Workspace, std::path::Pat
     assert!(cc.status.success(), "build fixture: {}", describe(&cc));
 
     let manifest = ws.root().join("heph-drift-plugin.json");
-    write_manifest(&manifest, "drift", &dylib, None).expect("write manifest");
+    // Declared, not probed: the probe refuses a skewed library as the load
+    // does. The manifest requires this heph's ABI, so the refusal under test
+    // is the library's own report at `dlopen`, not the manifest's.
+    let host = common::host_abi().expect("this heph's plugin ABI");
+    common::write_manifest_declaring(&manifest, "drift", &dylib, None, &host, &["drivers"])
+        .expect("write manifest");
     ws.config(&format!("{BASE_CONFIG}  - path: {}\n", manifest.display()))
         .expect("write config");
 
@@ -1871,6 +1876,139 @@ fn allotment_crosses_the_plugin_seam() {
     }
 }
 
+/// **`native_plugin_from_store`: a real cdylib from a `core.native` manifest
+/// loads from the plugin store**, from a plain and from a `zstd` asset: each
+/// is a relative url beside a `path:` manifest, so heph verifies its checksum,
+/// decodes it and stores it, and `dlopen`s the stored copy. Only a real
+/// `dlopen` of the stored bytes proves the store hands the loader a usable
+/// library (its mode, its name, the decoded bytes).
+///
+/// And a manifest whose `entries` list fewer kinds than the library returns
+/// is refused (I14): the host returns exactly the kinds its entries run.
+#[test]
+fn native_plugin_from_store() {
+    let dist = Dist::locate();
+    let lib = dist.test_plugin("entrypoint");
+    assert!(lib.is_file(), "missing {}", lib.display());
+    let probe = common::probe_native(&lib, None).expect("probe the test cdylib");
+    let kinds: Vec<&str> = probe.kinds.iter().map(String::as_str).collect();
+    let bytes = std::fs::read(&lib).expect("read the test cdylib");
+
+    let zst_name = format!("test-entrypoint-plugin.{}.zst", common::DYLIB_EXT);
+    let zst = zstd::encode_all(bytes.as_slice(), 3).expect("zstd-compress the test cdylib");
+    let zst_sum = {
+        use sha2::{Digest as _, Sha256};
+        format!("sha256:{}", hex::encode(Sha256::digest(&zst)))
+    };
+    let (os, arch) = common::host_os_arch();
+
+    for encoded in [false, true] {
+        let ws = Workspace::new().expect("workspace");
+        let manifest = ws.root().join("test-entrypoint-plugin.json");
+        if encoded {
+            std::fs::write(ws.root().join(&zst_name), &zst).expect("write the .zst");
+            common::write_manifest_json(
+                &manifest,
+                &serde_json::json!({
+                    "manifest": 1,
+                    "name": "entrypoint_test",
+                    "version": "e2e",
+                    "host": {"name": "core.native", "requires": probe.abi},
+                    "entries": kinds.iter().map(|k| ((*k).to_owned(), "lib".into()))
+                        .collect::<serde_json::Map<_, _>>(),
+                    "assets": {"lib": [{
+                        "os": os, "arch": arch, "url": zst_name,
+                        "encoding": "zstd", "checksum": zst_sum,
+                    }]},
+                }),
+            )
+            .expect("write manifest");
+        } else {
+            let sum = sha256_file(&lib).expect("hash test cdylib");
+            common::write_manifest_declaring(
+                &manifest,
+                "entrypoint_test",
+                &lib,
+                Some(&sum),
+                &probe.abi,
+                &kinds,
+            )
+            .expect("write manifest");
+        }
+        ws.config(&format!("{BASE_CONFIG}  - path: {}\n", manifest.display()))
+            .expect("write config");
+
+        let out = ws.run(&dist, &["tool", "plugins"]).expect("run");
+        assert!(
+            out.status.success(),
+            "encoded={encoded}: {}",
+            describe(&out)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains("plugin \"entrypoint_test\" e2e (manifest "),
+            "encoded={encoded}: the plugin is not listed: {}",
+            describe(&out)
+        );
+
+        // The library it loaded is the store's copy of the decoded bytes.
+        let store = ws.home().join(".heph/plugins/store");
+        assert!(
+            holds_file_with(&store, &bytes),
+            "encoded={encoded}: no file under {} holds the library's bytes",
+            store.display()
+        );
+    }
+
+    // `entries` lists one kind fewer than the library returns: the gh
+    // library, which returns several (the test cdylib returns only drivers).
+    let lib = dist.plugin("gh");
+    assert!(lib.is_file(), "missing {}", lib.display());
+    let probe = common::probe_native(&lib, None).expect("probe the gh cdylib");
+    let kinds: Vec<&str> = probe.kinds.iter().map(String::as_str).collect();
+    let Some((dropped, listed)) = kinds.split_last().filter(|(_, rest)| !rest.is_empty()) else {
+        panic!("the gh cdylib must return at least two kinds: {kinds:?}");
+    };
+    let ws = Workspace::new().expect("workspace");
+    let manifest = ws.root().join("heph-gh-plugin.json");
+    let sum = sha256_file(&lib).expect("hash gh cdylib");
+    common::write_manifest_declaring(&manifest, "gh", &lib, Some(&sum), &probe.abi, listed)
+        .expect("write manifest");
+    ws.config(&format!("{BASE_CONFIG}  - path: {}\n", manifest.display()))
+        .expect("write config");
+    let out = ws.run(&dist, &["tool", "plugins"]).expect("run");
+    assert!(
+        !out.status.success(),
+        "loaded a plugin returning {dropped}, which its entries do not list: {}",
+        describe(&out)
+    );
+    assert_contains_all(
+        &String::from_utf8_lossy(&out.stderr),
+        &[
+            "plugin \"gh\" (host core.native, manifest ",
+            &format!("returned {dropped}, which none of its entries on core.native lists"),
+        ],
+    );
+}
+
+/// Whether any regular file under `dir` has exactly `want` as its contents.
+fn holds_file_with(dir: &std::path::Path, want: &[u8]) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    entries.flatten().any(|e| {
+        let path = e.path();
+        match e.file_type() {
+            Ok(t) if t.is_dir() => holds_file_with(&path, want),
+            Ok(t) if t.is_file() => {
+                e.metadata().is_ok_and(|m| m.len() == want.len() as u64)
+                    && std::fs::read(&path).is_ok_and(|b| b == want)
+            }
+            _ => false,
+        }
+    })
+}
+
 /// A workspace loading the test cdylib as `entrypoint_test`, with `app/BUILD`
 /// set to `build`.
 fn entrypoint_workspace(dist: &Dist, build: &str) -> Workspace {
@@ -1948,8 +2086,9 @@ fn cdylib_host_paths_reach_the_manifest() {
 /// ABI before create errors: a create that failed there left `meta` empty,
 /// which this host would read as success, so the minimum (0.22 then, 0.23
 /// since `${runtime_read://}`, 0.24 since attached targets, 0.25 since
-/// credential presenters, 0.26 since cache backends) refuses it,
-/// naming both versions, before calling anything in it.
+/// credential presenters, 0.26 since cache backends, 0.27 since `origin_id` is
+/// keyed, 0.28 since `ctx.asset`) refuses it, naming both versions, before
+/// calling anything in it.
 #[test]
 fn an_old_cdylib_is_refused_by_the_minimum() {
     let dist = Dist::locate();
@@ -1968,24 +2107,24 @@ fn an_old_cdylib_is_refused_by_the_minimum() {
         &String::from_utf8_lossy(&out.stderr),
         &[
             "was built against a different heph ABI (plugin 0.21.3; host ",
-            ", which loads ^0.27.0)",
+            ", which loads ^0.28.0)",
         ],
     );
 }
 
-/// **D24: a plugin from the 0.26 lane is refused at load**, naming both
-/// versions. 0.27.0 is the floor since the host keys an input's `origin_id`
-/// as it is: loaded, an older plugin's targets would be keyed on ids that
-/// were not made to say where a run reads an input.
+/// **D24: a plugin from the 0.27 lane is refused at load**, naming both
+/// versions. 0.28.0 is the floor since `ctx.asset` joined the registry
+/// handle's vtable, a layout a 0.27 plugin does not have: loaded, it would
+/// call the host's registry with the wrong layout.
 #[test]
 fn a_plugin_below_the_abi_floor_is_refused() {
     let dist = Dist::locate();
-    let (ws, dylib, stderr) = load_refused_fixture(&dist, &fixture_source(Some("0.26.2")));
+    let (ws, dylib, stderr) = load_refused_fixture(&dist, &fixture_source(Some("0.27.1")));
     assert_contains_all(
         &stderr,
         &[
-            "was built against a different heph ABI (plugin 0.26.2; host ",
-            ", which loads ^0.27.0)",
+            "was built against a different heph ABI (plugin 0.27.1; host ",
+            ", which loads ^0.28.0)",
             "rebuild it against this heph",
             &format!("plugin {} was built against", in_message(&ws, &dylib)),
         ],
@@ -2059,6 +2198,252 @@ target(
     assert!(
         !stderr.contains("d14-plugin-material"),
         "the material reached stderr: {stderr}"
+    );
+}
+
+/// What the test cdylib's `templates/greeting.txt` holds.
+const GREETING: &str = "hello from a template\n";
+
+/// The `protoc` asset: a tool that announces itself.
+const PROTOC: &str = "#!/bin/sh\necho protoc-ran\n";
+
+/// A ustar archive of one regular file `name` (mode 0644) holding `data`:
+/// what a release would ship, written by hand since this crate links no tar
+/// writer and a host `tar` may add entries of its own (macOS's AppleDouble
+/// files).
+fn tar_one(name: &str, data: &[u8]) -> Vec<u8> {
+    fn put(h: &mut [u8], at: usize, field: &[u8]) {
+        if let Some(dst) = h.get_mut(at..at + field.len()) {
+            dst.copy_from_slice(field);
+        }
+    }
+    let mut h = [0u8; 512];
+    put(&mut h, 0, name.as_bytes());
+    put(&mut h, 100, b"0000644\0");
+    put(&mut h, 108, b"0000000\0");
+    put(&mut h, 116, b"0000000\0");
+    put(&mut h, 124, format!("{:011o}\0", data.len()).as_bytes());
+    put(&mut h, 136, b"00000000000\0");
+    put(&mut h, 148, b"        ");
+    put(&mut h, 156, b"0");
+    put(&mut h, 257, b"ustar\0");
+    put(&mut h, 263, b"00");
+    let sum: u32 = h.iter().map(|b| u32::from(*b)).sum();
+    put(&mut h, 148, format!("{sum:06o}\0 ").as_bytes());
+    let mut out = h.to_vec();
+    out.extend_from_slice(data);
+    out.resize(out.len().div_ceil(512) * 512 + 1024, 0);
+    out
+}
+
+/// A workspace loading the test cdylib as `entrypoint_test` with two more
+/// assets beside its library, both lazy (fetched into the store on first
+/// use): `templates`, a tar holding `greeting.txt`, and `protoc`, an
+/// executable file. `app/BUILD` runs the `assets` driver.
+fn assets_workspace(dist: &Dist) -> Workspace {
+    let lib = dist.test_plugin("entrypoint");
+    assert!(lib.is_file(), "missing {}", lib.display());
+    let probe = common::probe_native(&lib, None).expect("probe the test cdylib");
+    let ws = Workspace::new().expect("workspace");
+    let manifest = ws.root().join("test-entrypoint-plugin.json");
+    let file = common::place_beside(&manifest, &lib).expect("place the library");
+    std::fs::write(
+        ws.root().join("templates.tar"),
+        tar_one("greeting.txt", GREETING.as_bytes()),
+    )
+    .expect("write the templates");
+    ws.write("protoc", PROTOC).expect("write protoc");
+    let (os, arch) = common::host_os_arch();
+    common::write_manifest_json(
+        &manifest,
+        &serde_json::json!({
+            "manifest": 1,
+            "name": "entrypoint_test",
+            "version": "e2e",
+            "host": {"name": "core.native", "requires": probe.abi},
+            // Every kind the library returns (I14), as the probe reports them.
+            "entries": probe.kinds.iter()
+                .map(|k| (k.clone(), serde_json::Value::from("lib")))
+                .collect::<serde_json::Map<_, _>>(),
+            "assets": {
+                "lib": [{"os": os, "arch": arch, "url": file,
+                         "checksum": sha256_file(&lib).expect("hash test cdylib")}],
+                "templates": [{"url": "templates.tar", "encoding": "tar",
+                               "checksum": sha256_file(&ws.root().join("templates.tar"))
+                                   .expect("hash templates")}],
+                "protoc": [{"url": "protoc", "executable": true,
+                            "checksum": sha256_file(&ws.root().join("protoc"))
+                                .expect("hash protoc")}],
+            },
+        }),
+    )
+    .expect("write manifest");
+    ws.config(&format!("{BASE_CONFIG}  - path: {}\n", manifest.display()))
+        .expect("write config");
+    ws.write(
+        "app/BUILD",
+        "target(name = \"t\", driver = \"entrypoint_test.assets\")\n",
+    )
+    .expect("write BUILD");
+    ws
+}
+
+/// **A real cdylib reads its own files through `ctx.asset` (ABI 0.28.0).**
+///
+/// The test cdylib's `assets` driver asks the host for `templates` and
+/// `protoc` across the ABI, reads `greeting.txt` through the verified
+/// `PluginTree`, and runs `protoc` from its asset through `execrunner`. Its
+/// def hash folds the files' digests, never a path: two workspaces at other
+/// paths, with other homes (so other stores), give one `hashin`. A cdylib
+/// reporting 0.27.1, from before `ctx.asset`, is refused by the ABI check.
+#[test]
+fn native_plugin_reads_an_asset() {
+    let dist = Dist::locate();
+    let hashins: Vec<String> = (0..2)
+        .map(|_| {
+            let ws = assets_workspace(&dist);
+            let out = run_app(&ws, &dist, &["run", "//app:t", "--cat-out"], &[]);
+            assert!(out.status.success(), "{}", describe(&out));
+            assert_eq!(
+                String::from_utf8_lossy(&out.stdout),
+                format!("template={GREETING}protoc=protoc-ran\n"),
+                "{}",
+                describe(&out)
+            );
+            let out = run_app(&ws, &dist, &["inspect", "hashin", "//app:t"], &[]);
+            assert!(out.status.success(), "{}", describe(&out));
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        })
+        .collect();
+    assert!(!hashins[0].is_empty());
+    assert_eq!(
+        hashins[0], hashins[1],
+        "a path reached the def hash: the key moved with the workspace"
+    );
+
+    let ws = assets_workspace(&dist);
+    let out = run_app(
+        &ws,
+        &dist,
+        &["run", "//app:t"],
+        &[("HEPH_TEST_PLUGIN_ABI_0_27", "1")],
+    );
+    assert_eq!(out.status.code(), Some(1), "{}", describe(&out));
+    assert_contains_all(
+        &String::from_utf8_lossy(&out.stderr),
+        &[
+            "was built against a different heph ABI (plugin 0.27.1; host ",
+            ", which loads ^0.28.0)",
+        ],
+    );
+}
+
+/// How many lazy assets [`many_lazy_assets_held`]'s target depends on: more
+/// than the soft limit it starts heph under.
+const MANY: usize = 300;
+
+/// **A target holds hundreds of lazy assets under a low open-file limit.**
+///
+/// heph, started with a soft `RLIMIT_NOFILE` of 256 (macOS's default), runs
+/// a target depending on 300 distinct lazy assets of the test cdylib: every
+/// asset is fetched and held while the target is staged, and none fails
+/// with "Too many open files".
+#[test]
+fn many_lazy_assets_held() {
+    use std::os::unix::process::CommandExt as _;
+    let dist = Dist::locate();
+    let lib = dist.test_plugin("entrypoint");
+    assert!(lib.is_file(), "missing {}", lib.display());
+    let probe = common::probe_native(&lib, None).expect("probe the test cdylib");
+    let ws = Workspace::new().expect("workspace");
+    let manifest = ws.root().join("test-entrypoint-plugin.json");
+    let file = common::place_beside(&manifest, &lib).expect("place the library");
+    let (os, arch) = common::host_os_arch();
+    let mut assets = serde_json::Map::new();
+    assets.insert(
+        "lib".to_owned(),
+        serde_json::json!([{"os": os, "arch": arch, "url": file,
+                            "checksum": sha256_file(&lib).expect("hash test cdylib")}]),
+    );
+    let mut deps = Vec::with_capacity(MANY);
+    for i in 0..MANY {
+        let name = format!("a{i:03}");
+        ws.write(format!("lazy/{name}"), &format!("asset {i}\n"))
+            .expect("write asset");
+        let sum = sha256_file(&ws.root().join("lazy").join(&name)).expect("hash asset");
+        assets.insert(
+            name.clone(),
+            serde_json::json!([{"url": format!("lazy/{name}"), "checksum": sum}]),
+        );
+        deps.push(format!(
+            "\"//@heph/plugin/entrypoint_test:file@path=\\\"{name}\\\"\""
+        ));
+    }
+    common::write_manifest_json(
+        &manifest,
+        &serde_json::json!({
+            "manifest": 1,
+            "name": "entrypoint_test",
+            "version": "e2e",
+            "host": {"name": "core.native", "requires": probe.abi},
+            // Every kind the library returns (I14), as the probe reports them.
+            "entries": probe.kinds.iter()
+                .map(|k| (k.clone(), serde_json::Value::from("lib")))
+                .collect::<serde_json::Map<_, _>>(),
+            "assets": assets,
+        }),
+    )
+    .expect("write manifest");
+    ws.config(&format!("{BASE_CONFIG}  - path: {}\n", manifest.display()))
+        .expect("write config");
+    ws.write(
+        "app/BUILD",
+        &format!(
+            "target(name = \"t\", driver = \"bash\", run = \"cat $SRC | wc -l > $OUT\", \
+             out = \"n.txt\", deps = [{}])\n",
+            deps.join(", ")
+        ),
+    )
+    .expect("write BUILD");
+
+    let mut cmd = ws.cmd(&dist, &["run", "//app:t", "--cat-out"]);
+    let low_soft_limit = || {
+        let mut lim = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: getrlimit/setrlimit on this process, with a valid pointer.
+        if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut lim) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        lim.rlim_cur = 256;
+        // SAFETY: as above.
+        if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raw const lim) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    };
+    // SAFETY: the closure only calls getrlimit(2)/setrlimit(2), which are
+    // async-signal-safe, between fork and exec.
+    unsafe { cmd.pre_exec(low_soft_limit) };
+    let child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn heph");
+    let out = wait_output(child, RUN_DEADLINE).expect("heph run");
+    assert!(out.status.success(), "{}", describe(&out));
+    assert!(
+        !String::from_utf8_lossy(&out.stderr).contains("Too many open files"),
+        "{}",
+        describe(&out)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        MANY.to_string(),
+        "{}",
+        describe(&out)
     );
 }
 
@@ -2197,6 +2582,26 @@ fn assert_provider_panic_is_the_calls_error(call: &str, addr: &str, during: &str
         &dist,
         "target(name = \"t\", driver = \"entrypoint_test.fault\")\n",
     );
+    // Under `HEPH_TEST_PLUGIN_FAULT=get|probe` the library also returns a
+    // provider, and a host returns exactly the kinds its entries list (I14):
+    // the manifest lists it beside what the probe (run without the fault)
+    // reports, as a real plugin's would.
+    let lib = dist.test_plugin("entrypoint");
+    let sum = sha256_file(&lib).expect("hash test cdylib");
+    let probe = common::probe_native(&lib, None).expect("probe the test cdylib");
+    let mut kinds: Vec<&str> = probe.kinds.iter().map(String::as_str).collect();
+    if !kinds.contains(&"providers") {
+        kinds.push("providers");
+    }
+    common::write_manifest_declaring(
+        &ws.root().join("test-entrypoint-plugin.json"),
+        "entrypoint_test",
+        &lib,
+        Some(&sum),
+        &probe.abi,
+        &kinds,
+    )
+    .expect("write manifest");
     let out = run_app(
         &ws,
         &dist,

@@ -54,7 +54,7 @@ const UNMARKED: &[(&str, usize, &str)] = &[
     ),
     (
         "crates/bench/src/dist.rs",
-        1,
+        2,
         "the benchmark tool, not heph",
     ),
     (

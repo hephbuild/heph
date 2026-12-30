@@ -25,8 +25,11 @@ pub use hconfig::{DEFAULT_HOME_DIR, HomeDir};
 // unchanged across the monolith.
 pub use hconfig as config_yaml;
 pub use hconfig::{FuseConfig, FuseMode, get_cwd, get_root};
+pub mod plugin_host;
 mod plugin_load;
-pub use plugin_load::{clear_plugin_cache, sweep_checksum_stamps};
+pub use hplugin_store::Removal as PluginStoreRemoval;
+pub use plugin_load::manifest as plugin_manifest;
+pub use plugin_load::{PluginLoad, remove_legacy_plugin_cache};
 pub mod approval;
 mod build_cycle;
 pub mod diag;
@@ -147,11 +150,14 @@ mod host_paths;
 pub mod invoke;
 pub mod log_api;
 pub(crate) mod max_age_local;
+mod plugin_files;
 pub mod wall_clock;
 pub use log_api::{
     FollowStep, LogFollower, LogInfo, LogNotStreamed, LogOptions, LogSource, LogUnavailable,
     NoOutputYet, OpenLog,
 };
+#[cfg(any(test, feature = "test-support"))]
+pub use plugin_files::PluginFileCounters;
 pub mod output_listing;
 pub use output_listing::{FailureOutputs, ListedFile, ListedGroup, ListedKind, OutputListing};
 pub(crate) mod run_log;

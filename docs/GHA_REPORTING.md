@@ -876,6 +876,7 @@ option (its server is a `server_url` argument of each call, `docs/GH_RELEASES.md
 ```yaml
 plugins:
   - url: https://…/heph-gh-plugin.json
+    checksum: sha256:…
     options:
       hook:
         enable: true        # default false: no hook

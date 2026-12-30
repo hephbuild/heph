@@ -145,6 +145,10 @@ pub struct PluginParts {
     pub sources: Vec<Arc<dyn hplugin::credential::source::CredentialSource>>,
     /// Remote cache backends, each serving the URI schemes it declares.
     pub cache_backends: Vec<Arc<dyn hplugin::cache_backend::CacheBackendFactory>>,
+    /// Hosts that run manifest plugins' entries, each reachable as
+    /// `<plugin>.<local>`. Only a builtin may return them: a plugin loaded
+    /// from a manifest that does is refused.
+    pub hosts: Vec<crate::engine::plugin_host::HostDef>,
 }
 
 impl PluginParts {
@@ -222,6 +226,9 @@ pub struct PluginInfo {
     pub presenters: Vec<String>,
     /// The full name of each credential source it contributed.
     pub sources: Vec<String>,
+    /// The hosts it registered, as manifests name them: `<plugin>.<local>`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub hosts: Vec<String>,
 }
 
 /// One remote cache backend in [`PluginInfo::cache_backends`].
@@ -282,6 +289,23 @@ fn resolve_component_name(plugin: &str, local: &str, kind: &str) -> anyhow::Resu
     Ok(component_name(plugin, local))
 }
 
+/// Names no plugin may take that are not `heph.<name>` namespaces of a BUILD
+/// file, so they stay out of [`RESERVED_PLUGIN_NAMES`] (which the LSP offers
+/// as completions and the function-ref check skips), each with its reason:
+/// `plugin` is a plugin module's own handle, `heph.plugin`; `heph` keeps a
+/// packed plugin's files apart from heph's own `heph-<name>-plugin…`
+/// release files.
+const RESERVED_OTHER_PLUGIN_NAMES: &[(&str, &str)] = &[
+    (
+        "plugin",
+        "it is `heph.plugin`, a plugin module's handle on its own plugin",
+    ),
+    (
+        "heph",
+        "a packed plugin's files would collide with heph's own `heph-<name>-plugin` release files",
+    ),
+];
+
 /// Checks a plugin name against the naming rule and the reserved set.
 pub fn validate_plugin_name(name: &str) -> anyhow::Result<()> {
     if RESERVED_PLUGIN_NAMES.contains(&name) {
@@ -289,6 +313,9 @@ pub fn validate_plugin_name(name: &str) -> anyhow::Result<()> {
             "plugin name {name:?} is reserved (it is the built-in `heph.{name}` namespace); \
              choose another name"
         );
+    }
+    if let Some((_, why)) = RESERVED_OTHER_PLUGIN_NAMES.iter().find(|(n, _)| *n == name) {
+        anyhow::bail!("plugin name {name:?} is reserved ({why}); choose another name");
     }
     if !is_valid_name_segment(name) {
         anyhow::bail!(
@@ -445,6 +472,14 @@ pub struct Engine {
     /// Every registered plugin, by name: where it came from (for the
     /// duplicate-name error, which names both sources) and its components.
     pub(crate) plugins: HashMap<String, PluginInfo>,
+    /// Every registered plugin host by full name, `core.native` first.
+    pub(crate) hosts: crate::engine::plugin_host::HostRegistry,
+    /// Each manifest plugin's asset tree, by plugin name: kept for the
+    /// engine's life, so every start-up asset stays held (I5).
+    pub(crate) plugin_trees: HashMap<String, Arc<crate::engine::plugin_host::PluginAssets>>,
+    /// Each manifest plugin's manifest, base and tree, for its
+    /// `//@heph/plugin/<plugin>` file targets.
+    pub(crate) plugin_files: Arc<crate::engine::plugin_files::PluginFiles>,
 
     /// Process-wide FUSE sandbox state. Mount is eager — attempted in
     /// `Engine::new` so the bridge gets a ready `LayeredFs` at
@@ -1266,6 +1301,9 @@ impl Engine {
             timeout_grace: crate::engine::run_timeout::GRACE,
             plugin_factories: HashMap::new(),
             plugins: HashMap::new(),
+            hosts: crate::engine::plugin_host::HostRegistry::with_core(),
+            plugin_trees: HashMap::new(),
+            plugin_files: Arc::default(),
             fuse,
             failure_slots: crate::engine::failure_slot::FailureSlots::new(&home),
             run_logs: crate::engine::run_log::RunLogs::new(&home),
@@ -1364,6 +1402,20 @@ impl Engine {
                         .with_codegen(codegen),
                 )))
         })?;
+
+        // The engine's `//@heph/plugin/<plugin>` files, under the reserved
+        // name `plugin`, which no manifest or builtin can take.
+        {
+            use crate::engine::plugin_files::{Driver, PLUGIN_FILES_PLUGIN, Provider};
+            let files = Arc::clone(&engine.plugin_files);
+            engine.insert_checked_plugin(
+                PLUGIN_FILES_PLUGIN,
+                "the engine's plugin files".to_owned(),
+                PluginParts::default()
+                    .with_provider(Box::new(Provider::new(Arc::clone(&files))))
+                    .with_driver(Box::new(Driver::new(files))),
+            )?;
+        }
 
         Ok(engine)
     }
@@ -1538,7 +1590,7 @@ impl Engine {
     /// The [`PluginInit`] context handed to every plugin constructor (direct
     /// registration or factory): the plugin's name, the workspace root, the
     /// engine's skip dirs/globs, and its function slot.
-    fn plugin_init_payload(&self, name: &str) -> PluginInit {
+    pub(crate) fn plugin_init_payload(&self, name: &str) -> PluginInit {
         PluginInit {
             name: name.to_string(),
             root: self.cfg.root.clone(),
@@ -1608,15 +1660,9 @@ impl Engine {
         &self.failure_slots
     }
 
-    /// This engine's function slot — what a cdylib's registry handle resolves
-    /// through.
-    pub(crate) fn function_slot(&self) -> Arc<FunctionSlot> {
-        Arc::clone(&self.function_slot)
-    }
-
     /// Refuses `name` if it breaks the naming rule, is reserved, or is already
     /// taken by a registered plugin or a pending builtin factory.
-    fn check_plugin_name(&self, name: &str, source: &str) -> anyhow::Result<()> {
+    pub(crate) fn check_plugin_name(&self, name: &str, source: &str) -> anyhow::Result<()> {
         validate_plugin_name(name).with_context(|| format!("registering {source}"))?;
         let existing = self
             .plugins
@@ -1662,6 +1708,17 @@ impl Engine {
         parts: PluginParts,
     ) -> anyhow::Result<()> {
         self.check_plugin_name(name, &source)?;
+        self.insert_checked_plugin(name, source, parts)
+    }
+
+    /// [`Self::insert_plugin`] past the name check: for the engine's own
+    /// component under a reserved name.
+    fn insert_checked_plugin(
+        &mut self,
+        name: &str,
+        source: String,
+        parts: PluginParts,
+    ) -> anyhow::Result<()> {
         if self.function_slot.is_sealed() {
             anyhow::bail!(
                 "{source} registered after the engine sealed its function registry; every \
@@ -1678,6 +1735,7 @@ impl Engine {
             credential_decl,
             sources,
             cache_backends,
+            hosts,
         } = parts;
         if !cache_backends.is_empty() && self.remote_caches.is_finished() {
             anyhow::bail!(
@@ -1711,6 +1769,18 @@ impl Engine {
                 );
             }
             credential_sources.push((component, s));
+        }
+
+        let mut host_names: Vec<String> = Vec::with_capacity(hosts.len());
+        for def in &hosts {
+            let full = resolve_component_name(name, &def.local, "host")?;
+            if host_names.contains(&full) || self.hosts.get(&full).is_some() {
+                anyhow::bail!(
+                    "plugin {name:?} registers host {full:?} twice; give each host of one \
+                     plugin its own local name"
+                );
+            }
+            host_names.push(full);
         }
 
         let provider = match provider {
@@ -1817,6 +1887,7 @@ impl Engine {
                 .collect(),
             presenters: presenters.components().map(str::to_owned).collect(),
             sources: credential_sources.iter().map(|(c, _)| c.clone()).collect(),
+            hosts: host_names.clone(),
         };
         info.drivers.sort();
         info.functions.sort();
@@ -1824,6 +1895,7 @@ impl Engine {
         info.cache_backends.sort_by(|a, b| a.name.cmp(&b.name));
         info.presenters.sort();
         info.sources.sort();
+        info.hosts.sort();
 
         // All or nothing, and refused before any other part lands. `get_mut`
         // fails only once the registry has been handed out, which sealing does.
@@ -1856,6 +1928,9 @@ impl Engine {
             self.drivers_by_name.insert(driver.name.clone(), driver);
         }
         self.hooks.extend(hooks);
+        for (full, def) in host_names.into_iter().zip(hosts) {
+            self.hosts.insert(full, def.host)?;
+        }
         self.presenters.insert(presenters);
         self.remote_caches.kinds = self.presenters.kinds().to_vec();
         self.remote_caches.cache_backends.insert(cache_backends);

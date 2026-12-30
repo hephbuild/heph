@@ -1179,6 +1179,9 @@ impl Content for GuardedArtifact {
     fn origin(&self) -> Option<hcore::hartifactcontent::Origin> {
         self.inner.origin()
     }
+    fn pending(&self) -> Option<futures::future::BoxFuture<'static, anyhow::Result<()>>> {
+        self.inner.pending()
+    }
 }
 
 /// One produced output of a target as it travels the result pipeline: an opaque
@@ -1224,8 +1227,8 @@ impl ResultArtifact {
     /// it on consume and fails if it diverges from the hash recorded at
     /// input-hashing time. See [`PassthroughContent`].
     ///
-    /// `is_passthrough` only ever flags a `Content::File` or a
-    /// `Content::View`; any other variant reaching here is a producer bug, so
+    /// `is_passthrough` only ever flags a `Content::File`, a `Content::View`
+    /// or a `Content::InProcess`; any other variant reaching here is a producer bug, so
     /// it falls back to carrying the raw artifact rather than panicking.
     fn passthrough(a: outputartifact::OutputArtifact) -> Self {
         let group = a.group.clone();
@@ -1242,6 +1245,9 @@ impl ResultArtifact {
             // so consumers get its header-only `entry_paths` and its
             // data-forwarding `walk` instead of the enum's generic fallbacks.
             outputartifact::Content::View(v) => v.view,
+            // Its own `hashout` is the artifact's (a plugin asset's, from
+            // its manifest): handed out as is.
+            outputartifact::Content::InProcess(c) => c.content,
             other => Arc::new(outputartifact::OutputArtifact {
                 content: other,
                 ..a
@@ -1437,7 +1443,7 @@ fn is_passthrough(use_tmp_cache: bool, content: &outputartifact::Content) -> boo
     use_tmp_cache
         && match content {
             outputartifact::Content::File(f) => f.passthrough,
-            outputartifact::Content::View(_) => true,
+            outputartifact::Content::View(_) | outputartifact::Content::InProcess(_) => true,
             _ => false,
         }
 }
@@ -4489,7 +4495,44 @@ impl Engine {
         opts: &'a ResultOptions,
     ) -> BoxedResultFuture<'a> {
         crate::engine::credential_flight::debug_assert_no_producer_flight("result_addr", addr);
-        self.result_addr_impl(rs, addr, outputs, opts, false)
+        // A dependency resolved by address is only keyed or counted: its
+        // bytes are fetched where they are read (`result_for`), on a miss
+        // only, so a consumer's cache hit fetches nothing.
+        if rs.parent().is_some() {
+            return self.result_addr_impl(rs, addr, outputs, opts, false);
+        }
+        self.result_readable(rs, addr, outputs, opts, false)
+    }
+
+    /// [`result_addr_impl`](Self::result_addr_impl) for a caller that reads or
+    /// materializes the files it is handed, so they are readable when it gets
+    /// them: a plugin asset nothing fetched yet, `addr`'s own or one a
+    /// transparent group collects, is fetched here. What a request asked for
+    /// (one target, or each of a selection's) and what a consumer reads of a
+    /// dep ([`result_for`](Self::result_for)) both come through here.
+    fn result_readable<'a>(
+        self: Arc<Self>,
+        rs: Arc<RequestState>,
+        addr: &'a Addr,
+        outputs: OutputMatcher,
+        opts: &'a ResultOptions,
+        no_files: bool,
+    ) -> BoxedResultFuture<'a> {
+        Box::pin(async move {
+            let res = self
+                .result_addr_impl(Arc::clone(&rs), addr, outputs, opts, no_files)
+                .await?;
+            use crate::engine::execute::{await_pending, pending_of};
+            let pending = pending_of(res.artifacts.iter().chain(&res.support_artifacts));
+            await_pending(&rs, pending, || format!("reading the outputs of {addr}"))
+                .await
+                .map_err(|e| match rs.parent() {
+                    None => surface_top(true, &rs, classify_failure(&rs, addr, e)),
+                    // The consumer's failure: it records and classifies it.
+                    Some(_) => e,
+                })?;
+            Ok(res)
+        })
     }
 
     /// A dep's result as a consumer referencing it as `r` reads it (D2): the
@@ -4498,7 +4541,22 @@ impl Engine {
     /// consumer-side read (staging, approval, `${read://}`, the runner host,
     /// the transparent merge), so what a consumer can take from a dep is what
     /// its key record holds (K1). `r`'s filters are the caller's to apply.
+    /// Its files are readable: a plugin asset is fetched first.
     pub(crate) fn result_for<'a>(
+        self: Arc<Self>,
+        rs: Arc<RequestState>,
+        r: &'a crate::engine::driver::TargetAddr,
+        opts: &'a ResultOptions,
+    ) -> BoxedResultFuture<'a> {
+        let outputs = crate::engine::meta::matcher_for(r);
+        self.result_readable(rs, &r.r#ref, outputs, opts, false)
+    }
+
+    /// [`result_for`](Self::result_for), the plugin assets in it not fetched,
+    /// for the two callers that hand the files on rather than read them:
+    /// staging, which waits for all its inputs at once, and the transparent
+    /// merge, whose result's reader waits.
+    pub(crate) fn result_for_unfetched<'a>(
         self: Arc<Self>,
         rs: Arc<RequestState>,
         r: &'a crate::engine::driver::TargetAddr,
@@ -5256,7 +5314,7 @@ impl Engine {
                         // from here, it reached only the end-of-run report.
                         Ok(()) | Err(_) => {
                             engine
-                                .result_addr_impl(rs, &addr, outputs, &opts, no_files)
+                                .result_readable(rs, &addr, outputs, &opts, no_files)
                                 .await
                         }
                     };

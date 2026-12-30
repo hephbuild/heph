@@ -441,6 +441,7 @@ const NO_DEPS: &[(&str, &str)] = &[
     ),
     ("oci.pull", "only unhashed credentials"),
     ("oci.tag", "as `oci.exists`"),
+    ("plugin", "names a file of a loaded plugin"),
     ("scratch", "declares a directory"),
     ("textfile", "its text is in its spec"),
 ];
@@ -815,6 +816,7 @@ impl Bench {
                 identifier: config_yaml::PluginIdentifier::Builtin(name.to_owned()),
                 options: Default::default(),
                 checksum: None,
+                remote_cache_writes: false,
             }])?;
         }
         let managed = |drivers: Vec<Box<dyn ManagedDriver>>| {
