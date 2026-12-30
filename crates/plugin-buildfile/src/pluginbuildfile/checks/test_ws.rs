@@ -1,7 +1,7 @@
 //! Fixtures for the load-walk tests: a temp workspace, the walk over it, and
 //! evaluation of the same package to hold the walk against.
 
-use super::loads::{LoadWalk, walk_package};
+use super::loads::{LoadWalk, ParsedLoads, walk_package};
 use crate::pluginbuildfile::provider::{PackageList, default_build_file_patterns};
 use crate::pluginbuildfile::run_file::{BuildFileLoader, RunResult};
 use hplugin::function::FunctionRegistry;
@@ -24,11 +24,18 @@ pub(super) fn ws(files: &[(&str, &str)]) -> TempDir {
     tmp
 }
 
-/// The load walk of `pkg`, with the default BUILD patterns.
+/// The load walk of `pkg`, with the default BUILD patterns and nothing parsed
+/// before it.
 pub(super) fn walk(root: &Path, pkg: &str) -> anyhow::Result<LoadWalk> {
+    walk_with(&ParsedLoads::default(), root, pkg)
+}
+
+/// [`walk`], sharing the parses in `parsed` with other walks.
+pub(super) fn walk_with(parsed: &ParsedLoads, root: &Path, pkg: &str) -> anyhow::Result<LoadWalk> {
     walk_package(
         root,
         &CachedWalker::disabled(),
+        parsed,
         pkg,
         &default_build_file_patterns(),
     )

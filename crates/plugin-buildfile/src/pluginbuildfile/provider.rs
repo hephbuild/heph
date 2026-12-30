@@ -1,4 +1,4 @@
-use crate::pluginbuildfile::checks::loads::walk_package;
+use crate::pluginbuildfile::checks::loads::{ParsedLoads, walk_package};
 use crate::pluginbuildfile::checks::targets::{self, CheckKind, ChecksOptions, ShadowedChecks};
 use crate::pluginbuildfile::run_file::{PkgEval, RunResult};
 use crate::pluginbuildfile::types::DriverKwargs;
@@ -176,6 +176,9 @@ pub struct Provider {
     /// evaluation (both top-level `run_pkg` and transitive `load(...)` resolution share
     /// the same cache, so a file is parsed at most once per provider lifetime).
     pub(crate) file_cache: Arc<Mutex<HashMap<PathBuf, Arc<RunResult>>>>,
+    /// What parsing each file gave the check targets' load walks, shared
+    /// between all of them. Unlike `file_cache` it never outlives an edit.
+    pub(crate) parsed_loads: Arc<ParsedLoads>,
     /// Sync cache: package directory → merged result across every matching BUILD file
     /// in that dir. Loaded once and reused by both `run_pkg` and `load("//pkg", ...)`.
     pub(crate) dir_cache: Arc<Mutex<HashMap<PathBuf, Arc<RunResult>>>>,
@@ -224,6 +227,7 @@ impl Provider {
             pkg_cache,
             packages: OnceLock::new(),
             file_cache: Arc::new(Mutex::new(HashMap::new())),
+            parsed_loads: Arc::default(),
             dir_cache: Arc::new(Mutex::new(HashMap::new())),
             loads: Arc::default(),
             functions: FunctionSource::default(),
@@ -326,10 +330,9 @@ impl Provider {
     }
 
     /// The spec of check `kind` in `pkg`: the package's load walk, run off
-    /// the async workers, then the kind's spec. The walk is not cached, so
-    /// it runs once per check target `get`: three times per package when all
-    /// three checks resolve (perf-measurement decides whether that needs a
-    /// cache).
+    /// the async workers, then the kind's spec. The walk runs once per check
+    /// target `get`, so three times per package when all three checks resolve,
+    /// and sees every edit; only its parses are shared (`parsed_loads`).
     async fn check_spec(
         &self,
         addr: &Addr,
@@ -338,11 +341,13 @@ impl Provider {
     ) -> anyhow::Result<TargetSpec> {
         let root = self.root.clone();
         let walker = Arc::clone(&self.walker);
+        let parsed = Arc::clone(&self.parsed_loads);
         let patterns = self.build_file_patterns.clone();
         let pkg = addr.package.as_str().to_string();
-        let walk = hcore::blocking::run(move || walk_package(&root, &walker, &pkg, &patterns))
-            .await
-            .with_context(|| format!("walking the loads of //{}", addr.package.as_str()))?;
+        let walk =
+            hcore::blocking::run(move || walk_package(&root, &walker, &parsed, &pkg, &patterns))
+                .await
+                .with_context(|| format!("walking the loads of //{}", addr.package.as_str()))?;
         match kind {
             CheckKind::LintCheck => {
                 let registry = self
@@ -2182,6 +2187,29 @@ provider_state(provider = "go", root = "src", strict = True)
             assert_eq!(f.driver(), Some(driver), "{name}");
             assert_eq!(f.has_codegen(), Some(codegen), "{name}");
         }
+    }
+
+    /// The provider's own walks share their parses: three checks in each of two
+    /// packages that load one file parse the three files once each.
+    #[tokio::test]
+    async fn checks_of_all_packages_share_their_parses() {
+        let build = "load(\"//lib/defs.star\", \"X\")\n";
+        let (_tmp, mut provider) = checks_ws(
+            &[
+                ("a/BUILD", build),
+                ("b/BUILD", build),
+                ("lib/defs.star", "X = 1\n"),
+            ],
+            true,
+        );
+        provider.parsed_loads = Arc::new(ParsedLoads::settled());
+        for pkg in ["a", "b"] {
+            for check in CHECKS {
+                get_check(&provider, pkg, check).await.expect("get");
+            }
+        }
+        let parses = &provider.parsed_loads.parses;
+        assert_eq!(parses.load(std::sync::atomic::Ordering::Relaxed), 3);
     }
 
     /// Every fact `list` reports for a check equals what `get` and the
