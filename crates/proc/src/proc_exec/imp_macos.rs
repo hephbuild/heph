@@ -1,4 +1,5 @@
-//! macOS subprocess pipeline: `std::process` + `std::thread` + `std::sync::mpsc`.
+//! macOS subprocess pipeline: `posix_spawn` ([`posix_macos`]; `std::process` for
+//! what that cannot start) + `std::thread` + `std::sync::mpsc`.
 //!
 //! No tokio types touch the spawn/drain/wait path. The only point where tokio
 //! is involved is `block_in_place` at the async boundary, so the calling task
@@ -15,7 +16,7 @@ use crate::process_watcher;
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TryRecvError};
 use hcore::hasync::Cancellable;
 use std::io::{self, Write as _};
-use std::process::{Child, ChildStdin, ExitStatus, Output};
+use std::process::{ChildStdin, ExitStatus, Output};
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -23,7 +24,7 @@ use std::sync::mpsc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use super::{CHUNK_SIZE, STREAM_DRAIN_CHUNKS, Spec, StreamId};
+use super::{CHUNK_SIZE, STREAM_DRAIN_CHUNKS, Spec, StreamId, posix_macos};
 
 /// Granularity for `recv_timeout` polls during `wait_or_cancel`. 100ms keeps
 /// CPU idle while still giving sub-second cancel response. Independent of
@@ -572,10 +573,9 @@ impl StdinPump {
     }
 }
 
-/// Live child handle. Internally owns the `std::process::Child` (whose Drop
-/// would orphan the process), plus drain thread join handles and the merged
-/// output channel. Consume via [`wait`](Self::wait) or [`wait_or_cancel`] to
-/// reap.
+/// Live child handle: the drain threads' join handles and the merged output
+/// channel. `process_watcher` reaps the process. Consume via
+/// [`wait`](Self::wait) or [`wait_or_cancel`] to learn how it ended.
 ///
 /// # Invariant: never poll a wait on the same task as [`OutputReader::recv`]
 ///
@@ -592,7 +592,6 @@ pub struct Handle {
     /// Spawned with `setsid`, so `pid` is also the id of a group that holds
     /// only the child's own descendants — the one a cancel kills.
     own_group: bool,
-    child: Option<Child>,
     stdin: Option<StdinPump>,
     output: Option<OutputReader>,
     drains: Vec<DrainHandle>,
@@ -643,7 +642,6 @@ impl Handle {
     ) -> io::Result<ExitStatus> {
         let rx = self.exit_rx.take().expect("exit_rx must be set by spawn()");
         let pid = self.pid;
-        drop(self.child.take());
         // Multi-thread: block_in_place + recv_timeout poll; no tokio waker.
         // Current-thread (tests): async try_recv + tokio::time::sleep poll
         // so sibling tasks can make progress on the single thread.
@@ -756,9 +754,15 @@ pub(super) fn spawn(spec: Spec) -> io::Result<Handle> {
 }
 
 fn spawn_with(spec: Spec, capacity: DrainCapacity) -> io::Result<Handle> {
-    let (mut cmd, own_group) = super::build_command(spec)?;
-    let mut child = cmd.spawn()?;
-    let pid = child.id() as i32;
+    let own_group = spec.setsid;
+    let mut child = match posix_macos::candidates(&spec) {
+        Some(candidates) => {
+            super::ensure_supervisor_for(&spec.program)?;
+            posix_macos::start(spec, &candidates)?
+        }
+        None => super::build_command(spec)?.0.spawn()?.into(),
+    };
+    let pid = child.pid;
 
     let stdin_pump = child.stdin.take().map(|s| StdinPump {
         inner: Arc::new(Mutex::new(Some(s))),
@@ -800,7 +804,6 @@ fn spawn_with(spec: Spec, capacity: DrainCapacity) -> io::Result<Handle> {
     Ok(Handle {
         pid,
         own_group,
-        child: Some(child),
         stdin: stdin_pump,
         output,
         drains,

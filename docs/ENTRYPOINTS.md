@@ -38,17 +38,19 @@ literal text handed to the program. Use `${src://<pkg>:<name>}` for a dep's
 path, or `driver = "bash"`, where the shell expands `$SRC_x` (single-quote a
 literal `$`, as in awk's `'$OUT'`).
 
-`approval` is refused on an entrypoint of any driver: running one never asks,
-since you start it yourself. To be asked before each run, put `approval = True`
-on a build target with `cache = False` and add it to the entrypoint's `deps`; a
-"no" there stops the run before the command starts. (Without `cache = False`,
-the target asks only when it is rebuilt.)
+`approval` works as on a build target, for any driver: heph asks before **each**
+run, once the deps are built (so an `approval.notice` can show one) and before
+the credentials, the sandbox and the command. A "no" ends the run with exit 1.
+`--shell` asks too; `--prepare` runs nothing and does not. `--auto-approve`
+answers yes. With no TUI (`--raw`, `--no-tui`, a script) heph never prompts and
+never reads your stdin: without `--auto-approve` the run is refused. `--raw`
+does not print the notice; `HEPH_LOG=info` brings it back, on stderr.
 
-`transitive` is refused the same way: it is for the targets that depend on this
-one, and nothing can depend on an entrypoint. What the entrypoint's own run
-needs goes in its own `deps`, `tools` and `env`. (`hash_deps` is accepted: its
-targets are built before the command starts, but the command does not see their
-files.)
+`transitive` is refused on an entrypoint of any driver: it is for the targets
+that depend on this one, and nothing can depend on an entrypoint. What the
+entrypoint's own run needs goes in its own `deps`, `tools` and `env`.
+(`hash_deps` is accepted: its targets are built before the command starts, but
+the command does not see their files.)
 
 A field added to `target()`, or to the `exec`/`bash` options, does not compile
 until it is decided what an entrypoint does with it: in
@@ -213,10 +215,10 @@ The exit status is the tool's own (see below). An agent's stdio is usually not a
 it would inherit without the flag too; `--raw` also drops the progress, and holds
 on a terminal as well.
 
-With no TUI, an `approval`-gated target in the closure is refused unless you pass
-`--auto-approve`. An entrypoint's stdout is the program's, so its JSON never
-goes there: `heph run --json` of one is refused before it runs (exit 2).
-`--json-out PATH` writes it to a file instead, beside the program's own
+With no TUI, an entrypoint with `approval`, or a gated target in its closure, is
+refused unless you pass `--auto-approve`. An entrypoint's stdout is the
+program's, so its JSON never goes there: `heph run --json` of one is refused
+before it runs (exit 2). `--json-out PATH` writes it to a file instead, beside the program's own
 output: a record for each dependency that failed, then the entrypoint's own,
 last (see `docs/JSON_OUTPUT.md`). `--prepare`, which runs nothing, has a
 record of its own (below).

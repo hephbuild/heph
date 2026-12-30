@@ -127,6 +127,8 @@ mod runtime_read;
 mod sandbox_pool;
 mod scratch;
 mod source_location;
+#[cfg(target_os = "macos")]
+mod spawn_without_fork;
 mod suggestions;
 mod tool_env;
 mod validate;

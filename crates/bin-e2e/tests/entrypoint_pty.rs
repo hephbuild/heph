@@ -383,6 +383,58 @@ fn entrypoint_tui_pauses_for_tool() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Answer the approval of `//gated:<target>` on the TUI with `key`.
+fn answer(pty: &mut Pty, target: &str, key: &[u8]) {
+    pty.wait_for(&format!("approval required: //gated:{target}"), DEADLINE);
+    pty.send(b"\r");
+    pty.wait_for("y approve", DEADLINE);
+    // The view takes no decision in its first half second.
+    std::thread::sleep(Duration::from_millis(600));
+    pty.send(key);
+}
+
+/// An entrypoint's `approval` is answered on the TUI, from the keyboard, before
+/// the tool gets the terminal: what is typed next is the tool's, and what was
+/// piped in never answers. A "no" runs nothing.
+#[test]
+fn approval_is_answered_before_the_tool_gets_the_terminal() -> anyhow::Result<()> {
+    let dist = Dist::locate();
+    let ws = workspace()?;
+    ws.write(
+        "gated/BUILD",
+        r#"target(name = "reads", driver = "bash", entrypoint = True, approval = True, run = """
+echo "tool-""ready"
+read -r line
+echo "typed-[$line]"
+""")
+target(name = "copy", driver = "bash", entrypoint = True, approval = True, run = "cat")
+"#,
+    )?;
+
+    let (pty, status) = run_held(&dist, &ws, r#""$HEPH" run //gated:reads"#, &[], |pty| {
+        answer(pty, "reads", b"y");
+        pty.wait_for("tool-ready", DEADLINE);
+        pty.send(b"hello\n");
+        pty.wait_for("typed-[hello]", DEADLINE);
+    });
+    assert_eq!(status, 0, "{}", pty.seen());
+
+    let dir = tempfile::tempdir()?;
+    for (key, want_status, want) in [(b"y", 0, "n\nN\n"), (b"n", 1, "")] {
+        let out = dir.path().join("out");
+        let (pty, status) = run_held(
+            &dist,
+            &ws,
+            r#"printf 'n\nN\n' | "$HEPH" run //gated:copy > "$OUT""#,
+            &[("OUT", &out.to_string_lossy())],
+            |pty| answer(pty, "copy", key),
+        );
+        assert_eq!(status, want_status, "{}", pty.seen());
+        assert_eq!(std::fs::read_to_string(&out)?, want, "{}", pty.seen());
+    }
+    Ok(())
+}
+
 /// The terminal's Ctrl-C is the tool's (N4a): a tool that traps SIGINT and
 /// keeps running sees each press exactly once — the kernel delivers it, and
 /// the relay skips it — heph prints nothing about it and does not exit 130,

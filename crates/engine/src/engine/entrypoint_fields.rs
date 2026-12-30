@@ -8,7 +8,7 @@
 
 use crate::engine::driver::sandbox::SandboxParts;
 use crate::engine::driver::targetdef::TargetDef;
-use crate::engine::provider::{Approval, TargetMeta, TargetSpec};
+use crate::engine::provider::{TargetMeta, TargetSpec};
 
 /// Refuse what `spec` and `def` declare and an entrypoint would ignore without
 /// a word. Nothing to check for a target that is built.
@@ -32,40 +32,22 @@ pub(crate) fn validate(
         // Used: a query selects an entrypoint by them.
         labels: _,
         transitive,
-        approval,
+        // Used: `Engine::invoke` asks before each run.
+        approval: _,
         // Used: where a diagnostic points.
         source: _,
     } = spec;
-    let refuse = |field: &str, why: &str| {
-        anyhow::anyhow!(
-            "`{field}` is not accepted on {addr}, an entrypoint (`entrypoint = True`): {why}"
-        )
-    };
 
-    // The gate stands before a build, and an entrypoint is never built.
-    let Approval {
-        required,
-        // Checked for a target that asks; without `required` it does nothing
-        // on any target.
-        notice: _,
-    } = approval;
-    if *required {
-        return Err(refuse(
-            "approval",
-            "running one never asks. Drop `approval`; to be asked before each run, put it on a \
-             build target with `cache = False` and add that target to the entrypoint's `deps`",
-        ));
-    }
     // Merged into the targets that depend on this one, and an entrypoint is
     // refused as anybody's input.
     let SandboxParts { tools, deps, env } = transitive.parts();
     if !(tools.is_empty() && deps.is_empty() && env.is_empty()) {
-        return Err(refuse(
-            "transitive",
-            "it is for the targets that depend on this one, and nothing can depend on an \
-             entrypoint. Drop `transitive`; what the entrypoint's own run needs goes in its own \
-             options, such as `deps`",
-        ));
+        anyhow::bail!(
+            "`transitive` is not accepted on {addr}, an entrypoint (`entrypoint = True`): it is \
+             for the targets that depend on this one, and nothing can depend on an entrypoint. \
+             Drop `transitive`; what the entrypoint's own run needs goes in its own options, \
+             such as `deps`"
+        );
     }
 
     if let Some(meta) = meta {
@@ -132,10 +114,6 @@ mod tests {
         validate(&spec, None, &def).map_err(|e| e.to_string())
     }
 
-    fn approval(required: bool) -> impl FnOnce(&mut TargetSpec) {
-        move |spec| spec.approval.required = required
-    }
-
     fn transitive(spec: &mut TargetSpec) {
         spec.transitive.push_dep(Dep::default());
     }
@@ -144,16 +122,6 @@ mod tests {
     /// only for a field that is set.
     #[test]
     fn a_field_without_effect_is_refused_with_what_to_do_instead() {
-        assert_eq!(
-            check(approval(true), true),
-            Err(
-                "`approval` is not accepted on //p:dev, an entrypoint (`entrypoint = True`): \
-                 running one never asks. Drop `approval`; to be asked before each run, put it on \
-                 a build target with `cache = False` and add that target to the entrypoint's \
-                 `deps`"
-                    .to_owned()
-            )
-        );
         assert_eq!(
             check(transitive, true),
             Err(
@@ -165,9 +133,7 @@ mod tests {
             )
         );
 
-        assert_eq!(check(approval(false), true), Ok(()));
         assert_eq!(check(|s| s.transitive = Sandbox::default(), true), Ok(()));
-        assert_eq!(check(approval(true), false), Ok(()));
         assert_eq!(check(transitive, false), Ok(()));
     }
 }

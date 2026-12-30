@@ -1523,8 +1523,8 @@ impl App for RunApp {
             discovery: Discovery::keep_going_unless(self.fail_fast, &gaps),
         };
         // In the interactive TUI the prompt renders on the live view and `y`/`n`
-        // resolve it; otherwise the notice prints to stderr and the decision is
-        // read from the terminal (or auto-approved).
+        // resolve it; otherwise the notice is logged to stderr and the answer is
+        // `--auto-approve`, never a prompt: stdin is an entrypoint's program's.
         let approval: Arc<dyn crate::engine::approval::ApprovalHandler> = if ctx.interactive() {
             // Decision lines straight to the TUI's sink, so they keep their
             // colour and carry no log level.

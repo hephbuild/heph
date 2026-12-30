@@ -1,9 +1,10 @@
 //! Off-tokio subprocess pipeline.
 //!
 //! On macOS, every step of the subprocess lifecycle (spawn, stdin pump,
-//! stdout/stderr drain, wait, kill) runs on `std::process` + `std::thread` +
-//! `std::sync::mpsc`. The only point that touches the tokio runtime is the
-//! final boundary, where the calling task synchronously parks via
+//! stdout/stderr drain, wait, kill) runs on `posix_spawn` (`posix_macos`; a few
+//! children still on `std::process`) + `std::thread` + `std::sync::mpsc`. The
+//! only point that touches the tokio runtime is the final boundary, where the
+//! calling task synchronously parks via
 //! `block_in_place(|| std_rx.recv_timeout(..))` on a kernel condvar.
 //!
 //! **The macOS waker hazard.** Tokio's cross-thread wake path on macOS is
@@ -46,6 +47,8 @@ use std::process::{Output, Stdio};
 mod imp_macos;
 #[cfg(target_os = "macos")]
 use imp_macos as imp;
+#[cfg(target_os = "macos")]
+mod posix_macos;
 
 #[cfg(not(target_os = "macos"))]
 mod imp_linux;
@@ -183,9 +186,9 @@ pub struct Spec {
     pub stdin: StdioSpec,
     pub stdout: StdioSpec,
     pub stderr: StdioSpec,
-    /// If true, `pre_exec` calls `setsid()` so the child becomes session
-    /// leader (pgid == pid). Required for PTY ctty assignment and for the
-    /// supervisor's `killpg` to reap the whole tree.
+    /// If true, the child is started as a session leader (`setsid`, so pgid ==
+    /// pid). Required for PTY ctty assignment and for the supervisor's `killpg`
+    /// to reap the whole tree.
     pub setsid: bool,
     /// If true, `pre_exec` calls `ioctl(0, TIOCSCTTY, 0)` to make the child's
     /// controlling terminal point at the inherited stdin fd. Only meaningful
@@ -236,8 +239,9 @@ fn ensure_supervisor_for(program: &std::path::Path) -> io::Result<()> {
 /// started before this returns (see [`ensure_supervisor_for`]), so the
 /// caller only has to spawn it.
 ///
-/// Both platforms spawn from this one builder, so the child gets the same
-/// argv, environment, cwd, descriptors and fork-time setup on each.
+/// Linux spawns everything from this builder. macOS does so only for what
+/// `posix_macos` leaves to a `fork`, and `a_child_is_started_as_std_does` there
+/// holds the two ways to giving the child the same.
 fn build_command(spec: Spec) -> io::Result<(std::process::Command, bool)> {
     use std::os::unix::process::CommandExt as _;
 

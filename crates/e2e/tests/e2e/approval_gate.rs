@@ -1,5 +1,6 @@
 #![expect(
     clippy::panic_in_result_fn,
+    clippy::panic,
     reason = "restriction/style lints scoped to production code; tests are exempt"
 )]
 
@@ -18,9 +19,14 @@ use hcore::process::Exit;
 use heph::engine::approval::{
     ApprovalHandler, ApprovalRequest, read_notice_capped, read_notice_from_store,
 };
-use heph::engine::{Config, Engine, InvokeOutcome, InvokeRequest, OutputMatcher, ResultOptions};
+use heph::engine::error::ApprovalDeniedError;
+use heph::engine::{
+    Config, Engine, InvocationId, InvokeOutcome, InvokeRequest, OutputMatcher, PrepareRequest,
+    ResultOptions,
+};
 use heph::htaddr::parse_addr;
 use heph::{pluginbuildfile, pluginexec};
+use hplugin::driver::EndpointBinding;
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -374,27 +380,65 @@ async fn invoke_dev(
     engine: &Arc<Engine>,
     approve: bool,
 ) -> anyhow::Result<(anyhow::Result<InvokeOutcome>, Vec<String>, bool)> {
-    let caller = tempfile::tempdir()?;
-    let out = caller.path().join("ran");
-    let handler = Arc::new(Answering {
+    let handler = answering(approve);
+    let (outcome, ran) = invoke_dev_with(engine, Some(handler.clone()), false).await?;
+    Ok((outcome, handler.take_asked(), ran))
+}
+
+fn answering(approve: bool) -> Arc<Answering> {
+    Arc::new(Answering {
         approve,
         asked: Mutex::new(Vec::new()),
-    });
+    })
+}
+
+impl Answering {
+    fn take_asked(&self) -> Vec<String> {
+        std::mem::take(&mut *self.asked.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+}
+
+/// [`invoke_dev`] with any handler, or none, and `--shell`.
+async fn invoke_dev_with(
+    engine: &Arc<Engine>,
+    handler: Option<Arc<dyn ApprovalHandler>>,
+    shell: bool,
+) -> anyhow::Result<(anyhow::Result<InvokeOutcome>, bool)> {
+    let caller = tempfile::tempdir()?;
+    let out = caller.path().join("ran");
     let rs = engine.new_state_full(
         true,
         None,
         hcore::pending::Pending::new_counter(),
         Engine::DEFAULT_LOG_TAIL_LINES,
-        Some(handler.clone()),
+        handler,
     );
     let env = vec![
         ("PATH".into(), "/usr/bin:/bin".into()),
         ("HEPH_TEST_OUT".into(), out.as_os_str().to_owned()),
     ];
-    let req = InvokeRequest::new(parse_addr("//p:dev")?, caller.path(), env);
+    let req = InvokeRequest::new(parse_addr("//p:dev")?, caller.path(), env).with_shell(shell);
     let outcome = Arc::clone(engine).invoke(rs, req).await;
-    let asked = std::mem::take(&mut *handler.asked.lock().unwrap_or_else(PoisonError::into_inner));
-    Ok((outcome, asked, out.exists()))
+    Ok((outcome, out.exists()))
+}
+
+/// `outcome` is `//p:dev` refused at its own gate: the type and the words a
+/// denied build fails with.
+fn assert_denied(what: &str, outcome: anyhow::Result<InvokeOutcome>) {
+    let Ok(InvokeOutcome::Failed(e)) = outcome else {
+        panic!("{what}: a refused approval must fail the run: {outcome:?}");
+    };
+    let denied = e.downcast_ref::<ApprovalDeniedError>();
+    assert_eq!(
+        denied.map(|d| d.addr.format()).as_deref(),
+        Some("//p:dev"),
+        "{what}: {e:#}"
+    );
+    assert_eq!(
+        format!("{e:#}"),
+        "approval //p:dev: approval denied for //p:dev",
+        "{what}"
+    );
 }
 
 fn dev_workspace(build: &str) -> anyhow::Result<(hcore::fsutil::TempDir, Arc<Engine>)> {
@@ -405,62 +449,189 @@ fn dev_workspace(build: &str) -> anyhow::Result<(hcore::fsutil::TempDir, Arc<Eng
     Ok((ws, engine))
 }
 
-/// An entrypoint's run never reaches the gate, so one that declares `approval`
-/// is refused with its def, in either spelling: before, it ran unasked.
-#[tokio::test]
-async fn approval_on_an_entrypoint_is_refused() -> anyhow::Result<()> {
-    for approval in [
-        "True",
-        r#"{"required": True}"#,
-        r#"{"required": True, "notice": ["plan"]}"#,
-        // The notice is not the mistake to report.
-        r#"{"required": True, "notice": ["nope"]}"#,
-    ] {
-        let (_ws, engine) = dev_workspace(&format!(
-            r#"
+/// `//p:dev`, an entrypoint with a dep it names `plan`, and `approval`.
+fn gated_dev(approval: &str) -> String {
+    format!(
+        r#"
 target(name = "plan", driver = "bash", run = "echo plan > $OUT", out = "plan.txt")
 target(name = "dev", driver = "bash", entrypoint = True, deps = {{"plan": ":plan"}},
        approval = {approval}, run = 'echo ran > "$HEPH_TEST_OUT"')
 "#
-        ))?;
-        let (outcome, asked, ran) = invoke_dev(&engine, true).await?;
-        assert!(
-            !ran,
-            "approval = {approval}: the program ran, and what asked first was {asked:?}"
-        );
-        let err = match outcome {
-            Err(e) => format!("{e:#}"),
-            Ok(outcome) => panic!("approval = {approval}: not refused with the def: {outcome:?}"),
-        };
-        assert!(
-            err.contains("`approval` is not accepted on //p:dev, an entrypoint"),
-            "approval = {approval}: {err}"
-        );
+    )
+}
 
-        // The def itself is refused: what validating or inspecting reads.
-        let Err(def) = Arc::clone(&engine)
-            .get_def(engine.new_state(), &parse_addr("//p:dev")?)
-            .await
-        else {
-            panic!("approval = {approval}: the def resolved");
-        };
-        let def = format!("{def:#}");
-        assert!(
-            def.contains("`approval` is not accepted on //p:dev, an entrypoint"),
-            "approval = {approval}: {def}"
-        );
+const SPELLINGS: [&str; 2] = ["True", r#"{"required": True}"#];
 
-        // Its neighbours in the file are not.
-        Arc::clone(&engine)
-            .result_addr(
-                engine.new_state(),
-                &parse_addr("//p:plan")?,
-                OutputMatcher::All,
-                &ResultOptions::default(),
-            )
-            .await
-            .with_context(|| format!("approval = {approval}: //p:plan"))?;
+/// An entrypoint's own `approval` asks once before each run, in either
+/// spelling: nothing is remembered from one run to the next.
+#[tokio::test]
+async fn an_entrypoint_with_approval_asks_before_every_run() -> anyhow::Result<()> {
+    for approval in SPELLINGS {
+        let (_ws, engine) = dev_workspace(&gated_dev(approval))?;
+        for run in ["first", "second"] {
+            let (outcome, asked, ran) = invoke_dev(&engine, true).await?;
+            assert!(
+                matches!(outcome, Ok(InvokeOutcome::Exited(Exit::Code(0)))),
+                "approval = {approval}, {run} run: {outcome:?}"
+            );
+            assert_eq!(asked, ["//p:dev"], "approval = {approval}, {run} run");
+            assert!(ran, "approval = {approval}, {run} run: it did not run");
+        }
     }
+    Ok(())
+}
+
+/// A "no" ends the run before the program starts, as a denied build ends.
+#[tokio::test]
+async fn a_no_stops_an_entrypoint() -> anyhow::Result<()> {
+    for approval in SPELLINGS {
+        let (_ws, engine) = dev_workspace(&gated_dev(approval))?;
+        let (outcome, asked, ran) = invoke_dev(&engine, false).await?;
+        assert_eq!(asked, ["//p:dev"], "approval = {approval}");
+        assert!(!ran, "approval = {approval}: the program ran after a no");
+        assert_denied(approval, outcome);
+    }
+    Ok(())
+}
+
+/// Nobody to ask is a refusal too, never a run nobody approved.
+#[tokio::test]
+async fn an_entrypoint_with_approval_and_nobody_to_ask_does_not_run() -> anyhow::Result<()> {
+    let (_ws, engine) = dev_workspace(&gated_dev("True"))?;
+    let (outcome, ran) = invoke_dev_with(&engine, None, false).await?;
+    assert!(!ran, "the program ran unasked");
+    let Ok(InvokeOutcome::Failed(e)) = outcome else {
+        panic!("nobody to ask must fail the run: {outcome:?}");
+    };
+    let e = format!("{e:#}");
+    assert!(
+        e.contains("//p:dev requires approval") && e.contains("--auto-approve"),
+        "{e}"
+    );
+    Ok(())
+}
+
+/// The shell opens in the entrypoint's sandbox, with its credentials: it is
+/// asked for like a run.
+#[tokio::test]
+async fn a_shell_into_an_entrypoint_asks() -> anyhow::Result<()> {
+    let (_ws, engine) = dev_workspace(&gated_dev("True"))?;
+    let handler = answering(false);
+    let (outcome, _) = invoke_dev_with(&engine, Some(handler.clone()), true).await?;
+    assert_eq!(handler.take_asked(), ["//p:dev"]);
+    assert_denied("--shell", outcome);
+    Ok(())
+}
+
+/// `--prepare` builds the deps and runs nothing, so it asks nothing.
+#[tokio::test]
+async fn preparing_an_entrypoint_does_not_ask() -> anyhow::Result<()> {
+    let (_ws, engine) = dev_workspace(&gated_dev("True"))?;
+    let handler = answering(false);
+    let rs = engine.new_state_full(
+        true,
+        None,
+        hcore::pending::Pending::new_counter(),
+        Engine::DEFAULT_LOG_TAIL_LINES,
+        Some(handler.clone()),
+    );
+    Arc::clone(&engine)
+        .prepare_invocation(
+            rs,
+            PrepareRequest::new(
+                parse_addr("//p:dev")?,
+                Vec::new(),
+                EndpointBinding::default(),
+                InvocationId::new("prep")?,
+            ),
+        )
+        .await?;
+    assert!(handler.take_asked().is_empty());
+    Ok(())
+}
+
+/// The notice of an entrypoint is a dep's output, built by the time it asks.
+#[tokio::test]
+async fn an_entrypoints_notice_shows_its_dep() -> anyhow::Result<()> {
+    let (_ws, engine) = dev_workspace(&gated_dev(r#"{"required": True, "notice": ["plan"]}"#))?;
+    let handler = Arc::new(Recording {
+        cap: None,
+        seen: Mutex::new(Vec::new()),
+    });
+    let (outcome, ran) = invoke_dev_with(&engine, Some(handler.clone()), false).await?;
+    assert!(ran, "{outcome:?}");
+    let seen = handler.seen.lock().unwrap_or_else(PoisonError::into_inner);
+    let [seen] = &seen[..] else {
+        panic!("asked {} times", seen.len());
+    };
+    assert_eq!(seen.req.addr, "//p:dev");
+    assert_eq!(seen.req.notices[0].name, "plan");
+    assert_eq!(seen.texts, [Some("plan\n".to_owned())]);
+    Ok(())
+}
+
+/// A notice naming no dep fails with the def, as a build target's does.
+#[tokio::test]
+async fn an_entrypoints_notice_naming_no_dep_fails_with_the_def() -> anyhow::Result<()> {
+    let (_ws, engine) = dev_workspace(&gated_dev(r#"{"required": True, "notice": ["nope"]}"#))?;
+    let Err(def) = Arc::clone(&engine)
+        .get_def(engine.new_state(), &parse_addr("//p:dev")?)
+        .await
+    else {
+        panic!("the def resolved");
+    };
+    let def = format!("{def:#}");
+    assert!(
+        def.contains("approval notice `nope` names no input of //p:dev; it can name `plan`"),
+        "{def}"
+    );
+    Ok(())
+}
+
+/// A "no" comes before the run takes anything: its credential, its scratch
+/// directory and its sandbox. The "yes" after it takes all three, so the
+/// three observations can see one.
+#[tokio::test]
+async fn a_no_takes_no_credential_scratch_or_sandbox() -> anyhow::Result<()> {
+    let ws = crate::common::Workspace::new();
+    let marker = ws.dir.path().join("acquired");
+    ws.write_build_file(
+        "auth",
+        &format!(
+            r#"target(name = "c", driver = "auth.credential",
+       sources = [heph.auth.exec(["sh", "-c", "touch '{}'; printf '{{\"token\":\"tok\"}}'"],
+           fields = {{"token": "token"}})],
+       present = {{"env": {{"TOKEN": "${{token}}"}}}})"#,
+            marker.display()
+        ),
+    );
+    ws.write_build_file(
+        "p",
+        r#"
+target(name = "s", driver = "scratch", env = "MYCACHE")
+target(name = "dev", driver = "bash", entrypoint = True, approval = True,
+       credentials = ["//auth:c"], scratch = [":s"], workdir = "sandbox",
+       run = 'echo "$TOKEN" > "$HEPH_TEST_OUT"')
+"#,
+    );
+    let home = &ws.engine.home;
+    let taken = || {
+        [
+            marker.exists(),
+            home.join("scratch").exists(),
+            home.join("sandbox/p/__invoke").exists(),
+        ]
+    };
+
+    let (outcome, asked, ran) = invoke_dev(&ws.engine, false).await?;
+    assert_eq!(asked, ["//p:dev"]);
+    assert!(!ran);
+    assert_denied("no", outcome);
+    assert_eq!(taken(), [false; 3], "credential, scratch, sandbox");
+
+    let (outcome, _, ran) = invoke_dev(&ws.engine, true).await?;
+    assert!(ran, "{outcome:?}");
+    assert_eq!(taken(), [true; 3], "credential, scratch, sandbox");
     Ok(())
 }
 
@@ -485,9 +656,9 @@ target(name = "dev", driver = "bash", entrypoint = True, approval = {approval},
     Ok(())
 }
 
-/// What the refusal says to do instead works: a gated dep with `cache = False`
-/// asks before every run of the entrypoint, and a "no" stops the run before
-/// the program starts.
+/// A gated dep with `cache = False` asks before every run of an entrypoint
+/// that has no `approval` of its own, and a "no" stops the run before the
+/// program starts.
 #[tokio::test]
 async fn a_gated_dep_asks_before_every_run_of_an_entrypoint() -> anyhow::Result<()> {
     let (_ws, engine) = dev_workspace(

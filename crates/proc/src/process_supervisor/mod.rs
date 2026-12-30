@@ -279,10 +279,10 @@ fn spawn_sidecar(exe: &std::path::Path, child_end: &std::os::fd::OwnedFd) -> any
 }
 
 /// An initialised `posix_spawn_file_actions_t`, destroyed on drop.
-struct SpawnFileActions(libc::posix_spawn_file_actions_t);
+pub(crate) struct SpawnFileActions(pub(crate) libc::posix_spawn_file_actions_t);
 
 impl SpawnFileActions {
-    fn new() -> anyhow::Result<Self> {
+    pub(crate) fn new() -> anyhow::Result<Self> {
         // SAFETY: a zeroed value is a valid argument to `*_init`, which fully
         // initialises it (the type is a pointer on macOS, a struct on Linux).
         let mut raw: libc::posix_spawn_file_actions_t = unsafe { std::mem::zeroed() };
@@ -304,10 +304,10 @@ impl Drop for SpawnFileActions {
 }
 
 /// An initialised `posix_spawnattr_t`, destroyed on drop.
-struct SpawnAttr(libc::posix_spawnattr_t);
+pub(crate) struct SpawnAttr(pub(crate) libc::posix_spawnattr_t);
 
 impl SpawnAttr {
-    fn new() -> anyhow::Result<Self> {
+    pub(crate) fn new() -> anyhow::Result<Self> {
         // SAFETY: as for `SpawnFileActions::new`.
         let mut raw: libc::posix_spawnattr_t = unsafe { std::mem::zeroed() };
         // SAFETY: `raw` is writable and not yet initialised.
