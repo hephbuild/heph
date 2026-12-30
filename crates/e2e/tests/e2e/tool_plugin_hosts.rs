@@ -131,11 +131,14 @@ impl Hosted {
         lines.iter().map(|line| self.short(line)).collect()
     }
 
-    /// `text` without what differs by machine and run.
+    /// `text` without what differs by machine and run, and by heph's newest protocol number.
     fn short(&self, text: &str) -> String {
         let library = library();
         let file = library.file_name().expect("its name").to_string_lossy();
         let root = format!("{}/", self.0.root.display());
+        let heph = hplugin_abi::protocol::heph_hello("heph").expect("its hello");
+        let newest = format!("ok, protocol {}", heph.max);
+        let text = text.replace(&newest, "ok, protocol <newest>");
         text.replace(&root, "").replace(&*file, "<lib>")
     }
 
@@ -157,7 +160,7 @@ async fn a_guest_and_its_host_are_shown() {
         "  manifest   every/plugin.json, local (live)",
         "  code       code  local (live)",
         "  runs on    files.here (plugin \"files\" 1.0.0)  requires 1",
-        "  status     ok, protocol 1",
+        "  status     ok, protocol <newest>",
         "  driver     every.also_makes",
         "  driver     every.makes",
         "  driver     every.tells",
@@ -196,7 +199,7 @@ async fn a_guest_and_its_host_are_shown() {
         "  Says it",
         "  code  code  local (live)",
         "  runs on  files.here (plugin \"files\" 1.0.0)  requires 1",
-        "  status  ok, protocol 1",
+        "  status  ok, protocol <newest>",
         "  asset  note  note  local (live)",
         "loads",
     ];
@@ -210,7 +213,7 @@ async fn a_guest_and_its_host_are_shown() {
         "plugin files 1.0.0 (files/plugin.json)",
         "  Runs plugins that are files",
         "  code  <lib>  local (live)",
-        "  status  ok, protocol 1",
+        "  status  ok, protocol <newest>",
         "  host  files.here",
         "    runs  providers, drivers, functions",
         "    accepts  level 1",
