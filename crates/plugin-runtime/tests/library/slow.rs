@@ -73,11 +73,14 @@ async fn a_slow_create_of_a_guest_is_named() {
     started.await.expect("no panic").expect("a guest");
 }
 
-/// Lets [`Gated`] answer.
+/// Lets [`Gated`] say that it opens nothing.
 static GOES_ON: Semaphore = Semaphore::const_new(0);
 
-/// A host that opens nothing, and says so once it may. It is by hand, since nothing of an
-/// [`Adapter`](plugin_sdk::host::Adapter)'s author runs in `open`.
+/// Lets [`Gated`] say that it can run a plugin.
+static ANSWERS: Semaphore = Semaphore::const_new(0);
+
+/// A host that can run every plugin and opens none, and says so once it may. It is by hand, since
+/// nothing of an [`Adapter`](plugin_sdk::host::Adapter)'s author runs in `open`.
 struct Gated;
 
 impl host::Host for Gated {
@@ -88,7 +91,12 @@ impl host::Host for Gated {
         _: pb::CheckRequiresRequest,
         _: Cx,
     ) -> anyhow::Result<pb::CheckRequiresReply> {
-        anyhow::bail!("nobody asks")
+        let _answers = ANSWERS.acquire().await?;
+        let fits = pb::check_requires_reply::Fits::default();
+        Ok(pb::CheckRequiresReply {
+            answer: Some(fits.into()),
+            ..Default::default()
+        })
     }
 
     async fn open(
@@ -178,4 +186,28 @@ async fn a_slow_open_of_a_guest_is_named() {
     let why = format!("{why:#}");
     assert!(why.ends_with("it opens nothing"), "{why}");
     assert_eq!(said("slow_to_open"), ["still starting", "not opened"]);
+}
+
+/// The first question to a host, which is asked before it opens anything.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_host_that_is_slow_to_say_what_it_can_run_is_named() {
+    listen();
+    let home = tempfile::tempdir().expect("a home");
+    let own = linked::<ByHand>(&given("by_hand", home.path()), Handle::current());
+    let host = Arc::new(own.expect("a plugin").hosts.remove(0));
+    let asked = tokio::task::spawn_blocking({
+        let host = host.clone();
+        move || host.check_requires_slow_after("slow_to_fit", &json!(1), Duration::ZERO)
+    });
+    until_said("slow_to_fit", &["still starting"]).await;
+    ANSWERS.add_permits(1);
+    asked.await.expect("no panic").expect("it fits");
+    assert_eq!(said("slow_to_fit"), ["still starting"]);
+    let line = r#"still starting plugin "slow_to_fit" on host "by_hand.gated""#;
+    let lines = LINES.lock().expect("the lines").clone();
+    assert!(lines.iter().any(|(_, _, said)| said == line), "{lines:?}");
+
+    let in_time = host.check_requires("fits_in_time", &json!(1));
+    in_time.expect("it fits");
+    assert_eq!(said("fits_in_time"), [""; 0]);
 }

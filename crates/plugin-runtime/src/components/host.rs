@@ -165,19 +165,51 @@ impl RemoteHost {
     /// In the error is a [`RequiresError`] if it cannot, or a [`Refused`] of the host's own plugin if it
     /// gave no answer. It waits as [`load`](crate::load::load) does.
     pub fn check_requires(&self, plugin: &str, requires: &serde_json::Value) -> anyhow::Result<()> {
+        self.asked(plugin, requires, STILL_STARTING)
+    }
+
+    /// For tests: [`check_requires`](Self::check_requires), and what it logs of a slow answer comes
+    /// `after` that long.
+    #[cfg(feature = "test-support")]
+    pub fn check_requires_slow_after(
+        &self,
+        plugin: &str,
+        requires: &serde_json::Value,
+        after: Duration,
+    ) -> anyhow::Result<()> {
+        self.asked(plugin, requires, after)
+    }
+
+    fn asked(
+        &self,
+        plugin: &str,
+        requires: &serde_json::Value,
+        after: Duration,
+    ) -> anyhow::Result<()> {
         use pb::check_requires_reply::Answer;
         let request = pb::CheckRequiresRequest {
             plugin: Some(plugin.to_owned()),
             requires: Some(requires.to_string()),
             ..Default::default()
         };
-        let answer = wait_for(self.handle.check_requires(request));
+        let starting = self.starting(plugin, &self.caller.runtime, after);
+        let answer = starting.wait_for(self.handle.check_requires(request));
         let answer = answer.and_then(|reply| reply.answer.context("it gave no answer"));
         let broken = |why| self.broken(&format!("whether it can run the plugin {plugin:?}"), why);
         match answer.map_err(broken)? {
             Answer::Fits(_) => Ok(()),
             Answer::Unmet(why) => Err(RequiresError::Unmet(why).into()),
             Answer::Misshapen(why) => Err(RequiresError::Misshapen(why).into()),
+        }
+    }
+
+    /// The start of the guest `plugin`, whose timer `on` has.
+    fn starting(&self, plugin: &str, on: &Handle, after: Duration) -> Starting {
+        Starting {
+            plugin: plugin.to_owned(),
+            host: Some(self.full_name.clone()),
+            after,
+            on: on.clone(),
         }
     }
 
@@ -241,12 +273,7 @@ impl RemoteHost {
             assets: files(load, entries, &runtime).context(NotCreated(plugin.to_owned()))?,
             ..Default::default()
         };
-        let starting = Starting {
-            plugin: plugin.to_owned(),
-            host: Some(host.to_owned()),
-            after,
-            on: runtime.clone(),
-        };
+        let starting = self.starting(plugin, &runtime, after);
         let between = Over::host(agree::Host {
             name: host,
             carries: &self.says.carries,
