@@ -2,24 +2,29 @@
 //! send, so the plugin is made of the protocol's own functions, and linked in.
 
 use super::engine::{made, provides, target};
+use super::hosted::{Gone, entries, known_as};
 use super::*;
 use hdriver_support::driver_managed::ManagedDriver;
 use hengine::engine::engine::PluginDriver;
 use hplugin::driver::targetdef::{CacheConfig, TargetDef};
 use hplugin::driver::{DriverSchema, RunResponse};
 use plugin_abi::agree::{Hello, PluginId};
+use plugin_abi::capi::Entry;
 use plugin_abi::convert::def::target_def_to_pb;
 use plugin_abi::convert::run::attached::{Event as RunEvent, event_to_pb};
 use plugin_abi::convert::run::{run_from_pb, run_output_to_pb};
 use plugin_abi::convert::spec::target_spec_from_pb;
 use plugin_abi::convert::value::driver_schema_to_pb;
+use plugin_abi::link::relay::{pass_on, pass_on_to};
 use plugin_abi::link::{self, Link, PortFns};
 use plugin_abi::op::{Nothing, Op, Owned, Remote as _};
-use plugin_abi::protocol::ops::{driver, plugin, run};
+use plugin_abi::protocol::ops::{driver, host, plugin, run};
 use plugin_abi::protocol::{PluginProtocol, pb, plugin_hello};
-use plugin_abi::session::{self, Cx, Limits, Refs, Session};
+use plugin_abi::session::{self, Cx, Limits, Own, Refs, Session};
 use plugin_runtime::load::linked;
+use serde_json::json;
 
+/// It has the driver, or as the plugin `adapts` or `relays` the host, whose guests have the driver.
 #[derive(Debug)]
 enum Newer {}
 
@@ -27,15 +32,21 @@ fn hello() -> Hello {
     plugin_hello("newer 1.0", &[]).expect("a hello")
 }
 
+fn id() -> PluginId {
+    PluginId {
+        name: "newer".to_owned(),
+        ..PluginId::default()
+    }
+}
+
+fn route(arrived: session::Arrived<'_>) -> session::Answer {
+    plugin::route(&Arc::new(Root), arrived)
+}
+
 impl link::Plugin for Newer {
     fn accept(theirs: &[u8], _: Link, functions: PortFns) -> link::Answer {
-        let id = PluginId {
-            name: "newer".to_owned(),
-            ..PluginId::default()
-        };
-        let route = |arrived: session::Arrived<'_>| plugin::route(&Arc::new(Root), arrived);
         let limits = Limits::default();
-        session::accept::<PluginProtocol>(&hello(), &id, &limits, theirs, functions, route)
+        session::accept::<PluginProtocol>(&hello(), &id(), &limits, theirs, functions, route)
     }
 
     fn refuse(why: &str) -> Vec<u8> {
@@ -52,30 +63,39 @@ struct Root;
 impl plugin::Plugin for Root {
     async fn create(
         &self,
-        _: pb::CreateRequest,
+        request: pb::CreateRequest,
         cx: Cx,
     ) -> anyhow::Result<(pb::CreateReply, Refs)> {
-        let line = cx.line();
-        let served = driver::Entry::new("tells", Tells).serve(&cx.terms().features);
-        let own = line.serve_component(&driver::ABILITIES, &served.implements, served.route)?;
         let mut refs = Refs::default();
-        let mut driver = pb::Component::default()
-            .with_name(served.name)
-            .with_object(refs.push(own));
-        let decl = pb::DriverDecl {
-            schema: driver_schema_to_pb(&DriverSchema::default())?.into(),
-            ..Default::default()
+        let component = match request.config.name.as_deref() {
+            Some("adapts") => Hosts::Adapts.component(&cx, &mut refs)?,
+            Some("relays") => Hosts::Relays.component(&cx, &mut refs)?,
+            _ => tells(&cx, &mut refs)?,
         };
-        driver.kind = Some(decl.into());
         let reply = pb::CreateReply {
-            agreed: Some(line.agreed().to_vec()),
-            components: vec![driver],
+            agreed: Some(cx.line().agreed().to_vec()),
+            components: vec![component],
             ..Default::default()
         };
         Ok((reply, refs))
     }
 
     fn set_log_filter(&self, _: pb::SetLogFilterRequest, _: Cx) {}
+}
+
+fn tells(cx: &Cx, refs: &mut Refs) -> anyhow::Result<pb::Component> {
+    let served = driver::Entry::new("tells", Tells).serve(&cx.terms().features);
+    let line = cx.line();
+    let own = line.serve_component(&driver::ABILITIES, &served.implements, served.route)?;
+    let mut driver = pb::Component::default()
+        .with_name(served.name)
+        .with_object(refs.push(own));
+    let decl = pb::DriverDecl {
+        schema: driver_schema_to_pb(&DriverSchema::default())?.into(),
+        ..Default::default()
+    };
+    driver.kind = Some(decl.into());
+    Ok(driver)
 }
 
 /// Each of its runs passes, and tells of one event. Only the target `known` has one that heph knows.
@@ -137,9 +157,114 @@ impl Op<Session> for Unknown {
     type Reply = Nothing;
 }
 
+/// A host by hand, as the SDK's are: it is as new as the guest.
+#[derive(Clone, Copy, PartialEq)]
+enum Hosts {
+    /// It makes the guest's components itself.
+    Adapts,
+    /// It reaches the guest over a connection of its own, and passes on what the two sides say.
+    Relays,
+}
+
+impl Hosts {
+    fn component(self, cx: &Cx, refs: &mut Refs) -> anyhow::Result<pb::Component> {
+        let served = host::Entry::new("runs", self).serve(&cx.terms().features);
+        let line = cx.line();
+        let own = line.serve_component(&host::ABILITIES, &served.implements, served.route)?;
+        let drivers = pb::host_decl::KindList {
+            names: vec!["driver".to_owned()],
+            ..Default::default()
+        };
+        let decl = pb::HostDecl {
+            runs: Some(match self {
+                Self::Adapts => drivers.into(),
+                Self::Relays => pb::host_decl::EveryKind::default().into(),
+            }),
+            answers_for_guests: Some(self == Self::Adapts),
+            ..Default::default()
+        };
+        let mut component = pb::Component::default()
+            .with_name(served.name)
+            .with_object(refs.push(own));
+        component.kind = Some(decl.into());
+        Ok(component)
+    }
+}
+
+impl host::Host for Hosts {
+    type Abilities = ();
+
+    async fn check_requires(
+        &self,
+        _: pb::CheckRequiresRequest,
+        _: Cx,
+    ) -> anyhow::Result<pb::CheckRequiresReply> {
+        anyhow::bail!("nobody asks")
+    }
+
+    async fn open(
+        &self,
+        request: pb::OpenRequest,
+        mut refs: Refs,
+        _: Cx,
+    ) -> anyhow::Result<(pb::OpenReply, Refs)> {
+        let theirs = request.hello.unwrap_or_default();
+        let heph = refs.take(request.heph)?;
+        let (hello, root) = match self {
+            Self::Adapts => {
+                let (id, limits) = (id(), Limits::default());
+                let answer = session::accept_guest::<PluginProtocol>(
+                    &hello(),
+                    &id,
+                    &limits,
+                    &theirs,
+                    heph,
+                    route,
+                )?;
+                (answer.hello, answer.root)
+            }
+            Self::Relays => {
+                let error = session::encode_error::<PluginProtocol>;
+                let heph = pass_on(Arc::new(heph.into_link()?), error);
+                let guest = Entry::of::<Newer>().connect(&theirs, heph, error)?;
+                let root = pass_on_to(guest.connection.peer(), guest.connection, error);
+                (guest.hello.to_vec(), Some(root))
+            }
+        };
+        let mut refs = Refs::default();
+        let reply = pb::OpenReply {
+            hello: Some(hello),
+            root: root.map(|root| refs.push(Own::from(root))),
+            ..Default::default()
+        };
+        Ok((reply, refs))
+    }
+}
+
 /// The run did something of which heph doesn't know what it means, so heph doesn't say that it passed.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_run_that_passed_after_an_event_that_heph_does_not_know_fails() {
+    let home = tempfile::tempdir().expect("a home");
+    let loaded = linked::<Newer>(&given("newer", home.path()), Handle::current());
+    fails_and_stores_nothing(loaded.expect("a plugin")).await;
+}
+
+/// Nor where the plugin runs on a host, which knows the event: it is heph that doesn't.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_guests_run_fails_after_such_an_event_too() {
+    for name in ["adapts", "relays"] {
+        let home = tempfile::tempdir().expect("a home");
+        let own = linked::<Newer>(&given(name, home.path()), Handle::current());
+        let own = own.expect("the host's plugin");
+        let host = own.hosts.first().expect("the host");
+        assert_eq!(host.answers_for_guests(), name == "adapts");
+        let (load, _functions) = known_as("newer", "", &Gone::default());
+        let guest = host.guest(&load, &json!(1), &entries(), Handle::current());
+        fails_and_stores_nothing(guest.expect("a guest")).await;
+    }
+}
+
+async fn fails_and_stores_nothing(loaded: Loaded) {
     let dir = hcore::fsutil::tempdir().expect("a directory");
     let mut engine = Engine::new(Config::for_tests(dir.path())).expect("an engine");
     let targets = ["//a:known", "//a:unknown"].map(|addr| {
@@ -150,8 +275,7 @@ async fn a_run_that_passed_after_an_event_that_heph_does_not_know_fails() {
     let addrs = targets.each_ref().map(|spec| spec.addr.clone());
     let specs = |_: &PluginInit| Ok(provides(targets.into()));
     engine.register_plugin("specs", specs).expect("the targets");
-    let loaded = linked::<Newer>(&given("newer", dir.path()), Handle::current());
-    let drivers = loaded.expect("a plugin").drivers.into_iter();
+    let drivers = loaded.drivers.into_iter();
     let of_engine = |driver: Box<dyn ManagedDriver>| PluginDriver::Managed(driver);
     let parts = |_: &PluginInit| {
         Ok(PluginParts {
