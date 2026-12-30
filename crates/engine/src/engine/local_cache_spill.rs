@@ -105,6 +105,11 @@ impl LocalCache for LocalCacheSpill {
         }
     }
 
+    /// What is spilled is not small.
+    fn read_now(&self, addr: &Addr, hashin: &str, name: &str) -> Option<Arc<[u8]>> {
+        self.primary.read_now(addr, hashin, name)
+    }
+
     fn writer(&self, addr: &Addr, hashin: &str, name: &str) -> Result<Box<dyn EntryWriter>> {
         // The manifest is the GC index — keep it in the primary unconditionally.
         if Self::is_manifest(name) {

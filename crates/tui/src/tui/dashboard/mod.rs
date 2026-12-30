@@ -15,6 +15,7 @@ pub mod approval;
 mod bucket;
 pub(crate) mod chrome;
 pub mod detail;
+pub mod downloads;
 pub mod feed;
 pub mod frame;
 pub mod header;

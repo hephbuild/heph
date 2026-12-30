@@ -31,7 +31,7 @@ prefix.
 | Command | Does | Exit |
 | --- | --- | --- |
 | `list` | One row per session of this workspace (`--all`: every workspace; outside a workspace, every one, with a note on stderr), live first: ID, WORKTREE, COMMAND, STATE, EXIT, PROGRESS, NOW. Reads `meta.json` and `status.json` only. | 0 |
-| `show <id>` | The TUI's frame printed once as text, then a "Stuck on" block: lock waits naming the session that holds the lock (followed to the root of the chain, falling back to the pid), admission waits, waits for a remote cache's credential, targets running over 30s, and one `Next:` line. | 0 |
+| `show <id>` | The TUI's frame printed once as text, then a "Stuck on" block: lock waits naming the session that holds the lock (followed to the root of the chain, falling back to the pid), admission waits, waits for a remote cache's credential, waits for the download of a plugin's asset, targets running over 30s, and one `Next:` line. | 0 |
 | `attach <id>` | The interactive TUI on the session, following it live, on the dashboard: there is no line view and no `-D` (a `gc` session has no dashboard and shows the line); `q` or Ctrl-C detaches and never cancels it. Once the session has ended (or if it was over when attached) the view stays up with a notice saying how it ended, until `q` or Ctrl-C. Without a terminal it follows in line form and exits at the end. | the session's end: 0, 1 or 130, on quit after the end; 0 on detach |
 | `inflight <id>` | The session's in-flight report (what the `SIGQUIT` dump carries), asked for through the session directory; waits 5s. | 0 |
 
@@ -52,7 +52,7 @@ from "the wait failed" by stderr (an error message, or nothing for a mirrored
 code), or by `heph session show <id> --json`.
 
 STATE is computed by the viewer, never stored: `running`; `waiting` (every
-open target is in a lock, admission or cache-credential wait); `quiet` (no
+open target is in a lock, admission, cache-credential or download wait); `quiet` (no
 event for longer than the stall notice, 60s when it is off: not a verdict, a long compile is
 quiet too, and `show` says "no events for 1m05s; N targets still running");
 `ok` or `failed` once `End` is
@@ -124,8 +124,9 @@ workspace rooted at `$HOME`, whose home is `~/.heph`.
 | `inflight.txt` | by the owner, temp + rename | the last in-flight report |
 
 `status.json` keeps at most the first 100 entries of each list (`running`,
-`waiting`, `failed`, `lock_waits`, `admission_waits`, `credential_waits`), plus
-`totals.<list> = {total, truncated}` with the full length. This reverses A17
+`waiting`, `failed`, `lock_waits`, `admission_waits`, `credential_waits`,
+`download_waits`), plus `totals.<list> = {total, truncated}` with the full
+length, except for `download_waits`. This reverses A17
 (user decision), the design amendment that kept full lists: a 50k-target
 build that fails wide would otherwise rewrite megabytes every second, and
 `list` reads it for every session. The counts (`counts`, including
@@ -262,16 +263,17 @@ absolute unix ms; `[]` when there is no session:
   - `running_ops` is the targets with an operation open (executing, reading
     or writing a cache), counted in full. It is not `counts.in_flight`, which
     also counts a target between its result's start and end with no operation
-    open, such as one waiting on a lock, on a cache's credential or on its
-    deps.
+    open, such as one waiting on a lock, on a cache's credential, on a
+    download or on its deps.
 - `now` is NOW for a live session (the lock or pool it waits on, or the cache
-  credential while every running target waits, else its oldest running
+  credential or download while every running target waits, else its oldest running
   target); `null` once it ended. It is human text and may change wording: an agent reads `blocked_on` and `progress` instead.
 - `panicked` is true when the session ended in a panic, whatever its
   `exit_code`.
 - `blocked_on` entries are `{kind: "lock", addr, holder_pid, holder_session}`,
-  `{kind: "admission", addr, pool}` or `{kind: "credential", addr,
-  credential}` (a target waiting for a remote cache's credential). From
+  `{kind: "admission", addr, pool}`, `{kind: "credential", addr,
+  credential}` (a target waiting for a remote cache's credential) or `{kind:
+  "download", addr, plugin, asset}` (one waiting for a plugin's asset). From
   `status.json`, so at most the first 100 of each kind.
 - `format` appears only on the row of a session in a newer directory format,
   which this heph reads no further: that row has `owner_pid: null`, empty

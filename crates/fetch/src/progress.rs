@@ -205,6 +205,12 @@ impl Download<'_> {
         self.track.total.store(len, Ordering::Relaxed);
     }
 
+    /// `bytes` more arrived, for a caller that counts them itself rather than
+    /// through [`count`](Self::count).
+    pub fn wrote(&self, bytes: u64) {
+        self.track.downloaded.fetch_add(bytes, Ordering::Relaxed);
+    }
+
     /// `inner`, counting each byte written into this download's progress.
     pub fn count<'w, W: Write + Send + ?Sized>(
         &'w self,

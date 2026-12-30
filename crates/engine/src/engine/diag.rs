@@ -68,10 +68,13 @@ pub enum Op {
     /// process: without it, a build whose every miss waits on a sign-in would
     /// report that it has nothing to do.
     CacheCredentialWait,
+    /// The download of a plugin's asset. Work, as [`Self::ScratchPrepare`] is,
+    /// whether or not heph knows which target waits for it.
+    PluginDownload,
 }
 
 impl Op {
-    pub const ALL: [Op; 7] = [
+    pub const ALL: [Op; 8] = [
         Op::Result,
         Op::Execute,
         Op::RemoteCacheRead,
@@ -79,6 +82,7 @@ impl Op {
         Op::LocalCacheWrite,
         Op::ScratchPrepare,
         Op::CacheCredentialWait,
+        Op::PluginDownload,
     ];
 
     const fn idx(self) -> usize {
@@ -90,6 +94,7 @@ impl Op {
             Op::LocalCacheWrite => 4,
             Op::ScratchPrepare => 5,
             Op::CacheCredentialWait => 6,
+            Op::PluginDownload => 7,
         }
     }
 
@@ -103,20 +108,24 @@ impl Op {
             Op::LocalCacheWrite => "local-cache-write",
             Op::ScratchPrepare => "scratch-prepare",
             Op::CacheCredentialWait => "cache-credential-wait",
+            Op::PluginDownload => "plugin-download",
         }
     }
 
     /// Whether an "oldest open" age can be reported for this op.
     ///
-    /// Every op except [`Op::Result`] and [`Op::CacheCredentialWait`] (any
-    /// number of misses may wait at once) is bounded by a semaphore (workers, the
+    /// Every op except [`Op::Result`], [`Op::CacheCredentialWait`] (any
+    /// number of misses may wait at once) and [`Op::PluginDownload`] is bounded by a semaphore (workers, the
     /// remote-cache request budget, the blocking pool), so a fixed slot array
     /// tracks all of them exactly. `Result` spans are *not* bounded — every
     /// ancestor holds one open while awaiting its children, so thousands are live
     /// at once on a deep graph. Rather than report an age from a slot array that
     /// silently evicted the span we care about, report count only and say so.
     pub const fn tracks_oldest(self) -> bool {
-        !matches!(self, Op::Result | Op::CacheCredentialWait)
+        !matches!(
+            self,
+            Op::Result | Op::CacheCredentialWait | Op::PluginDownload
+        )
     }
 
     /// Whether [`DiagState::add_bytes`] is ever called for this op.
@@ -1044,8 +1053,18 @@ impl hplugin::hook::Hook for DiagHook {
             BuildEventKind::ScratchPrepareEnd { addr, .. } => {
                 s.op_end(Op::ScratchPrepare, addr, now);
             }
-            // Cache hit/miss carry no span but are unambiguous progress.
-            BuildEventKind::LocalCacheHit { .. }
+            // Count only, so the key is never read.
+            BuildEventKind::PluginAssetDownloadStart { .. } => {
+                s.op_start(Op::PluginDownload, "", now);
+            }
+            BuildEventKind::PluginAssetDownloadEnd { .. } => {
+                s.op_end(Op::PluginDownload, "", now);
+            }
+            // These carry no span but are unambiguous progress. A download's
+            // are what keeps a long one from reading as a stall.
+            BuildEventKind::PluginAssetDownloadProgress { .. }
+            | BuildEventKind::PluginAssetDownloadRetry { .. }
+            | BuildEventKind::LocalCacheHit { .. }
             | BuildEventKind::LocalCacheMiss { .. }
             | BuildEventKind::RemoteCacheHit { .. }
             | BuildEventKind::RemoteCacheMiss { .. }
@@ -2298,6 +2317,61 @@ mod tests {
             outcome: hcore::events::CredentialWaitOutcome::Answered,
         }));
         assert_eq!(s.open_count(Op::CacheCredentialWait), 0);
+    }
+
+    /// A plugin asset's download is work from its start to its end, and each
+    /// progress or retry is activity: the quiet clock starts over.
+    #[test]
+    fn a_plugin_download_is_work_and_its_progress_is_activity() {
+        use hplugin::hook::Hook as _;
+        // A minute old, so that an event's own time can be past the threshold.
+        let s = std::sync::Arc::new(DiagState {
+            base: Instant::now()
+                .checked_sub(Duration::from_secs(61))
+                .expect("a machine that has been up for a minute"),
+            ..DiagState::new(Vec::new())
+        });
+        let hook = DiagHook::new(std::sync::Arc::clone(&s));
+        hook.on_event(&ev(BuildEventKind::PluginAssetDownloadStart {
+            id: 7,
+            plugin: "go".into(),
+            asset: "sdk".into(),
+        }));
+        let quiet = || s.last_transition_ms.store(0, Ordering::Relaxed);
+        quiet();
+        let r = s.evaluate(s.now_ms(), T).expect("no event for a minute");
+        assert!(!r.no_work_in_flight(), "a download is work");
+        let text = render_stall(&r);
+        assert!(text.contains("1 plugin-download"), "{text}");
+
+        for kind in [
+            BuildEventKind::PluginAssetDownloadProgress {
+                id: 7,
+                bytes: 5,
+                total_bytes: None,
+            },
+            BuildEventKind::PluginAssetDownloadRetry {
+                id: 7,
+                attempt: 1,
+                wait_ms: 1_000,
+                reason: "HTTP 503".into(),
+            },
+        ] {
+            quiet();
+            assert!(s.evaluate(s.now_ms(), T).is_some(), "quiet for a minute");
+            hook.on_event(&ev(kind));
+            assert_eq!(s.evaluate(s.now_ms(), T).map(|r| render_stall(&r)), None);
+        }
+
+        hook.on_event(&ev(BuildEventKind::PluginAssetDownloadEnd {
+            id: 7,
+            outcome: hcore::events::DownloadOutcome::Done,
+            bytes: 9,
+            error: None,
+        }));
+        quiet();
+        let r = s.evaluate(s.now_ms(), T).expect("quiet for a minute");
+        assert!(r.no_work_in_flight(), "the download ended");
     }
 
     /// Every [`Op`] has a distinct tracking slot. `op_state` degrades an

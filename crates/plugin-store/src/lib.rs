@@ -30,7 +30,9 @@ pub use key::{
     ZSTD_UNPACK_VERSION, unpack_version,
 };
 pub use local_digests::{LocalDigest, LocalDigests};
-pub use source::{DownloadGate, FileSource, HttpSource, MAX_CONCURRENT_DOWNLOADS, Source};
+pub use source::{
+    DOWNLOAD_BACKOFF, DownloadGate, FileSource, MAX_CONCURRENT_DOWNLOADS, Source, Watch, download,
+};
 pub use store::{
     ChecksumMismatch, Clock, DownloadTooLarge, GC_UNUSED_AFTER, HeldAsset, Holder, MAX_ASSET_BYTES,
     MAX_ASSET_ENTRIES, Removal, STORE_LAYOUT_VERSION, Skipped, Store, StoreLimits, TOUCH_AFTER,

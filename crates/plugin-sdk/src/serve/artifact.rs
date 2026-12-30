@@ -145,8 +145,15 @@ impl Wake for Unpark {
 /// Waits for heph on this thread: a [`Read`] can do nothing else. Not `futures`' `block_on`, which
 /// panics if the author's code is inside of another.
 fn wait<F: Future>(answer: F) -> F::Output {
-    let parked = || {
-        let mut answer = pin!(answer);
+    let mut answer = pin!(answer);
+    // heph mostly has it by now, and then no thread has to take over the runtime's other work.
+    let first = answer
+        .as_mut()
+        .poll(&mut Context::from_waker(Waker::noop()));
+    if let Poll::Ready(answered) = first {
+        return answered;
+    }
+    let mut parked = || {
         let waker = Waker::from(Arc::new(Unpark(std::thread::current())));
         let mut cx = Context::from_waker(&waker);
         loop {

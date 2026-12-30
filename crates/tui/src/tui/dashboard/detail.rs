@@ -129,6 +129,8 @@ pub struct Details {
     /// no room for them, and few: only the targets in flight before a cache's
     /// first credential fetch wait.
     credential_waits: HashMap<Id, (u64, Option<u64>)>,
+    /// The waits for a plugin asset's download, kept as `credential_waits`.
+    download_waits: HashMap<Id, (u64, Option<u64>)>,
 }
 
 /// A [`Shape`] borrowed from the event that carries it.
@@ -218,6 +220,13 @@ impl Details {
         {
             *slot = rel;
         }
+    }
+
+    /// `id` waits for a download from `at` on, or (`waits` false) no more.
+    /// The bar spans the first wait's start to the last one's end.
+    pub(super) fn download_wait(&mut self, id: Id, waits: bool, at: u64) {
+        let end = (!waits).then_some(at);
+        self.download_waits.entry(id).or_insert((at, end)).1 = end;
     }
 
     pub(super) fn fold(&mut self, id: Id, kind: &BuildEventKind, at: u64) {
@@ -341,11 +350,17 @@ impl Details {
     /// open op runs to `now_ms`.
     pub(super) fn phases(&self, id: Id, r: &Record, d: &Detail, now_ms: u64) -> Vec<Phase> {
         let mut out = Vec::new();
-        if let Some(&(start, end)) = self.credential_waits.get(&id) {
+        for (label, waits) in [
+            ("cred wait", &self.credential_waits),
+            ("asset wait", &self.download_waits),
+        ] {
+            let Some(&(start, end)) = waits.get(&id) else {
+                continue;
+            };
             let end_ms = end.unwrap_or(now_ms).max(start);
             out.push(Phase {
                 glyph: '⧖',
-                label: "cred wait",
+                label,
                 start_ms: start,
                 end_ms,
                 ms: end_ms - start,

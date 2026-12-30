@@ -4,7 +4,7 @@
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
 
@@ -24,56 +24,124 @@ pub trait Source: Send + Sync {
     ) -> anyhow::Result<()>;
 }
 
-/// A variant fetched by GET from a url, through [`hfetch::Fetcher`]: connect
-/// and read bounds, no total one, on a runtime of its own, so it runs on a
-/// thread that has none.
-#[derive(Clone, Debug)]
-pub struct HttpSource {
-    url: String,
-    fetcher: hfetch::Fetcher,
+/// The wait before each retry of a download that failed transiently before
+/// any byte arrived (see [`hfetch::is_transient`]): four attempts over about
+/// 7s, enough to ride out a short burst of 5xx from a release host.
+pub const DOWNLOAD_BACKOFF: &[Duration] = &[
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(4),
+];
+
+/// Told how one [`download`] goes, on the thread that runs it.
+pub trait Watch: Sync {
+    /// A try starts: nothing has arrived, and no size is known.
+    fn trying(&self);
+    /// The size the server announced.
+    fn total(&self, bytes: u64);
+    /// `bytes` more were written.
+    fn wrote(&self, bytes: u64);
+    /// Try `attempt` (from 1) failed with `err`; the next starts after `wait`.
+    fn retrying(&self, attempt: usize, wait: Duration, err: &anyhow::Error);
 }
 
-impl HttpSource {
-    pub fn new(url: impl Into<String>) -> Self {
-        Self {
-            url: url.into(),
-            fetcher: hfetch::Fetcher::default(),
+impl Watch for hfetch::progress::Download<'_> {
+    fn trying(&self) {
+        self.restart();
+    }
+
+    fn total(&self, bytes: u64) {
+        self.set_total(bytes);
+    }
+
+    fn wrote(&self, bytes: u64) {
+        Self::wrote(self, bytes);
+    }
+
+    fn retrying(&self, attempt: usize, wait: Duration, err: &anyhow::Error) {
+        Self::retrying(self, attempt, wait, err);
+    }
+}
+
+/// GETs `url` into `out`: the one way heph downloads a plugin's files, at
+/// start-up and on demand. Through [`hfetch::Fetcher`]: connect and read
+/// bounds, no total one, on a runtime of its own, so it runs on a thread that
+/// has none.
+///
+/// A transient failure before any byte was written is retried after each wait
+/// in `backoff`; once bytes are in `out`, a failure is final (the store starts
+/// the next attempt over). `cancelled` ends a wait at once, and a transfer
+/// through `out`, whose next write fails.
+pub fn download(
+    url: &str,
+    backoff: &[Duration],
+    out: &mut (dyn Write + Send),
+    cancelled: &(dyn Fn() -> bool + Sync),
+    watch: &dyn Watch,
+) -> anyhow::Result<()> {
+    let fetcher = hfetch::Fetcher::default();
+    let mut waits = backoff.iter();
+    let mut attempt = 1usize;
+    loop {
+        watch.trying();
+        let mut written = Watched {
+            inner: &mut *out,
+            watch,
+            any: false,
+        };
+        let got = fetcher.get(url, &mut written, |len| watch.total(len));
+        let err = match got {
+            Ok(_) => return Ok(()),
+            Err(err) => err,
+        };
+        if written.any || !hfetch::is_transient(&err) || cancelled() {
+            return Err(err);
         }
-    }
-
-    pub fn url(&self) -> &str {
-        &self.url
-    }
-}
-
-impl Source for HttpSource {
-    fn describe(&self) -> String {
-        hfetch::redact_url(&self.url).into_owned()
-    }
-
-    fn fetch(
-        &self,
-        out: &mut (dyn Write + Send),
-        _cancelled: &(dyn Fn() -> bool + Sync),
-    ) -> anyhow::Result<()> {
-        // Cancellation reaches the transfer through `out`, whose next write
-        // fails once it is set; that error ends the request.
-        self.fetcher.get(&self.url, &mut WriteRef(out), |_| {})?;
-        Ok(())
+        let Some(wait) = waits.next() else {
+            return Err(err.context(format!(
+                "download {}: gave up after {attempt} attempts",
+                hfetch::redact_url(url)
+            )));
+        };
+        watch.retrying(attempt, *wait, &err);
+        wait_unless(*wait, cancelled)?;
+        attempt += 1;
     }
 }
 
-/// `&mut dyn Write` as a sized `Write + Send`, for an API taking
-/// `&mut (impl Write + Send)`.
-struct WriteRef<'a>(&'a mut (dyn Write + Send));
+/// Sleeps for `wait`, or until `cancelled` is set.
+fn wait_unless(wait: Duration, cancelled: &(dyn Fn() -> bool + Sync)) -> anyhow::Result<()> {
+    let start = Instant::now();
+    loop {
+        if cancelled() {
+            return Err(hplugin::error::CancelledError.into());
+        }
+        let left = wait.saturating_sub(start.elapsed());
+        if left.is_zero() {
+            return Ok(());
+        }
+        std::thread::sleep(left.min(CANCEL_POLL));
+    }
+}
 
-impl Write for WriteRef<'_> {
+/// Tells `watch` what reaches the store's writer, and whether anything has:
+/// a retry is only tried while nothing did.
+struct Watched<'a> {
+    inner: &'a mut (dyn Write + Send),
+    watch: &'a dyn Watch,
+    any: bool,
+}
+
+impl Write for Watched<'_> {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0.write(buf)
+        let n = self.inner.write(buf)?;
+        self.any |= n > 0;
+        self.watch.wrote(n as u64);
+        Ok(n)
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
-        self.0.flush()
+        self.inner.flush()
     }
 }
 
@@ -120,8 +188,9 @@ pub struct DownloadGate {
     freed: Condvar,
 }
 
-/// How often a waiter re-checks its cancellation.
-const GATE_POLL: Duration = Duration::from_millis(50);
+/// How often a wait (for a download slot, or before a retry) re-checks its
+/// cancellation.
+const CANCEL_POLL: Duration = Duration::from_millis(50);
 
 impl DownloadGate {
     pub fn new(capacity: usize) -> Self {
@@ -159,7 +228,7 @@ impl DownloadGate {
             }
             running = self
                 .freed
-                .wait_timeout(running, GATE_POLL)
+                .wait_timeout(running, CANCEL_POLL)
                 .unwrap_or_else(|e| e.into_inner())
                 .0;
         }

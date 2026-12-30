@@ -22,21 +22,12 @@ use std::time::Duration;
 
 use anyhow::Context as _;
 use hfetch::progress::DownloadUi;
-use hplugin_store::{Checksum, Source, Store, Variant};
+use hplugin_store::{Checksum, DOWNLOAD_BACKOFF, Source, Store, Variant};
 
 use crate::engine::plugin_host::{PluginAssets, StartupFetch, TreeHold};
 use crate::engine::plugin_manifest::{
     AssetKind, Encoding, Manifest, ResolvedSource, Selected, VariantSource, path_kind_message,
 };
-
-/// The wait before each retry of a download that failed transiently before
-/// any byte arrived (see [`hfetch::is_transient`]): four attempts over about
-/// 7s, enough to ride out a short burst of 5xx from a release host.
-pub(super) const DOWNLOAD_BACKOFF: &[Duration] = &[
-    Duration::from_secs(1),
-    Duration::from_secs(2),
-    Duration::from_secs(4),
-];
 
 /// A load never cancels: it runs while the engine is built, before any
 /// request exists.
@@ -44,35 +35,14 @@ fn never() -> bool {
     false
 }
 
-/// A download over [`hfetch::Fetcher`], drawn on the load's progress line
-/// while it runs. A transient failure before any byte was written is retried
-/// after each wait in `backoff`; once bytes are in the store's temp file, a
-/// failure is final (the store starts the next attempt over).
+/// A [`hplugin_store::download`], drawn on the load's progress line while it
+/// runs.
 pub(super) struct ProgressSource<'a> {
     /// The url to fetch, userinfo kept.
     pub url: &'a str,
     pub label: String,
     pub downloads: &'a DownloadUi,
     pub backoff: &'a [Duration],
-}
-
-/// Counts what reaches the store's writer, so a retry is only tried while
-/// nothing has.
-struct Written<'a> {
-    inner: &'a mut (dyn Write + Send),
-    bytes: u64,
-}
-
-impl Write for Written<'_> {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        let n = self.inner.write(buf)?;
-        self.bytes += n as u64;
-        Ok(n)
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        self.inner.flush()
-    }
 }
 
 impl Source for ProgressSource<'_> {
@@ -86,35 +56,7 @@ impl Source for ProgressSource<'_> {
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> anyhow::Result<()> {
         let dl = self.downloads.start(self.label.clone());
-        let fetcher = hfetch::Fetcher::default();
-        let mut waits = self.backoff.iter();
-        let mut attempt = 1usize;
-        loop {
-            let mut written = Written {
-                inner: &mut *out,
-                bytes: 0,
-            };
-            let got = fetcher.get(self.url, &mut dl.count(&mut written), |len| {
-                dl.set_total(len)
-            });
-            let err = match got {
-                Ok(_) => return Ok(()),
-                Err(err) => err,
-            };
-            if written.bytes > 0 || !hfetch::is_transient(&err) || cancelled() {
-                return Err(err);
-            }
-            let Some(wait) = waits.next() else {
-                return Err(err.context(format!(
-                    "download {}: gave up after {attempt} attempts",
-                    self.describe()
-                )));
-            };
-            dl.retrying(attempt, *wait, &err);
-            std::thread::sleep(*wait);
-            dl.restart();
-            attempt += 1;
-        }
+        hplugin_store::download(self.url, self.backoff, out, cancelled, &dl)
     }
 }
 

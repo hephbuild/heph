@@ -995,6 +995,91 @@ pub enum BuildEventKind {
         #[serde(default)]
         outcome: CredentialWaitOutcome,
     },
+    /// heph started to download a plugin's asset that this request needs. Not
+    /// sent for an asset already in the plugin store, nor for one that loading
+    /// the plugin fetches (that is before any request).
+    ///
+    /// `id` names the download in every event about it. It is unique in the
+    /// process: a download that several targets or requests wait for has one,
+    /// and the same asset fetched again after a failure has another. A hook,
+    /// which sees every request, reads one `Start` and one `End` per request.
+    /// Read a `Start` as "this is how it stands now": a request that joins a
+    /// download under way gets one then, followed by where the download is.
+    ///
+    /// No event about a download holds a url. An older consumer reads each of
+    /// the six as [`BuildEventKind::Unknown`].
+    PluginAssetDownloadStart {
+        #[serde(default)]
+        id: u64,
+        #[serde(default)]
+        plugin: String,
+        /// As the plugin's manifest names it.
+        #[serde(default)]
+        asset: String,
+    },
+    /// How far a download is: at most one every
+    /// [`PLUGIN_ASSET_PROGRESS_EVERY_MS`] while its bytes arrive, so a short
+    /// one sends none, and one (`bytes` 0) as each retry begins, which is what
+    /// ends the wait of a
+    /// [`PluginAssetDownloadRetry`](Self::PluginAssetDownloadRetry).
+    PluginAssetDownloadProgress {
+        #[serde(default)]
+        id: u64,
+        /// Bytes so far, as they come from the server (compressed).
+        #[serde(default)]
+        bytes: u64,
+        /// The size the server announced, if it did.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        total_bytes: Option<u64>,
+    },
+    /// A try failed in a way that can pass, and the next one starts after
+    /// `wait_ms`.
+    PluginAssetDownloadRetry {
+        #[serde(default)]
+        id: u64,
+        /// The try that failed, from 1.
+        #[serde(default)]
+        attempt: u32,
+        #[serde(default)]
+        wait_ms: u64,
+        /// Why, in a few words for a person: `HTTP 503`, `timed out`.
+        #[serde(default)]
+        reason: String,
+    },
+    /// The download ended. For [`Done`](DownloadOutcome::Done) the asset is
+    /// verified, unpacked and in the plugin store, not only transferred.
+    PluginAssetDownloadEnd {
+        #[serde(default)]
+        id: u64,
+        #[serde(default)]
+        outcome: DownloadOutcome,
+        /// Bytes the last try got.
+        #[serde(default)]
+        bytes: u64,
+        /// Why it failed, in a few words. The waiting target's own failure has
+        /// the whole error.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
+    /// The target `addr` waits for download `id`, whose `Start` came before.
+    /// One target can wait for several downloads at once. A download with no
+    /// such event is one a plugin asked for itself: heph is not told for which
+    /// target. Paired one-to-one with
+    /// [`PluginAssetWaitEnd`](Self::PluginAssetWaitEnd).
+    PluginAssetWaitStart {
+        #[serde(default)]
+        addr: String,
+        #[serde(default)]
+        id: u64,
+    },
+    /// The wait ended, also when it was cancelled. It can come before or after
+    /// the download's own end.
+    PluginAssetWaitEnd {
+        #[serde(default)]
+        addr: String,
+        #[serde(default)]
+        id: u64,
+    },
     /// A target's lookup sat out one remote cache that names a credential,
     /// for a reason of this target's own: once per target and cache in a
     /// resolution, however the target then ends. Never for a skip a
@@ -1627,6 +1712,25 @@ impl CacheDisablePhase {
     pub fn sign_in_helps(self) -> bool {
         matches!(self, Self::Acquire | Self::Refresh)
     }
+}
+
+/// The least time between two
+/// [`BuildEventKind::PluginAssetDownloadProgress`] of one try of a download.
+pub const PLUGIN_ASSET_PROGRESS_EVERY_MS: u64 = 250;
+
+/// How a [`BuildEventKind::PluginAssetDownloadStart`] download ended.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum DownloadOutcome {
+    Done,
+    Failed,
+    /// Nothing in this request waits for it any more. The transfer stops,
+    /// unless another request still waits for it.
+    Cancelled,
+    /// An outcome this build does not know, from a newer host.
+    #[default]
+    #[serde(other)]
+    Unknown,
 }
 
 /// How a [`BuildEventKind::RemoteCacheCredentialWaitStart`] wait ended.
@@ -3087,6 +3191,47 @@ mod tests {
             "{:?}",
             old.kind
         );
+    }
+
+    /// The plugin asset events' wire form is fixed, each decodes with every
+    /// field missing, an outcome from the future reads as unknown, and a
+    /// consumer built before them reads on.
+    #[test]
+    fn plugin_asset_events_round_trip_and_old_decoders_see_unknown() {
+        let cases = [
+            r#"{"type":"PluginAssetDownloadStart","id":7,"plugin":"go","asset":"sdk"}"#,
+            r#"{"type":"PluginAssetDownloadProgress","id":7,"bytes":5}"#,
+            r#"{"type":"PluginAssetDownloadProgress","id":7,"bytes":5,"total_bytes":9}"#,
+            r#"{"type":"PluginAssetDownloadRetry","id":7,"attempt":1,"wait_ms":1000,"reason":"HTTP 503"}"#,
+            r#"{"type":"PluginAssetDownloadEnd","id":7,"outcome":"done","bytes":9}"#,
+            r#"{"type":"PluginAssetDownloadEnd","id":7,"outcome":"failed","bytes":9,"error":"HTTP 404"}"#,
+            r#"{"type":"PluginAssetDownloadEnd","id":7,"outcome":"cancelled","bytes":9}"#,
+            r#"{"type":"PluginAssetWaitStart","addr":"//a:x","id":7}"#,
+            r#"{"type":"PluginAssetWaitEnd","addr":"//a:x","id":7}"#,
+        ];
+        #[derive(serde::Deserialize, Debug)]
+        #[serde(tag = "type")]
+        enum OldKind {
+            #[serde(other)]
+            Unknown,
+        }
+        for json in cases {
+            let kind: BuildEventKind = serde_json::from_str(json).expect("decode");
+            assert_eq!(serde_json::to_string(&kind).expect("encode"), json);
+            let OldKind::Unknown = serde_json::from_str(json).expect("old decoder");
+            let tag = json.split(',').next().expect("a tag");
+            let bare: BuildEventKind =
+                serde_json::from_str(&format!("{tag}}}")).expect("no fields");
+            assert!(!matches!(bare, BuildEventKind::Unknown), "{tag}");
+        }
+        assert!(matches!(
+            serde_json::from_str(r#"{"type":"PluginAssetDownloadEnd","outcome":"paused"}"#)
+                .expect("decode"),
+            BuildEventKind::PluginAssetDownloadEnd {
+                outcome: DownloadOutcome::Unknown,
+                ..
+            }
+        ));
     }
 
     /// The credential wait and the per-target skip round-trip, a frame

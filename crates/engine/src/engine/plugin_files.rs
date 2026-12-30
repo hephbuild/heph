@@ -46,19 +46,22 @@ use hplugin::provider::{
     ProbeRequest, ProbeResponse, TargetSpec,
 };
 use hplugin_store::{
-    DecodedFile, FileSource, HeldAsset, HttpSource, NodeKind, Source, Store, StoreKey,
-    TreeViolation, Variant, check_tree,
+    DecodedFile, HeldAsset, NodeKind, Store, StoreKey, TreeViolation, Variant, check_tree,
 };
 
 use crate::engine::plugin_load::stored_variant;
 use crate::engine::plugin_manifest::{
-    AssetKind, Manifest, ManifestBase, PathKindError, Platform, PluginPath, ResolvedSource,
+    AssetKind, Manifest, ManifestBase, PathKindError, Platform, PluginPath,
 };
 
 mod ctx_asset;
 mod fetches;
+mod report;
 pub(crate) use ctx_asset::PluginAssetReader;
 pub(crate) use fetches::AssetFetches;
+use fetches::Lazy;
+use report::Who;
+pub(crate) use report::waiting;
 
 /// The reserved plugin name the engine registers this component under; its
 /// driver is reachable by the same name.
@@ -108,7 +111,7 @@ struct StoredFile {
     hashout: String,
     /// From the manifest read the hashout came from (I21 a).
     variant: Variant,
-    source: Arc<dyn Source>,
+    lazy: Lazy,
     store: Store,
     fetches: Arc<AssetFetches>,
     /// The entry, once fetched.
@@ -187,12 +190,13 @@ impl HContent for StoredFile {
         if self.held.get().is_some() {
             return None;
         }
-        let fetch = self
-            .fetches
-            .ensure(&self.store, self.variant, Arc::clone(&self.source));
+        let (fetches, store) = (Arc::clone(&self.fetches), self.store.clone());
+        let (variant, lazy) = (self.variant, self.lazy.clone());
         let held = Arc::clone(&self.held);
         let (plugin, path, entry) = (self.plugin.clone(), self.path.clone(), self.entry.clone());
         Some(Box::pin(async move {
+            // Asked here, on the task that waits: `Who::current` is its target.
+            let fetch = fetches.ensure(&store, variant, lazy, Who::current());
             let asset = fetch
                 .await
                 .with_context(|| format!("plugin {plugin} file {path:?}: fetching its asset"))?;
@@ -226,6 +230,8 @@ pub(crate) struct PluginFiles {
     /// This engine's lazy fetches, holding each fetched asset until the
     /// engine ends (I5).
     fetches: Arc<AssetFetches>,
+    /// The engine's requests, which hear of a download a plugin asked for.
+    requests: crate::engine::request_state::RequestRegistry,
     /// How many artifacts (and so hashouts) were built, for the counter
     /// tests.
     #[cfg(any(test, feature = "test-support"))]
@@ -244,25 +250,33 @@ pub struct PluginFileCounters {
 }
 
 impl PluginFiles {
+    pub(crate) fn new(requests: crate::engine::request_state::RequestRegistry) -> Self {
+        Self {
+            requests,
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn insert(&self, name: String, plugin: Arc<LoadedPlugin>) {
         if let Ok(mut plugins) = self.plugins.write() {
             plugins.insert(name, plugin);
         }
     }
 
-    /// Holds `variant`'s store entry, through this engine's lazy fetches
-    /// (once per engine, shared, a failure not kept). Drop the future to
-    /// stop waiting.
+    /// Holds `variant`'s store entry for a plugin that asked for its own
+    /// asset, through this engine's lazy fetches (once per engine, shared, a
+    /// failure not kept). Drop the future to stop waiting.
     pub(crate) fn fetch(
         &self,
         variant: Variant,
-        source: Arc<dyn Source>,
+        lazy: Lazy,
     ) -> anyhow::Result<BoxFuture<'static, anyhow::Result<Arc<HeldAsset>>>> {
         let store = self
             .store
             .get()
             .context("internal: manifest plugins were loaded with no plugin store")?;
-        Ok(self.fetches.ensure(store, variant, source))
+        let who = Who::every_request(&self.requests);
+        Ok(self.fetches.ensure(store, variant, lazy, who))
     }
 
     /// The store lazy assets are fetched to: the load's. Set before the
@@ -341,17 +355,16 @@ impl PluginFiles {
             .select_asset(parsed.asset(), &loaded.platform, &loaded.base)
             .map_err(|err| anyhow::anyhow!("{err}"))?;
         let out_path = out_path(plugin, &parsed);
-        let source: Arc<dyn Source> = match &selected.source {
-            ResolvedSource::Local { path: root } => {
+        let lazy = match Lazy::new(plugin, parsed.asset(), &selected.source) {
+            Ok(lazy) => lazy,
+            Err(root) => {
                 return Ok(Plan::Local(LocalFile {
                     plugin: plugin.to_owned(),
                     path: parsed,
-                    root: root.clone(),
+                    root,
                     out_path,
                 }));
             }
-            ResolvedSource::Url(url) => Arc::new(HttpSource::new(url.as_str())),
-            ResolvedSource::File { path } => Arc::new(FileSource::new(path)),
         };
         let variant = stored_variant(selected.variant)
             .context("internal: a stored variant with no known encoding")?;
@@ -371,7 +384,7 @@ impl PluginFiles {
             out_path: out_path.clone(),
             hashout: hashout.clone(),
             variant,
-            source,
+            lazy,
             store,
             fetches: Arc::clone(&self.fetches),
             held: Arc::default(),

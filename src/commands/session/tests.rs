@@ -1412,6 +1412,68 @@ async fn credential_wait_is_named_as_a_wait() {
     assert_eq!(listed[0]["now"], "//a:y (2m00s)");
 }
 
+/// A target waiting for a plugin asset's download: the session is `waiting`,
+/// and `show`, `show --json` and `list` name the target and the asset.
+#[tokio::test]
+async fn download_wait_is_named_as_a_wait() {
+    use crate::tui::TUIAppView as _;
+    let id = SessionId::new(T0, 1);
+    let m = || meta(id, 1, &["heph", "run", "//..."]);
+    let addr = || "//a:x".to_owned();
+    let records: Vec<SessionRecord> = [
+        BuildEventKind::ResultStart { addr: addr() },
+        BuildEventKind::PluginAssetDownloadStart {
+            id: 7,
+            plugin: "go".into(),
+            asset: "sdk".into(),
+        },
+        BuildEventKind::PluginAssetWaitStart {
+            addr: addr(),
+            id: 7,
+        },
+    ]
+    .into_iter()
+    .map(|kind| record(T0, kind))
+    .collect();
+    let mut view = show::new_view(&m());
+    for ev in records.iter().filter_map(SessionRecord::build_event) {
+        view.apply(&ev);
+    }
+    let status = SessionSnapshot {
+        last_event_unix_ms: Some(NOW - 1_000),
+        ..view.state().snapshot()
+    };
+    // As `list` reads it back.
+    let status = serde_json::to_vec(&status).expect("encode");
+    let status = SessionSnapshot::decode(&status).expect("decode");
+    let source = FakeSource {
+        sessions: vec![(entry(m(), true, Some(status)), records)],
+    };
+    let sources: [&dyn SessionSource; 1] = [&source];
+
+    let out = run_show(&sources, &id.encode(), false).await.expect("show");
+    assert!(
+        out.contains("\nStuck on\n  //a:x   waiting 2m00s for the download of go sdk\n\nNext:"),
+        "{out}"
+    );
+    let shown: serde_json::Value =
+        serde_json::from_str(&run_show(&sources, &id.encode(), true).await.expect("json"))
+            .expect("json");
+    let listed: serde_json::Value =
+        serde_json::from_str(&run_list(&sources, Workspace::All, true).await).expect("json");
+    for json in [&shown, &listed[0]] {
+        assert_eq!(json["state"], "waiting", "{json}");
+        assert_eq!(
+            json["blocked_on"],
+            serde_json::json!([
+                {"kind": "download", "addr": "//a:x", "plugin": "go", "asset": "sdk"}
+            ])
+        );
+    }
+    assert_eq!(shown["waiting"], serde_json::json!(["//a:x"]));
+    assert_eq!(listed[0]["now"], "//a:x waits for go sdk");
+}
+
 /// U3: `status.json` keeps the first entries of each list, with the full count;
 /// `show` folds the event log and has them all.
 #[tokio::test]

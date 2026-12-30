@@ -9,7 +9,8 @@
 //!   the store has is held at once, in a short [`hcore::blocking::run`] job.
 //!   Any other fetch waits for one of [`TURNS`] without a thread, then has a
 //!   thread of its own until it ends: for the entry's lock (another heph may
-//!   be fetching it), the download and the unpacking. So a slow download
+//!   be fetching it), the download, the waits between its retries (7 s in
+//!   all) and the unpacking. So a slow download
 //!   delays only who needs it, and the fetches queued behind it. The store's
 //!   download gate (8 at once, start-up and lazy together) still holds.
 //! - **Cancellable:** a caller stops waiting by dropping its future. The fetch
@@ -30,8 +31,81 @@ use std::sync::{Arc, Mutex};
 use anyhow::Context as _;
 use futures::FutureExt as _;
 use futures::future::{BoxFuture, Shared};
-use hplugin_store::{HeldAsset, MAX_CONCURRENT_DOWNLOADS, Source, Store, StoreKey, Variant};
+use hplugin_store::{
+    DOWNLOAD_BACKOFF, FileSource, HeldAsset, MAX_CONCURRENT_DOWNLOADS, Source, Store, StoreKey,
+    Variant,
+};
 use tokio::sync::Semaphore;
+
+use super::report::{Report, Who};
+use crate::engine::plugin_manifest::ResolvedSource;
+
+/// A plugin's asset to fetch on demand, and where from.
+#[derive(Clone, Debug)]
+pub(crate) struct Lazy {
+    pub plugin: String,
+    pub asset: String,
+    pub from: LazyFrom,
+    /// The wait before each retry of a download.
+    pub backoff: &'static [std::time::Duration],
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum LazyFrom {
+    /// The url to download, userinfo kept.
+    Url(String),
+    /// A file beside a `path:` manifest: copied, so no download.
+    File(std::path::PathBuf),
+}
+
+impl Lazy {
+    /// `Err` with its path for a `local` asset, which is used in place.
+    pub(crate) fn new(
+        plugin: &str,
+        asset: &str,
+        source: &ResolvedSource,
+    ) -> Result<Self, std::path::PathBuf> {
+        let from = match source {
+            ResolvedSource::Local { path, .. } => return Err(path.clone()),
+            ResolvedSource::Url(url) => LazyFrom::Url(url.as_str().to_owned()),
+            ResolvedSource::File { path, .. } => LazyFrom::File(path.clone()),
+        };
+        Ok(Self {
+            plugin: plugin.to_owned(),
+            asset: asset.to_owned(),
+            from,
+            backoff: DOWNLOAD_BACKOFF,
+        })
+    }
+}
+
+/// A [`Lazy`] as the store reads it, its download told to `report`.
+struct Reported {
+    lazy: Lazy,
+    report: Arc<Report>,
+}
+
+impl Source for Reported {
+    fn describe(&self) -> String {
+        match &self.lazy.from {
+            LazyFrom::Url(url) => hfetch::redact_url(url).into_owned(),
+            LazyFrom::File(path) => FileSource::new(path).describe(),
+        }
+    }
+
+    fn fetch(
+        &self,
+        out: &mut (dyn std::io::Write + Send),
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> anyhow::Result<()> {
+        match &self.lazy.from {
+            LazyFrom::Url(url) => {
+                hplugin_store::download(url, self.lazy.backoff, out, cancelled, &*self.report)
+            }
+            LazyFrom::File(path) => FileSource::new(path).fetch(out, cancelled),
+        }
+    }
+}
 
 type FetchResult = Result<Arc<HeldAsset>, SharedError>;
 
@@ -57,6 +131,7 @@ enum Slot {
     Fetching {
         fetch: Shared<BoxFuture<'static, FetchResult>>,
         waiters: Arc<AtomicUsize>,
+        report: Arc<Report>,
     },
     /// Fetched and held until the engine ends.
     Held(Arc<HeldAsset>),
@@ -97,9 +172,10 @@ impl AssetFetches {
         self.started.load(Ordering::SeqCst)
     }
 
-    /// Holds `variant`'s store entry, fetching it from `source` unless this
+    /// Holds `variant`'s store entry, fetching it as `lazy` says unless this
     /// engine already holds it or another caller is fetching it. Drop the
-    /// future to stop waiting.
+    /// future to stop waiting. A download's events go to `who`, for as long as
+    /// this caller waits.
     ///
     /// The returned hold is the entry `variant` keys (I21 a): nothing is
     /// looked up again by name. Only the store's verified build writes an
@@ -109,16 +185,20 @@ impl AssetFetches {
         self: &Arc<Self>,
         store: &Store,
         variant: Variant,
-        source: Arc<dyn Source>,
+        lazy: Lazy,
+        who: Who,
     ) -> BoxFuture<'static, anyhow::Result<Arc<HeldAsset>>> {
         let this = Arc::clone(self);
         let store = store.clone();
         async move {
             let key = variant.key();
-            let (fetch, waiter) = match this.join(&store, variant, &source) {
+            let (fetch, waiter, report) = match this.join(&store, variant, &lazy) {
                 Joined::Held(held) => return Ok(held),
-                Joined::Wait(fetch, waiter) => (fetch, waiter),
+                Joined::Wait(fetch, waiter, report) => (fetch, waiter, report),
             };
+            // Before this caller first polls the fetch, so one it starts tells
+            // it of the start. Dropped when this caller stops waiting.
+            let _seat = report.seat(who);
             // This caller's waiter lives across the await, so the fetch is
             // not abandoned under it: its result is never an abort.
             let got = fetch.clone().await;
@@ -157,7 +237,7 @@ impl AssetFetches {
 
     /// The held entry, or the fetch to wait on with this caller counted:
     /// the one in flight, or a new one.
-    fn join(self: &Arc<Self>, store: &Store, variant: Variant, source: &Arc<dyn Source>) -> Joined {
+    fn join(self: &Arc<Self>, store: &Store, variant: Variant, lazy: &Lazy) -> Joined {
         let key = variant.key();
         let mut slots = self.lock();
         let waiter = |waiters: &Arc<AtomicUsize>| Waiter {
@@ -167,17 +247,25 @@ impl AssetFetches {
         };
         match slots.get(&key) {
             Some(Slot::Held(held)) => return Joined::Held(Arc::clone(held)),
-            Some(Slot::Fetching { fetch, waiters }) => {
+            Some(Slot::Fetching {
+                fetch,
+                waiters,
+                report,
+            }) => {
                 waiters.fetch_add(1, Ordering::SeqCst);
-                return Joined::Wait(fetch.clone(), waiter(waiters));
+                return Joined::Wait(fetch.clone(), waiter(waiters), Arc::clone(report));
             }
             None => {}
         }
         self.started.fetch_add(1, Ordering::SeqCst);
         let waiters = Arc::new(AtomicUsize::new(1));
+        let report = Arc::new(Report::new(&lazy.plugin, &lazy.asset));
         let fetch = {
-            let (store, source, waiters) =
-                (store.clone(), Arc::clone(source), Arc::clone(&waiters));
+            let (store, waiters) = (store.clone(), Arc::clone(&waiters));
+            let source = Reported {
+                lazy: lazy.clone(),
+                report: Arc::clone(&report),
+            };
             async move {
                 let stored = {
                     let store = store.clone();
@@ -191,7 +279,9 @@ impl AssetFetches {
                 }
                 let job = move || {
                     let abandoned = || waiters.load(Ordering::SeqCst) == 0;
-                    store.ensure(&variant, source.as_ref(), &abandoned)
+                    let got = store.ensure(&variant, &source, &abandoned);
+                    source.report.end(&got);
+                    got
                 };
                 on_own_thread(job)
                     .await
@@ -206,9 +296,10 @@ impl AssetFetches {
             Slot::Fetching {
                 fetch: fetch.clone(),
                 waiters: Arc::clone(&waiters),
+                report: Arc::clone(&report),
             },
         );
-        Joined::Wait(fetch, waiter(&waiters))
+        Joined::Wait(fetch, waiter(&waiters), report)
     }
 }
 
@@ -245,7 +336,7 @@ async fn on_own_thread<T: Send + 'static>(
 
 enum Joined {
     Held(Arc<HeldAsset>),
-    Wait(Shared<BoxFuture<'static, FetchResult>>, Waiter),
+    Wait(Shared<BoxFuture<'static, FetchResult>>, Waiter, Arc<Report>),
 }
 
 /// A fetch's error, shared by every caller that waited on it. Its chain is

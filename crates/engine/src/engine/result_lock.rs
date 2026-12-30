@@ -162,6 +162,9 @@ pub struct Registries<G, R, E> {
     /// One per target, held across a run of it — see
     /// [`ResultLock::lock_execute`].
     executes: KeyedLock<Addr, E>,
+    /// One per target, held across a run of it that shares nothing with
+    /// another process — see [`ResultLock::lock_execute_in_process`].
+    in_process: KeyedLock<Addr, MemLock>,
 }
 
 impl<G, R, E> Registries<G, R, E>
@@ -179,6 +182,7 @@ where
             gateways: KeyedLock::new(gateway),
             revisions: KeyedRWLock::new(revision),
             executes: KeyedLock::new(execute),
+            in_process: KeyedLock::new(|_| MemLock::default()),
         }
     }
 }
@@ -235,7 +239,9 @@ impl ResultLock {
     /// Acquire `addr`'s execute lock: exclusive across every run of the target,
     /// in any process, from just before its sandbox is claimed until its outputs
     /// are cached. The sandbox directory is per addr, so two runs of one target
-    /// at once would tear down each other's tree.
+    /// at once would tear down each other's tree. A run that has no such
+    /// directory takes [`lock_execute_in_process`](Self::lock_execute_in_process)
+    /// instead.
     ///
     /// Separate from the gateway, which a build holds while its deps resolve and
     /// which not every run takes. It is taken after every result lock a run needs
@@ -255,6 +261,24 @@ impl ResultLock {
                 locks.executes.lock(addr.clone(), ctoken).await?,
             )),
         }
+    }
+
+    /// [`lock_execute`](ResultLock::lock_execute) for a run that shares nothing
+    /// with another process (`RunReach::Process` says which those are): the
+    /// same one-run-per-target order within this process, and no lock file.
+    /// A registry of its own, apart from `lock_execute`'s.
+    pub async fn lock_execute_in_process(
+        &self,
+        addr: &Addr,
+        ctoken: &(dyn Cancellable + Send + Sync),
+    ) -> Result<ExecuteGuard> {
+        let in_process = match self {
+            ResultLock::Fs { locks, .. } => &locks.in_process,
+            ResultLock::Mem(locks) => &locks.in_process,
+        };
+        Ok(ExecuteGuard::Mem(
+            in_process.lock(addr.clone(), ctoken).await?,
+        ))
     }
 
     /// Non-blocking [`lock_execute`](ResultLock::lock_execute). `Ok(None)` while
@@ -873,6 +897,35 @@ mod tests {
             promptly(lock.lock_execute(&addr("a"), &ct()))
                 .await
                 .expect("free after the run");
+        }
+    }
+
+    /// The in-process execute lock keeps one run per target in this process,
+    /// makes no file, and is no part of `lock_execute`.
+    #[tokio::test]
+    async fn the_in_process_execute_lock_is_its_own() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for lock in both(&dir) {
+            let run = promptly(lock.lock_execute_in_process(&addr("a"), &ct()))
+                .await
+                .expect("free");
+            let files = std::fs::read_dir(dir.path()).expect("read_dir").count();
+            assert_eq!(files, 0, "made a lock file");
+            assert!(
+                tokio::time::timeout(
+                    Duration::from_millis(100),
+                    lock.lock_execute_in_process(&addr("a"), &ct())
+                )
+                .await
+                .is_err(),
+                "a second run of the target waits"
+            );
+            drop(
+                promptly(lock.lock_execute(&addr("a"), &ct()))
+                    .await
+                    .expect("not blocked by the in-process lock"),
+            );
+            drop(run);
         }
     }
 

@@ -18,6 +18,8 @@ use hcore::events::{BuildEvent, BuildEventKind, CacheCounts};
 
 #[cfg(test)]
 mod approval_tests;
+#[cfg(test)]
+mod download_tests;
 mod line;
 mod spotlight;
 #[cfg(test)]
@@ -858,6 +860,14 @@ impl BuildState {
                     e.1 += ev.at_unix_ms.saturating_sub(w.since_ms);
                 }
             }
+            // Folded by `dash`, in its `downloads`; `download_note` has the
+            // CI view's lines.
+            BuildEventKind::PluginAssetDownloadStart { .. }
+            | BuildEventKind::PluginAssetDownloadProgress { .. }
+            | BuildEventKind::PluginAssetDownloadRetry { .. }
+            | BuildEventKind::PluginAssetDownloadEnd { .. }
+            | BuildEventKind::PluginAssetWaitStart { .. }
+            | BuildEventKind::PluginAssetWaitEnd { .. } => {}
             // Read/Write markers are not aggregated into counters. The local
             // cache-write span is folded into the op timeline above, so the
             // counter match ignores it here.
@@ -1220,8 +1230,8 @@ impl BuildState {
     /// a second by the recorder, on its own thread.
     pub fn snapshot_capped(&self, cap: usize) -> crate::tui::session::SessionSnapshot {
         use crate::tui::session::format::{
-            AdmissionWaitEntry, CredentialWaitEntry, ListTotal, ListTotals, LockWaitEntry,
-            RunningTarget, SessionSnapshot, SnapshotCounts,
+            AdmissionWaitEntry, CredentialWaitEntry, DownloadWaitEntry, ListTotal, ListTotals,
+            LockWaitEntry, RunningTarget, SessionSnapshot, SnapshotCounts,
         };
         let count = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
         let mut running: Vec<(&str, &'static str, u64)> = self
@@ -1236,6 +1246,7 @@ impl BuildState {
                 !self.lock_waits.contains_key(*addr)
                     && !self.admission_waits.contains_key(*addr)
                     && !self.credential_waits.contains_key(*addr)
+                    && !self.dash.downloads().is_waiting(addr)
             })
             .count();
         let all = self.dash.counts(CountScope::All);
@@ -1251,11 +1262,13 @@ impl BuildState {
         let mut credential_waits: Vec<(&String, &(String, u64))> =
             self.credential_waits.iter().collect();
         credential_waits.sort_by(|a, b| a.0.cmp(b.0));
-        let mut waiting: Vec<&String> = lock_waits
+        let download_waits = self.dash.downloads().waits();
+        let mut waiting: Vec<&str> = lock_waits
             .iter()
-            .map(|(addr, _)| *addr)
-            .chain(admission_waits.iter().map(|(addr, _)| *addr))
-            .chain(credential_waits.iter().map(|(addr, _)| *addr))
+            .map(|(addr, _)| addr.as_str())
+            .chain(admission_waits.iter().map(|(addr, _)| addr.as_str()))
+            .chain(credential_waits.iter().map(|(addr, _)| addr.as_str()))
+            .chain(download_waits.iter().map(|(addr, ..)| *addr))
             .collect();
         waiting.sort();
         waiting.dedup();
@@ -1310,7 +1323,17 @@ impl BuildState {
                 since_unix_ms: *since,
             })
             .collect();
-        let waiting: Vec<String> = waiting.into_iter().take(cap).cloned().collect();
+        let download_waits: Vec<DownloadWaitEntry> = download_waits
+            .into_iter()
+            .take(cap)
+            .map(|(addr, d, since)| DownloadWaitEntry {
+                addr: addr.to_owned(),
+                plugin: d.plugin.clone(),
+                asset: d.asset.clone(),
+                since_unix_ms: since,
+            })
+            .collect();
+        let waiting: Vec<String> = waiting.into_iter().take(cap).map(str::to_owned).collect();
         SessionSnapshot {
             first_event_unix_ms: self.started_at_ms,
             last_event_unix_ms: self.last_event_ms,
@@ -1336,6 +1359,7 @@ impl BuildState {
             lock_waits,
             admission_waits,
             credential_waits,
+            download_waits,
             totals,
             ..SessionSnapshot::default()
         }
@@ -3016,6 +3040,16 @@ pub(crate) struct Note {
     pub(crate) warn: bool,
 }
 
+impl Note {
+    fn log(&self) {
+        if self.warn {
+            tracing::warn!("{}", self.text);
+        } else {
+            tracing::info!("{}", self.text);
+        }
+    }
+}
+
 /// The line for a snapshot restored somewhere other than where it was produced.
 ///
 /// Names the command that explains it, because an operator — or an agent — must
@@ -3069,6 +3103,44 @@ pub(crate) fn prepare_note(
         (None, other) => (format!("scratch {scratch}: {other}"), false),
     };
     Some(Note { text, warn })
+}
+
+/// The line for a plugin asset's download that goes wrong, read against the
+/// `downloads` folded before it. A failure has a line only when no target
+/// waited for the download: a waiting target's own failure says it otherwise.
+/// Its start and its progress never have one, nor a download whose start was
+/// not seen.
+fn download_note(
+    downloads: &crate::tui::dashboard::downloads::Downloads,
+    kind: &BuildEventKind,
+) -> Option<Note> {
+    use crate::tui::text::clean_inline;
+    let text = match kind {
+        BuildEventKind::PluginAssetDownloadRetry {
+            id,
+            attempt,
+            wait_ms,
+            reason,
+        } => {
+            let name = downloads.get(*id)?.name();
+            let reason = clean_inline(reason);
+            let wait = std::time::Duration::from_millis(*wait_ms);
+            let wait = hcore::units::human_duration(wait);
+            format!("downloading {name}: attempt {attempt} failed ({reason}), retrying in {wait}")
+        }
+        BuildEventKind::PluginAssetDownloadEnd {
+            id,
+            outcome: hcore::events::DownloadOutcome::Failed,
+            error,
+            ..
+        } => {
+            let d = downloads.get(*id).filter(|d| !d.had_waiter())?;
+            let why = error.as_deref().unwrap_or("no reason given");
+            format!("downloading {} failed: {}", d.name(), clean_inline(why))
+        }
+        _ => return None,
+    };
+    Some(Note { text, warn: true })
 }
 
 /// A root failure's block in the CI log, printed the moment it fails, in the
@@ -3426,11 +3498,13 @@ impl CIAppView for CiProgressView {
                     tracing::warn!("{}", path_mismatch_note(scratch));
                 }
                 if let Some(note) = prepare_note(scratch, outcome, *bytes, error.as_deref()) {
-                    if note.warn {
-                        tracing::warn!("{}", note.text);
-                    } else {
-                        tracing::info!("{}", note.text);
-                    }
+                    note.log();
+                }
+            }
+            BuildEventKind::PluginAssetDownloadRetry { .. }
+            | BuildEventKind::PluginAssetDownloadEnd { .. } => {
+                if let Some(note) = download_note(self.core.state.dash.downloads(), &ev.kind) {
+                    note.log();
                 }
             }
             // A root failure's block, the moment it fails: a CI log otherwise
@@ -5132,7 +5206,7 @@ mod tests {
     }
 
     /// What the CI view logs for `events`, captured from its `tracing` lines.
-    fn ci_view_log(events: &[BuildEvent]) -> String {
+    pub(super) fn ci_view_log(events: &[BuildEvent]) -> String {
         ci_view_log_with(HolderNames::default(), events)
     }
 

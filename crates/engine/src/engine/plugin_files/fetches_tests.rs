@@ -28,7 +28,13 @@ fn fetch(
     bytes: &[u8],
     from: &Path,
 ) -> BoxFuture<'static, anyhow::Result<Arc<HeldAsset>>> {
-    fetches.ensure(store, variant(bytes), Arc::new(FileSource::new(from)))
+    let lazy = Lazy {
+        plugin: "p".to_owned(),
+        asset: "a".to_owned(),
+        from: LazyFrom::File(from.to_owned()),
+        backoff: &[],
+    };
+    fetches.ensure(store, variant(bytes), lazy, Who::default())
 }
 
 /// Downloads that wait for the test: each a pipe, and the bytes it is to carry.

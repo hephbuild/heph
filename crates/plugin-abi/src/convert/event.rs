@@ -366,6 +366,13 @@ fn kind_to_pb(kind: &Event) -> Option<Kind> {
             pulled_bytes: (*bytes > 0).then_some(*bytes),
             path_mismatch: path_mismatch.then_some(true),
         })),
+        // How an on-demand plugin download goes is for heph's own displays only, for now.
+        Event::PluginAssetDownloadStart { .. }
+        | Event::PluginAssetDownloadProgress { .. }
+        | Event::PluginAssetDownloadRetry { .. }
+        | Event::PluginAssetDownloadEnd { .. }
+        | Event::PluginAssetWaitStart { .. }
+        | Event::PluginAssetWaitEnd { .. } => return None,
         // `..`: a hook is sent none of these, so none of their fields.
         Event::StaleOutputChanged { .. }
         | Event::GcTargetSwept { .. }

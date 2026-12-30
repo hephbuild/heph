@@ -30,6 +30,11 @@
 //!
 //! - **One slot per address** (variant included), filled once per `(addr,
 //!   hashin)` run: in `execute`'s failure arm, under the target's execute lock.
+//!   For a run that shares nothing with another process (a source file, say)
+//!   that lock is this process's own, so two processes can fill one slot at
+//!   once: each puts a whole one in place, and the last to do so stays, which
+//!   may be the one whose run is the older. An older heph, which does not
+//!   expect it, can lose its slot to such a fill, and warn.
 //! - **Copied, never moved.** The driver's file stays where it is, and the
 //!   failed sandbox is removed only once the fill is done (or left on disk
 //!   under `--keep-failed-sandboxes`). `std::fs::copy` reflinks
@@ -42,7 +47,8 @@
 //!   for another target or file, reads as absent. What a slot is for is read
 //!   from its manifest's typed [`SlotFor`] only, never from its directory name.
 //! - **Cleared when the target next resolves**: on a cache hit, under its result
-//!   lock, and when its next run starts, under its execute lock. To keep a warm
+//!   lock, and when its next run starts, under its execute lock (this
+//!   process's own for such a run, as above). To keep a warm
 //!   run free of a syscall per target, an engine lists `failures/` once and
 //!   clears only the slots it saw or filled.
 //! - **A slot for every fresh claim** ([`write_claim`]). The claim's
@@ -519,8 +525,8 @@ pub struct FailureSlots {
     /// it counts as drained.
     #[cfg(test)]
     on_write_done: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
-    /// The next [`clear`](Self::clear)'s removal of a slot directory, in
-    /// place of `std::fs::remove_dir_all`: a test holds it there.
+    /// The next [`clear`](Self::clear)'s removal of the slot it moved aside,
+    /// in place of `std::fs::remove_dir_all`: a test holds it there.
     #[cfg(test)]
     remove_dir_all: std::sync::Mutex<Option<RemoveDirAll>>,
 }
@@ -874,19 +880,25 @@ impl FailureSlots {
             // The exclusion rides into the job and back: a clear dropped
             // while the job runs leaves it to finish detached, and nothing
             // lands in the slot before the removal is done.
-            let (removed, _excl) = hcore::blocking::run(move || {
-                let removed = match remove_dir_all(dir.as_path()) {
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-                    res => res.map_err(|e| (dir, e)),
+            //
+            // Moved aside first: another process may fill the slot meanwhile
+            // (the exclusion is this one's), and a reader sees it whole or
+            // not at all. What cannot be removed there is litter gc sweeps.
+            let aside = self.root.join(temp_name(&key));
+            let (gone, failed, _excl) = hcore::blocking::run(move || {
+                let (gone, failed) = match std::fs::rename(&dir, &aside) {
+                    Ok(()) => (true, remove_dir_all(&aside).err().map(|e| (aside, e))),
+                    Err(e) => (e.kind() == io::ErrorKind::NotFound, Some((dir, e))),
                 };
-                (removed, excl)
+                let failed = failed.filter(|(_, e)| e.kind() != io::ErrorKind::NotFound);
+                (gone, failed, excl)
             })
             .await;
-            match removed {
-                Ok(()) => self.forget_removed(known, &key),
-                Err((dir, e)) => {
-                    tracing::warn!(addr = %addr, dir = %dir.display(), error = %e, "clearing a failure slot");
-                }
+            if gone {
+                self.forget_removed(known, &key);
+            }
+            if let Some((dir, e)) = failed {
+                tracing::warn!(addr = %addr, dir = %dir.display(), error = %e, "clearing a failure slot");
             }
         }
     }
@@ -1880,20 +1892,34 @@ fn fill_slot(
         .with_context(|| format!("writing {}", manifest_path.display()))?;
 
     let dest = root.join(key);
-    // Move the old slot aside first: a directory cannot be renamed over a
-    // non-empty one. A reader in between sees no slot, never a mixed one.
-    let old = TempDir(Some(root.join(temp_name(key))));
-    match std::fs::rename(&dest, old.path()) {
-        Ok(()) => {}
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => {
-            return Err(e).with_context(|| format!("moving the old slot {} aside", dest.display()));
+    loop {
+        // Move the old slot aside first: a directory cannot be renamed over a
+        // non-empty one. A reader in between sees no slot, never a mixed one.
+        let old = TempDir(Some(root.join(temp_name(key))));
+        match std::fs::rename(&dest, old.path()) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(e)
+                    .with_context(|| format!("moving the old slot {} aside", dest.display()));
+            }
+        }
+        match std::fs::rename(temp.path(), &dest) {
+            Ok(()) => break,
+            // Another process filled the slot in between (not every run holds
+            // the lock file): the last one in wins.
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::DirectoryNotEmpty | io::ErrorKind::AlreadyExists
+                ) => {}
+            Err(e) => {
+                return Err(e)
+                    .with_context(|| format!("renaming the slot into {}", dest.display()));
+            }
         }
     }
-    std::fs::rename(temp.path(), &dest)
-        .with_context(|| format!("renaming the slot into {}", dest.display()))?;
     temp.disarm();
-    drop(old);
     Ok(Built {
         log: log.map(|lines| (dest.join(LOG), lines)),
         out: moved.then(|| dest.join(OUT)),
@@ -2574,6 +2600,124 @@ mod tests {
             hcore::failure_log::read_diagnostic(&dir).is_none(),
             "an unknown version is no diagnostic"
         );
+    }
+
+    /// Two processes fill one slot at once, with no lock between them: every
+    /// fill lands whole, and nothing is left beside the last one.
+    #[test]
+    fn fills_of_one_slot_at_once_all_land() {
+        let home = tempfile::tempdir().expect("tempdir");
+        let root = home.path().join(FAILURES_DIR);
+        let a = addr("//p:a");
+        let key = addr_key(&a);
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| {
+                    for _ in 0..200 {
+                        fill_slot(
+                            &root,
+                            &key,
+                            &manifest_for(&a),
+                            Some(&LogSource::Bytes(b"log\n".to_vec())),
+                            None,
+                            &[],
+                            None,
+                            SlotIo::REAL,
+                        )
+                        .expect("fill");
+                    }
+                });
+            }
+        });
+        assert_eq!(
+            std::fs::read(root.join(&key).join(LOG)).expect("a whole slot"),
+            b"log\n"
+        );
+        assert_eq!(std::fs::read_dir(&root).expect("ls").count(), 1);
+    }
+
+    /// Several processes fill and clear one slot at once, with no lock
+    /// between them: whoever takes the slot at any moment, as gc does, has a
+    /// whole one of a single run, nobody warns, and nothing is left over.
+    #[test]
+    fn fills_and_clears_at_once_leave_a_whole_slot_or_none() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        const SEEN: usize = 200;
+        let home = tempfile::tempdir().expect("tempdir");
+        let root = home.path().join(FAILURES_DIR);
+        let a = addr("//p:a");
+        let key = addr_key(&a);
+        let stop = AtomicBool::new(false);
+        // One heph: its own engine's slots, and its own runs of the target.
+        let process = |p: usize| {
+            let runs = async {
+                let slots = FailureSlots::new(home.path());
+                for n in 0.. {
+                    if stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let run = format!("{p}-{n}");
+                    let log = vec![raw_log(run.as_bytes())];
+                    slots
+                        .fill(Fill {
+                            addr: &a,
+                            hashin: &run,
+                            roots: vec![],
+                            err: &with_failure_artifacts(anyhow::anyhow!("boom"), log),
+                            lines: 1,
+                            material: false,
+                            fixes: Some(hplugin::error::FailureFixes::Written {
+                                root: PathBuf::new(),
+                                paths: vec![run.clone()],
+                                list: None,
+                            }),
+                            keep_log: true,
+                            scrub: Default::default(),
+                        })
+                        .await;
+                    slots.clear(&a, || None).await;
+                }
+            };
+            tokio::runtime::Builder::new_current_thread()
+                .build()
+                .expect("runtime")
+                .block_on(crate::engine::result::tests::capture_logs(
+                    tracing_subscriber::filter::LevelFilter::WARN,
+                    runs,
+                ))
+                .1
+        };
+        // What each slot taken says it is of: its manifest, log and fixes.
+        // Checked once the threads are done, so that a failure stops them.
+        let mut seen = Vec::new();
+        let warned = std::thread::scope(|s| {
+            let processes: Vec<_> = (0..4).map(|p| s.spawn(move || process(p))).collect();
+            while seen.len() < SEEN {
+                let taken = TempDir(Some(root.join(temp_name("taken"))));
+                if std::fs::rename(root.join(&key), taken.path()).is_err() {
+                    std::thread::yield_now();
+                    continue;
+                }
+                let text = |name| std::fs::read_to_string(taken.path().join(name)).ok();
+                seen.push([
+                    read_manifest(taken.path(), &a).and_then(|m| m.hashin),
+                    text(LOG),
+                    text(FIXES).map(|f| f.trim_end().to_owned()),
+                ]);
+            }
+            stop.store(true, Ordering::Relaxed);
+            processes
+                .into_iter()
+                .map(|p| p.join().expect("a process"))
+                .collect::<String>()
+        });
+        for [manifest, log, fixes] in seen {
+            assert!(manifest.is_some(), "a slot half gone: {log:?}, {fixes:?}");
+            assert_eq!((&log, &fixes), (&manifest, &manifest));
+        }
+        assert_eq!(warned, "");
+        assert_eq!(std::fs::read_dir(&root).expect("ls").count(), 0);
     }
 
     #[test]
@@ -3787,13 +3931,11 @@ mod tests {
             target_claim(&a),
         );
         // Before the fix the claim lands now, under the removal.
-        drop(
-            tokio::time::timeout(
-                std::time::Duration::from_millis(300),
-                slots.writes_drained(),
-            )
-            .await,
+        let early = tokio::time::timeout(
+            std::time::Duration::from_millis(300),
+            slots.writes_drained(),
         );
+        assert!(early.await.is_err(), "the claim did not wait for the clear");
         go_tx.send(())?;
         tokio::task::spawn_blocking(move || done_rx.recv()).await??;
         slots.writes_drained().await;

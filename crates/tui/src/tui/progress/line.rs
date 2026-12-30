@@ -284,8 +284,9 @@ fn spot(spot: &Spot, room: usize) -> Option<Seg> {
         return Some(fit(Cow::Borrowed(&spot.name), Cow::Borrowed(&spot.detail)));
     }
     let name_min = name_w.min(SPOT_NAME_MIN);
-    let name_room = room.checked_sub(icon_w + detail_w)?;
-    if name_room >= name_min {
+    // `None` when the detail alone is wider than the room: it is cut below.
+    let name_room = room.checked_sub(icon_w + detail_w);
+    if let Some(name_room) = name_room.filter(|r| *r >= name_min) {
         return Some(fit(
             cut_left(&spot.name, name_room),
             Cow::Borrowed(&spot.detail),

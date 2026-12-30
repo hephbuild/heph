@@ -73,7 +73,7 @@ impl LocalCacheMem {
 /// are always read from the inner backend.
 impl LocalCache for LocalCacheMem {
     fn reader(&self, addr: &Addr, hashin: &str, name: &str) -> Result<SizedReader> {
-        // Never resident, since this is the one place that inserts.
+        // Never resident: what inserts, here and in `read_now`, asks the same.
         if !LocalName::parse(name).is_identity() {
             return self.inner.reader(addr, hashin, name);
         }
@@ -114,6 +114,17 @@ impl LocalCache for LocalCacheMem {
             reader: Box::new(io::Cursor::new(arc.clone())),
             bytes: Some(arc),
         })
+    }
+
+    fn read_now(&self, addr: &Addr, hashin: &str, name: &str) -> Option<Arc<[u8]>> {
+        if let Some(buf) = self.cache.get(&KeyRef(addr, hashin, name)) {
+            return Some(buf);
+        }
+        let buf = self.inner.read_now(addr, hashin, name)?;
+        if LocalName::parse(name).is_identity() && buf.len() <= self.per_entry_bytes {
+            self.insert(addr, hashin, name, buf.clone());
+        }
+        Some(buf)
     }
 
     fn writer(&self, addr: &Addr, hashin: &str, name: &str) -> Result<Box<dyn EntryWriter>> {
@@ -635,6 +646,43 @@ mod tests {
 
         let r = dec.reader(&addr, "h1", K).expect("rB");
         assert_eq!(drain(r.reader), b"BB");
+    }
+
+    /// Through the tiers as an engine stacks them: one that answered with the trait's default would
+    /// make a thread for each small artifact that a plugin reads.
+    #[test]
+    fn every_tier_gives_a_small_entry_now() {
+        use crate::engine::local_cache_fs::LocalCacheFS;
+        use crate::engine::local_cache_spill::LocalCacheSpill;
+        use crate::engine::local_cache_sqlite::LocalCacheSQLite;
+        use crate::engine::local_cache_tmp::LocalCacheTmp;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sqlite = LocalCacheSQLite::with_pipe_limit(dir.path().join("cache.db"), 1024, 4);
+        let fs = LocalCacheFS::new(dir.path().join("blobs")).expect("fs");
+        let sqlite = Arc::new(sqlite.expect("sqlite"));
+        let spill = Arc::new(LocalCacheSpill::new(sqlite, Arc::new(fs), 128 * 1024));
+        let mem = Arc::new(LocalCacheMem::new(spill.clone(), 1024, 1024 * 1024));
+        let tmp = LocalCacheTmp::new(mem.clone(), 100, 1024 * 1024);
+        let addr = make_addr();
+        for (at, name, len, now, stays) in [
+            ("in the tmp tier", K, 100, true, false),
+            ("in sqlite", K, 1024, true, true),
+            ("in sqlite, replaceable", "out_k.tar", 1024, true, false),
+            ("streamed out of sqlite", K, 1025, false, false),
+            ("in a file", K, 200 * 1024, false, false),
+        ] {
+            let data = vec![7; len];
+            write_blob(&tmp, &addr, name, &data);
+            if len > 100 {
+                // Its write has landed, and a connection is open.
+                assert!(spill.reader(&addr, "h1", name).is_ok(), "{at}");
+            }
+            let read = tmp.read_now(&addr, "h1", name);
+            assert_eq!(read.is_some(), now, "{at}");
+            assert!(read.is_none_or(|read| *read == *data), "{at}");
+            assert_eq!(mem.resident(&addr, "h1", name).is_some(), stays, "{at}");
+        }
     }
 
     /// An entry another process can replace is read from the durable tier every

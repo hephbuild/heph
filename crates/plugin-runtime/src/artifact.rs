@@ -1,7 +1,7 @@
 //! What a target produced, as a plugin reads it: always a tar archive with paths from the workspace
 //! root. What heph has in another form is packed while it is read.
 
-use crate::call::Stops;
+use crate::call::{Stops, at_once};
 use anyhow::Context as _;
 use hcore::hartifactcontent::tar::pack_entries;
 use hcore::hartifactcontent::{Content, Origin};
@@ -11,7 +11,7 @@ use plugin_abi::op::Encoded;
 use plugin_abi::protocol::ops::{artifact, reader};
 use plugin_abi::protocol::pb;
 use plugin_abi::session::{Bytes, Cx, Refs};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use tokio::sync::mpsc;
 
@@ -122,11 +122,13 @@ impl artifact::Artifact for Artifact {
 /// A piece of the archive. An empty one is its end.
 type Piece = anyhow::Result<Bytes>;
 
-/// One reading of an artifact, by a thread of its own: a content's reader stays on the thread that
-/// opened it. The thread ends once nobody wants the next piece.
+/// One reading of an artifact. A long one is by a thread of its own: a content's reader stays on the
+/// thread that opened it. The thread ends once nobody wants the next piece.
 struct Reader(Mutex<Reading>, Stops);
 
 enum Reading {
+    /// All of it is one piece, read as the reader was opened.
+    Whole(Piece),
     Goes(mpsc::Receiver<Piece>),
     Ended,
     /// It has failed, a call waits for its next piece, or such a call was dropped.
@@ -135,6 +137,11 @@ enum Reading {
 
 impl Reader {
     fn start(content: Arc<dyn Content>, stops: Stops) -> anyhow::Result<Self> {
+        let whole = at_once(|| read_now(&*content)).unwrap_or_else(|why| Some(Err(why)));
+        if let Some(whole) = whole {
+            let whole = Reading::Whole(whole.map_err(shown));
+            return Ok(Self(Mutex::new(whole), stops));
+        }
         let (to, pieces) = mpsc::channel(1);
         std::thread::Builder::new()
             .name("heph-artifact".to_owned())
@@ -158,6 +165,11 @@ impl reader::Reader for Reader {
     async fn read(&self, _: pb::ReadRequest, cx: Cx) -> anyhow::Result<Bytes> {
         let reading = std::mem::replace(&mut *self.reading(), Reading::Broken);
         let mut pieces = match reading {
+            Reading::Whole(piece) => {
+                let piece = self.1.told(piece, &cx)?;
+                *self.reading() = Reading::Ended;
+                return Ok(piece);
+            }
             Reading::Goes(pieces) => pieces,
             Reading::Ended => {
                 *self.reading() = Reading::Ended;
@@ -178,10 +190,46 @@ impl reader::Reader for Reader {
     }
 }
 
+/// An archive that is no longer than one piece, if heph's cache has it without a wait. A plugin reads
+/// thousands of these in one build, the results of small targets, and a thread for each cost more than all
+/// the rest of such a call.
+///
+/// This is on the plugin's thread, inside of its call. The plugin has only a few, and what a read waits for
+/// may need them.
+fn read_now(content: &dyn Content) -> Option<Piece> {
+    let size = usize::try_from(content.byte_size()?).ok()?;
+    if size > PIECE || !is_archive(content) {
+        return None;
+    }
+    let from = content.ready_reader()?;
+    let mut whole = Vec::with_capacity(size);
+    let read = copy_archive(content, from, &mut whole);
+    Some(read.map(|()| whole.into()))
+}
+
+/// `from`, which reads the archive `content`. One that stops between two entries looks like a whole one with
+/// fewer, and one that goes on could fill all memory: it has the size that heph's cache says, or is an error.
+fn copy_archive(
+    content: &dyn Content,
+    from: Box<dyn Read>,
+    to: &mut impl Write,
+) -> anyhow::Result<()> {
+    let size = content.byte_size();
+    let most = size.map_or(u64::MAX, |size| size.saturating_add(1));
+    let read = io::copy(&mut from.take(most), to).context("reading an artifact")?;
+    if let Some(size) = size.filter(|size| *size != read) {
+        let more = if read > size { " or more" } else { "" };
+        anyhow::bail!(
+            "reading an artifact: {read}{more} bytes, and heph's cache says that it has {size}"
+        );
+    }
+    Ok(())
+}
+
 fn read(content: &dyn Content, mut to: Pieces<'_>) -> anyhow::Result<()> {
     if is_archive(content) {
-        let mut from = content.reader().context("opening an artifact")?;
-        io::copy(&mut from, &mut to).context("reading an artifact")?;
+        let from = content.reader().context("opening an artifact")?;
+        copy_archive(content, from, &mut to)?;
     } else {
         let entries = content.walk().context("opening an artifact")?;
         to = pack_entries(entries, to).context("packing an artifact")?;

@@ -212,6 +212,22 @@ pub fn http_status(err: &anyhow::Error) -> Option<u16> {
         .map(|s| s.as_u16())
 }
 
+/// Why a request failed, in a few words that name no url: `HTTP 503`,
+/// `timed out`. `None` when the failure is not the request's (writing the
+/// body, for one).
+pub fn failure_words(err: &anyhow::Error) -> Option<String> {
+    let e = err
+        .chain()
+        .find_map(|e| e.downcast_ref::<reqwest::Error>())?;
+    Some(match e.status() {
+        Some(status) => format!("HTTP {}", status.as_u16()),
+        None if e.is_timeout() => "timed out".to_owned(),
+        None if e.is_connect() => "could not connect".to_owned(),
+        None if e.is_body() || e.is_decode() => "the connection was cut off".to_owned(),
+        None => "the request failed".to_owned(),
+    })
+}
+
 /// Whether a failed download is worth trying again: the server answered 5xx or
 /// 429, or the request failed before an answer (connect, timeout, a body cut
 /// short). Any other status is the server's answer and stays an error, and so

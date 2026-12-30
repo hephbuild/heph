@@ -1172,6 +1172,9 @@ impl Content for GuardedArtifact {
     fn reader(&self) -> anyhow::Result<Box<dyn std::io::Read>> {
         self.inner.reader()
     }
+    fn ready_reader(&self) -> Option<Box<dyn std::io::Read>> {
+        self.inner.ready_reader()
+    }
     fn walk(&self) -> anyhow::Result<Box<dyn Iterator<Item = anyhow::Result<WalkEntry>> + '_>> {
         self.inner.walk()
     }
@@ -1511,7 +1514,7 @@ fn push_unified_diff(out: &mut hcore::failure::FrozenDiff, path_label: &str, old
 }
 
 /// Whether a target declares `copy` and `in_place` codegen outputs.
-fn codegen_modes(target: &crate::engine::driver::targetdef::TargetDef) -> (bool, bool) {
+pub(crate) fn codegen_modes(target: &crate::engine::driver::targetdef::TargetDef) -> (bool, bool) {
     use crate::engine::driver::targetdef::path::CodegenMode;
 
     (
@@ -4534,7 +4537,10 @@ impl Engine {
                 .await?;
             use crate::engine::execute::{await_pending, pending_of};
             let pending = pending_of(res.artifacts.iter().chain(&res.support_artifacts));
-            await_pending(&rs, pending, || format!("reading the outputs of {addr}"))
+            // A dep's reader waits for its files, not the dep.
+            let reader = rs.parent().unwrap_or(addr);
+            let what = || format!("reading the outputs of {addr}");
+            await_pending(&rs, reader, pending, what)
                 .await
                 .map_err(|e| match rs.parent() {
                     None => surface_top(true, &rs, classify_failure(&rs, addr, e)),
@@ -21833,7 +21839,7 @@ pub(super) mod tests {
                             paths: vec![],
                         }]
                     },
-                    cache: if transparent {
+                    cache: if transparent || flag("uncached") {
                         CacheConfig::off()
                     } else {
                         CacheConfig::on(false)
@@ -23931,6 +23937,35 @@ pub(super) mod tests {
                 ("//stop_chain:low".into(), stop_of(None)),
                 ("//stop_chain:mid".into(), stop_of(Some("//stop_chain:low"))),
                 ("//stop_chain:top".into(), stop_of(Some("//stop_chain:low"))),
+            ])
+        );
+        Ok(())
+    }
+
+    /// The same for a run that takes no lock file (`RunReach::Process`), as
+    /// that of a source file or glob.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_stop_names_a_stopped_target_without_a_lock_file() -> anyhow::Result<()> {
+        let mut low = wait_spec("//stop_free:low", &[])?;
+        low.config
+            .insert("uncached".to_string(), hcore::htvalue::Value::Bool(true));
+        let ends = stopped_ends(
+            vec![
+                low,
+                leaf_with_deps_spec("//stop_free:mid", &["//stop_free:low"])?,
+                leaf_with_deps_spec("//stop_free:top", &["//stop_free:mid"])?,
+            ],
+            &["//stop_free:top"],
+            1,
+            || consumers_waiting_on("stop_free", "mid") == 1,
+        )
+        .await?;
+        assert_eq!(
+            ends,
+            BTreeMap::from([
+                ("//stop_free:low".into(), stop_of(None)),
+                ("//stop_free:mid".into(), stop_of(Some("//stop_free:low"))),
+                ("//stop_free:top".into(), stop_of(Some("//stop_free:low"))),
             ])
         );
         Ok(())
