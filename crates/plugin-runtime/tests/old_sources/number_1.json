@@ -1,0 +1,182 @@
+{
+  "full": {
+    "addr": "//a/b:full",
+    "cache": {
+      "enabled": true,
+      "history": 3,
+      "key_on": "inputs",
+      "max_age_local_ms": 60000,
+      "remote_enabled": true
+    },
+    "failure_outputs": [
+      {
+        "group": "why",
+        "paths": [
+          {
+            "FilePath": "a/b/why.txt"
+          }
+        ]
+      }
+    ],
+    "hash": "636f706965732031202f2f633a647c6f7574",
+    "inputs": [
+      {
+        "annotations": {
+          "read_only": "true"
+        },
+        "dep_name": "src",
+        "hashed": true,
+        "mode": "Standard",
+        "origin_id": "dep|src|0",
+        "ref": "//c:d|out",
+        "runtime": true
+      },
+      {
+        "annotations": {
+          "read_only": "true"
+        },
+        "hashed": true,
+        "mode": "Tool",
+        "origin_id": "tool|0",
+        "ref": "//c:d|out",
+        "runtime": false
+      },
+      {
+        "annotations": {
+          "read_only": "true"
+        },
+        "hashed": false,
+        "mode": "Standard",
+        "origin_id": "dep|run|0",
+        "ref": "//c:d|out",
+        "runtime": true
+      }
+    ],
+    "labels": [
+      "l"
+    ],
+    "outputs": [
+      {
+        "group": "",
+        "paths": [
+          {
+            "codegen_tree": "None",
+            "collect": true,
+            "content": {
+              "FilePath": "a/b/copy"
+            }
+          },
+          {
+            "codegen_tree": "Copy",
+            "collect": true,
+            "content": {
+              "DirPath": "a/b/tree"
+            }
+          }
+        ]
+      }
+    ],
+    "pty": false,
+    "raw_def": "//c:d|out",
+    "resources": {
+      "cpu": "2"
+    },
+    "support_files": [
+      {
+        "codegen_tree": "None",
+        "collect": true,
+        "content": {
+          "Glob": "a/b/*.log"
+        }
+      }
+    ],
+    "timeout_ms": 90000,
+    "transparent": true
+  },
+  "plain": {
+    "addr": "//a/b:plain",
+    "cache": {
+      "enabled": false,
+      "history": 0,
+      "remote_enabled": false
+    },
+    "hash": "636f706965732031202f2f633a647c6f7574",
+    "inputs": [],
+    "labels": [
+      "l"
+    ],
+    "outputs": [
+      {
+        "group": "",
+        "paths": [
+          {
+            "codegen_tree": "None",
+            "collect": true,
+            "content": {
+              "FilePath": "a/b/copy"
+            }
+          }
+        ]
+      }
+    ],
+    "pty": false,
+    "raw_def": null,
+    "support_files": [],
+    "transparent": false
+  },
+  "tool": {
+    "addr": "//a/b:tool",
+    "cache": {
+      "enabled": false,
+      "history": 0,
+      "remote_enabled": false
+    },
+    "entrypoint": {
+      "accepts_args": true,
+      "workdir": "caller"
+    },
+    "hash": "636f706965732031202f2f633a647c6f7574",
+    "inputs": [],
+    "labels": [
+      "l"
+    ],
+    "outputs": [],
+    "pty": false,
+    "raw_def": null,
+    "strict_references": true,
+    "support_files": [],
+    "transparent": false
+  },
+  "transitive": {
+    "addr": "//a/b:plain",
+    "cache": {
+      "enabled": false,
+      "history": 0,
+      "remote_enabled": false
+    },
+    "hash": "636f706965732031207472616e736974697665",
+    "inputs": [],
+    "labels": [
+      "l",
+      "transitive"
+    ],
+    "outputs": [
+      {
+        "group": "",
+        "paths": [
+          {
+            "codegen_tree": "None",
+            "collect": true,
+            "content": {
+              "FilePath": "a/b/copy"
+            }
+          }
+        ]
+      }
+    ],
+    "pty": false,
+    "raw_def": null,
+    "support_files": [],
+    "transparent": false
+  }
+}

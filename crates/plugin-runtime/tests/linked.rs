@@ -7,6 +7,8 @@
     reason = "restriction/style lints scoped to production code; tests are exempt"
 )]
 
+mod old_sources;
+
 use hcore::htvalue::Value;
 use hcore::htvalue::signature::{FnSignature, Param, ParamType};
 use hplugin::function::{FnArgs, FnCallContext, FnOutcome, PluginFn, PluginFnDef};
