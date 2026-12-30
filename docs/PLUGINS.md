@@ -658,7 +658,9 @@ from the docstring's `Args:` section
 A saved edit to a `local` plugin's files, or to `.hephconfig`, rebuilds the
 LSP's engine before its next answer, so the new exports show without
 restarting the server; if the plugin no longer loads, the server keeps the
-previous engine and says so ([LSP.md](LSP.md#the-engine)).
+previous engine and says so ([LSP.md](LSP.md#the-engine)). The exception: on
+Linux, a native plugin rebuilt at the same path needs a restart of the server,
+because a process there keeps the library it first loaded from a path.
 
 A plugin's error is marked in the plugin's own file, on its line, open or
 not; one with no place in a file is marked on the plugin's entry in
