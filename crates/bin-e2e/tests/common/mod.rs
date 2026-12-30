@@ -30,6 +30,8 @@ use tempfile::TempDir;
 pub mod pty;
 pub mod session;
 
+pub mod pins;
+
 /// Env var naming the staged artifact directory.
 ///
 /// Set by the `e2e` devenv script, which is the only supported entrypoint —
@@ -63,6 +65,11 @@ impl Dist {
             "{DIST_ENV}={} does not contain a `heph` binary",
             root.display()
         );
+        Self { root }
+    }
+
+    /// Of a folder that has a `heph`, and is not the staged one.
+    pub fn at(root: PathBuf) -> Self {
         Self { root }
     }
 
@@ -485,6 +492,44 @@ pub fn wait_until(what: &str, timeout: std::time::Duration, mut cond: impl FnMut
         );
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
+}
+
+/// Remove every variable of GitHub Actions that `cmd` would inherit: on a CI runner they point the
+/// gh plugin at the real job's summary and token.
+pub fn clear_actions_env(cmd: &mut Command) {
+    for (key, _) in std::env::vars_os() {
+        let actions = key
+            .to_str()
+            .is_some_and(|k| k.starts_with("GITHUB_") || k.starts_with("RUNNER_"));
+        if actions {
+            cmd.env_remove(&key);
+        }
+    }
+}
+
+/// The host's `go`, as an absolute path into its GOROOT, or `None` without one.
+pub fn host_go() -> Option<PathBuf> {
+    let out = Command::new("go").args(["env", "GOROOT"]).output().ok()?;
+    let root = String::from_utf8(out.stdout).ok()?;
+    let go = Path::new(root.trim()).join("bin/go");
+    (out.status.success() && go.is_file()).then_some(go)
+}
+
+/// Every file under `dir`, recursively.
+pub fn walk_files(dir: &Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for entry in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else {
+                files.push(path);
+            }
+        }
+    }
+    files
 }
 
 /// Host os/arch in the published-artifact spelling heph's manifest resolver

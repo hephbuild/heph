@@ -1,0 +1,11 @@
+r1 https://github.com/hephbuild/heph-artifacts-v1/releases/download/v1.0.0-alpha-build.692.4896+g7e75f2c8/heph_darwin_arm64.zst sha256=0f17f95d32d3cd1fa7db62c47bde371b31cdba4785197bdf17d9d4a99155e086
+r1 https://github.com/hephbuild/heph-artifacts-v1/releases/download/v1.0.0-alpha-build.692.4896+g7e75f2c8/heph_linux_amd64.zst sha256=4a00f39a8fbdacb3989a0e163f335f1adb730d073835da26297b1ee9d64246f5
+r1 https://github.com/hephbuild/heph-artifacts-v1/releases/download/v1.0.0-alpha-build.692.4896+g7e75f2c8/heph_linux_arm64.zst sha256=3dfad5b39453c7384f564e6815a8d5edda134f4f2ddc884e854ae723c87d6dfa
+r1 https://github.com/hephbuild/heph-artifacts-v1/releases/download/v1.0.0-alpha-build.692.4896+g7e75f2c8/plugin-gh.json sha256=55c4f3298da5680b7850b7869cd294fe38658cc217d7261ab4647ec7812ec653
+r1 https://github.com/hephbuild/heph-artifacts-v1/releases/download/v1.0.0-alpha-build.692.4896+g7e75f2c8/plugin-gh-lib_darwin_arm64.zst sha256=94510e55217333e19481b3206e616c3a1c344aa6f018cfd52b47b78d3a275403
+r1 https://github.com/hephbuild/heph-artifacts-v1/releases/download/v1.0.0-alpha-build.692.4896+g7e75f2c8/plugin-gh-lib_linux_amd64.zst sha256=8a582270170c7a2d1f2eb7a4e4adc03bfd03d4519ab5384a014f458801c59f03
+r1 https://github.com/hephbuild/heph-artifacts-v1/releases/download/v1.0.0-alpha-build.692.4896+g7e75f2c8/plugin-gh-lib_linux_arm64.zst sha256=619c7e2cf905d7e150306c9e7e3a21977e743d999ed768f7717532e0758196f5
+r1 https://github.com/hephbuild/heph-artifacts-v1/releases/download/v1.0.0-alpha-build.692.4896+g7e75f2c8/plugin-go.json sha256=333326f64d23aef27049907dba03a5bde825200316a890eb8dc60e42aeb83cd3
+r1 https://github.com/hephbuild/heph-artifacts-v1/releases/download/v1.0.0-alpha-build.692.4896+g7e75f2c8/plugin-go-lib_darwin_arm64.zst sha256=a0698ee0a2ac8f60963fc9276ac5226c177f50745b17cd9edf07fcea1105e618
+r1 https://github.com/hephbuild/heph-artifacts-v1/releases/download/v1.0.0-alpha-build.692.4896+g7e75f2c8/plugin-go-lib_linux_amd64.zst sha256=97322aee29eba49643be4e5fb4863b90cc9703401a4f5b4df44e9f4313a3968e
+r1 https://github.com/hephbuild/heph-artifacts-v1/releases/download/v1.0.0-alpha-build.692.4896+g7e75f2c8/plugin-go-lib_linux_arm64.zst sha256=bce39cd7c86ed558993de92b520c1baeae84e5494f57d0be41f3f5cc3b70e15e
