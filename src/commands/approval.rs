@@ -6,6 +6,9 @@
 use async_trait::async_trait;
 
 use crate::engine::approval::{ApprovalHandler, ApprovalRequest, read_notice_from_store};
+use crate::tui::failure_report::render_log_box;
+use crate::tui::failure_rows::TailRows;
+use crate::tui::text::clean_inline;
 use crate::tui::{ApprovalBuild, ApprovalCenter, ApprovalNoticeView};
 use hcore::approval_notice::NOTICE_UNAVAILABLE;
 use hcore::hasync::{Cancellable, StdCancellationToken};
@@ -102,15 +105,37 @@ impl ApprovalHandler for CliApprovalHandler {
 
 /// Log every notice's contents, read from the store. Always runs in non-TUI
 /// mode, regardless of `--auto-approve`, so a gated target's notice is never
-/// silently skipped. The target addr is carried by the auto-approved /
-/// requires-approval line, so no separate header is logged here.
+/// silently skipped. Whether it goes through is the line after it.
 async fn log_notice(req: &ApprovalRequest) {
     if req.notices.is_empty() {
         return;
     }
     for (notice, text) in req.notices.iter().zip(notice_texts(req).await) {
-        tracing::info!("notice {}:\n{}", notice.name, text);
+        tracing::info!("{}", notice_block(&req.addr, &notice.name, &text));
     }
+}
+
+/// The notice `name` of `addr`, in the frame a target's log is shown in
+/// ([`render_log_box`]). Without color: the log's formatter escapes every ESC.
+fn notice_block(addr: &str, name: &str, text: &str) -> String {
+    let lines = text.lines().count();
+    let rows = TailRows {
+        note: (lines == 0).then(|| "(empty)".to_owned()),
+        shown: text,
+        first_line: 1,
+    };
+    let label = format!(
+        "{name} · {} {}",
+        hcore::units::thousands(lines),
+        if lines == 1 { "line" } else { "lines" }
+    );
+    let mut out = format!(
+        "approval: what {} shows before it runs\n",
+        clean_inline(addr)
+    );
+    render_log_box(&mut out, &rows, &label, None, false);
+    out.truncate(out.trim_end().len());
+    out
 }
 
 /// Each notice's text, in order, read from the store on the blocking pool
@@ -237,6 +262,29 @@ mod tests {
         ctoken.cancel();
         // A cancelled run rejects the gated target instead of hanging.
         assert!(!handler.request_approval(req(), &ctoken).await.unwrap());
+    }
+
+    /// A notice stands out of the log around it as a target's log does, and
+    /// what it holds can't draw over the frame or the terminal.
+    #[test]
+    fn a_notice_is_framed_as_a_log_is() {
+        assert_eq!(
+            notice_block("//infra:apply", "plan", "+ bucket\n\n- \u{1b}[2Jqueue\n"),
+            "approval: what //infra:apply shows before it runs\n\
+             \x20   ╭─[plan · 3 lines]\n\
+             \x20 1 │ + bucket\n\
+             \x20 2 │ \n\
+             \x20 3 │ - \\x1b[2Jqueue\n\
+             \x20   ╰────"
+        );
+        assert_eq!(
+            notice_block("//infra:apply", "plan", ""),
+            "approval: what //infra:apply shows before it runs\n  (empty)"
+        );
+        let long = "line\n".repeat(1200);
+        let shown = notice_block("//infra:apply", "plan", &long);
+        assert!(shown.contains("╭─[plan · 1,200 lines]"), "{shown}");
+        assert!(shown.contains("\n  1200 │ line\n"), "all of it: {shown}");
     }
 
     #[tokio::test]
