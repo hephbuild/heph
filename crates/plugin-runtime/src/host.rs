@@ -23,7 +23,8 @@ pub trait PluginHost: Send + Sync {
     fn components(&self) -> &[ComponentKind];
 
     /// What `requires` this host takes, for the list of registered hosts in
-    /// an unknown-host message: `requires an ABI version`, `API level 1`.
+    /// an unknown-host message: `requires a range of protocol numbers`, `API
+    /// level 1`.
     fn requires_summary(&self) -> String;
 
     /// Builds one plugin's parts from the entries it runs on this host. Called
@@ -57,6 +58,9 @@ pub struct HostDef {
 pub struct HostedSource {
     /// Informational: messages only, never hashed.
     pub version: String,
+    /// What the manifest says it requires of this host, which has accepted it
+    /// ([`PluginHost::check_requires`]).
+    pub requires: serde_json::Value,
     /// The plugin's whole tree, shared by every host of the plugin.
     pub tree: Arc<PluginAssets>,
     /// Only the entries this host runs, in kind order.

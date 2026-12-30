@@ -121,14 +121,15 @@ impl ManagedDriver for Driver {
         let AssetUrlDef { asset, api } = &def;
         let mut h = Xxh3::new();
         h.update(&ASSET_URL_FORMAT_VERSION.to_le_bytes());
-        h.update(addr.format().as_bytes());
-        h.update(b"\0");
         // Not `src`: its record in the key binds the JSON's bytes, and the
         // `|group` and `[filters]` that pick the file. The run names the
         // address only in errors, and a failure is never cached.
-        h.update(asset.as_bytes());
-        h.update(b"\0");
-        h.update(api.as_bytes());
+        // Each behind its length: an option may hold any byte, so no separator
+        // keeps the two apart.
+        for field in [asset, api] {
+            h.update(&(field.len() as u64).to_le_bytes());
+            h.update(field.as_bytes());
+        }
         let hash = format!("{:016x}", h.digest()).into_bytes();
 
         Ok(ParseResponse {
@@ -425,6 +426,17 @@ mod tests {
             )
             .await?
             .target_def)
+    }
+
+    /// An option may hold any byte, the one a separator would be too.
+    #[tokio::test]
+    async fn options_do_not_run_together_in_the_def_hash() {
+        let hash = async |asset, api| {
+            let cfg = [("src", ":r"), ("asset", asset), ("api", api)];
+            parse(&cfg).await.unwrap().hash
+        };
+        assert_ne!(hash("a\0b", "c").await, hash("a", "b\0c").await);
+        assert_ne!(hash("ab", "c").await, hash("a", "bc").await);
     }
 
     #[tokio::test]

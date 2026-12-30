@@ -19,7 +19,6 @@
 //! The kind is typed end to end, never inferred from an error's text.
 
 pub mod https_host;
-pub mod wire;
 
 pub use https_host::{HostClaim, HostRewrite, HttpsHost};
 

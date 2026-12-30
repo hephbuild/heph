@@ -2,14 +2,14 @@ use anyhow::Context;
 use hcore::hartifactcontent::tar_index::TarIndex;
 use hcore::hasync::Cancellable;
 use hdriver_support::driver_managed::{
-    GroupedInputs, ListPaths, ManagedDriver, ManagedRunInput, ManagedRunResponse, OutputClaims,
-    ShellFallback, collect_outputs, group_inputs, invoke_inner, unpack_input,
-    write_source_map_blocking,
+    DeclaredOutputs, GroupedInputs, InputTree, ListPaths, ManagedDriver, ManagedRunInput,
+    ManagedRunResponse, OutputClaims, ShellFallback, StagedNames, Unpacker, collect_outputs,
+    group_inputs, invoke_inner, write_source_map_blocking,
 };
 use hdriver_support::stop;
 use hplugin::driver::{RunInput, RunRequest, RunResponse, SandboxGuard};
 use hsandboxfuse as sandboxfuse;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -72,11 +72,15 @@ impl ManagedDriverFuse {
         // producing the same sandbox file, before we register any slot —
         // overlapping layer paths would otherwise silently shadow by
         // registration order. See `prepare_groups_blocking`.
-        let groups =
-            prepare_groups_blocking(groups, lists.clone(), req.target.addr, ctoken).await?;
+        let target = req.target.whole()?;
+        let outputs = DeclaredOutputs::new(target, &ws_dir);
+        let (groups, staged) =
+            prepare_groups_blocking(groups, outputs, lists.clone(), req.target.addr, ctoken)
+                .await?;
 
         let mut slot_guards: Vec<sandboxfuse::SlotGuard> = Vec::new();
         let mut inputs: Vec<ManagedRunInput> = Vec::new();
+        let mut unpacker = Unpacker::default();
 
         for PreparedGroup {
             unpack_root,
@@ -111,7 +115,9 @@ impl ManagedDriverFuse {
                     for input in group {
                         let list_path = lists.path_for(&input)?;
                         // The same shared helper the OS runner uses.
-                        unpack_input(&input, &unpack_root, list_path.clone(), ctoken).await?;
+                        unpacker
+                            .unpack(&input, &unpack_root, list_path.clone(), ctoken)
+                            .await?;
                         inputs.push(ManagedRunInput {
                             input,
                             list_path: list_path.map(Into::into),
@@ -132,7 +138,6 @@ impl ManagedDriverFuse {
         // that can park on that key's queued write.
         let inputs = write_source_map_blocking(inputs, &ws_dir, &sandbox_pkg_dir, ctoken).await?;
 
-        let target = req.target.whole()?;
         let hashin = req.hashin;
 
         let invoked = invoke_inner(
@@ -214,7 +219,10 @@ impl ManagedDriverFuse {
 
         artifacts
             // FUSE shows inputs as real directories: no stage links to follow.
-            .extend(collect_outputs(target, hashin, &ws_dir, &sandbox_dir, None, ctoken).await?);
+            .extend(
+                collect_outputs(target, hashin, &ws_dir, &sandbox_dir, None, staged, ctoken)
+                    .await?,
+            );
 
         Ok(RunResponse {
             artifacts,
@@ -225,8 +233,12 @@ impl ManagedDriverFuse {
     }
 }
 
-/// Layers plus the list files a group's inputs want written.
-type SlotLayers = (Vec<Arc<sandboxfuse::Layer>>, Vec<(PathBuf, Vec<PathBuf>)>);
+/// One layer per distinct [`InputTree`], with the input it was built for (its
+/// place in the group), plus the list files the group's inputs want written.
+type SlotLayers = (
+    Vec<(usize, Arc<sandboxfuse::Layer>)>,
+    Vec<(PathBuf, Vec<PathBuf>)>,
+);
 
 /// One unpack root's inputs, with the FUSE layers that serve them: `None` when
 /// an input has no seekable reader, and the group is unpacked instead.
@@ -254,10 +266,11 @@ struct PreparedGroup {
 /// [`detect_output_collisions`]: hdriver_support::driver_managed::detect_output_collisions
 async fn prepare_groups_blocking(
     groups: BTreeMap<PathBuf, Vec<RunInput>>,
+    outputs: Option<DeclaredOutputs>,
     lists: ListPaths,
     addr: &hmodel::htaddr::Addr,
     ctoken: &(dyn Cancellable + Send + Sync),
-) -> anyhow::Result<Vec<PreparedGroup>> {
+) -> anyhow::Result<(Vec<PreparedGroup>, Option<StagedNames>)> {
     let addr = addr.clone();
     stop::run_blocking(ctoken, move |stop| {
         let mut prepared = Vec::with_capacity(groups.len());
@@ -269,9 +282,10 @@ async fn prepare_groups_blocking(
                 layers,
             });
         }
-        claim_outputs(&prepared, stop)
+        let staged = claim_outputs(&prepared, stop)
+            .and_then(|claims| claims.check_outputs(outputs.as_ref()))
             .with_context(|| format!("output-collision check for {}", addr.format()))?;
-        Ok(prepared)
+        Ok((prepared, staged))
     })
     .await
 }
@@ -279,12 +293,16 @@ async fn prepare_groups_blocking(
 /// The output-collision check over prepared groups: a layered input's paths
 /// come from its layer's index (filters already applied, directories left
 /// out, as `entry_paths` leaves them out).
-fn claim_outputs(prepared: &[PreparedGroup], stop: &dyn Fn() -> bool) -> anyhow::Result<()> {
+fn claim_outputs<'a>(
+    prepared: &'a [PreparedGroup],
+    stop: &dyn Fn() -> bool,
+) -> anyhow::Result<OutputClaims<'a>> {
     let mut claims = OutputClaims::default();
     for group in prepared {
         match &group.layers {
             Some((layers, _)) => {
-                for (input, layer) in group.inputs.iter().zip(layers) {
+                for (at, layer) in layers {
+                    let input = group.inputs.get(*at).context("a layer of no input")?;
                     claims.claim_indexed(&group.unpack_root, input, &layer.index)?;
                 }
             }
@@ -298,7 +316,8 @@ fn claim_outputs(prepared: &[PreparedGroup], stop: &dyn Fn() -> bool) -> anyhow:
             }
         }
     }
-    Ok(())
+    claims.refuse_case_clashes()?;
+    Ok(claims)
 }
 
 /// Register a group's slot and write its list files, here on the caller's
@@ -330,6 +349,7 @@ fn register_slot(
             )
         })?
         .to_path_buf();
+    let layers = layers.into_iter().map(|(_, layer)| layer).collect();
     let guard = fs.register_slot(prefix, layers);
     for (list_path, abs_paths) in list_writes {
         write_list_file(&list_path, &abs_paths)
@@ -339,9 +359,10 @@ fn register_slot(
 }
 
 /// Build one `TarIndex`-backed [`sandboxfuse::Layer`] per input, plus the list
-/// files the group's inputs want written. `None` if any input lacks a seekable
-/// reader (the FUSE path requires random-access bytes) — the caller falls back
-/// to unpack-into-upper for that group.
+/// files the group's inputs want written. An input with the tree of an earlier
+/// one shares its layer and only gets its own list file. `None` if any input
+/// lacks a seekable reader (the FUSE path requires random-access bytes) — the
+/// caller falls back to unpack-into-upper for that group.
 ///
 /// Synchronous and I/O-bound: reached from `run_inner` only through
 /// [`prepare_groups_blocking`]. Writes nothing; `stop` is polled before
@@ -353,10 +374,18 @@ fn build_slot_layers(
     stop: &(dyn Fn() -> bool + Sync),
 ) -> anyhow::Result<Option<SlotLayers>> {
     use rayon::prelude::*;
-    type Built = (Arc<sandboxfuse::Layer>, Option<(PathBuf, Vec<PathBuf>)>);
-    let results: Vec<anyhow::Result<Option<Built>>> = group
+    // Each input's first with the same tree: itself, or an earlier one.
+    let mut trees: HashMap<InputTree, usize> = HashMap::new();
+    let firsts: Vec<usize> = group
+        .iter()
+        .enumerate()
+        .map(|(at, input)| InputTree::of(input).map_or(at, |tree| *trees.entry(tree).or_insert(at)))
+        .collect();
+    let results: Vec<anyhow::Result<Option<Arc<sandboxfuse::Layer>>>> = group
         .par_iter()
-        .map(|input| -> anyhow::Result<Option<Built>> {
+        .enumerate()
+        .filter(|(at, _)| firsts.get(*at) == Some(at))
+        .map(|(_, input)| -> anyhow::Result<Option<Arc<_>>> {
             if stop() {
                 return Err(stop::cancelled());
             }
@@ -379,11 +408,6 @@ fn build_slot_layers(
                 let filters = hcore::hartifactcontent::PathFilter::new(&input.filters);
                 index.entries.retain(|p, _| filters.matches(p));
             }
-            let list_write = lists.path_for(input)?.map(|list_path| {
-                let abs_paths: Vec<PathBuf> =
-                    index.entries.keys().map(|p| unpack_root.join(p)).collect();
-                (list_path, abs_paths)
-            });
             let content = input.artifact.content.clone();
             // No plain file behind the blob (compressed, or inline in
             // sqlite): every open re-reads the seek table and a read decodes
@@ -402,23 +426,28 @@ fn build_slot_layers(
             if chunked {
                 layer = layer.with_read_chunk(sandboxfuse::COMPRESSED_READ_CHUNK);
             }
-            Ok(Some((Arc::new(layer), list_write)))
+            Ok(Some(Arc::new(layer)))
         })
         .collect();
 
-    let mut layers: Vec<Arc<sandboxfuse::Layer>> = Vec::with_capacity(group.len());
-    let mut list_writes: Vec<(PathBuf, Vec<PathBuf>)> = Vec::new();
-    for result in results {
-        match result? {
-            None => return Ok(None),
-            Some((layer, list_write)) => {
-                if let Some(lw) = list_write {
-                    list_writes.push(lw);
-                }
-                layers.push(layer);
-            }
-        }
+    let mut built: BTreeMap<usize, Arc<sandboxfuse::Layer>> = BTreeMap::new();
+    let built_for = firsts.iter().enumerate().filter(|(at, first)| at == *first);
+    for ((at, _), result) in built_for.zip(results) {
+        let Some(layer) = result? else {
+            return Ok(None);
+        };
+        built.insert(at, layer);
     }
+    let mut list_writes: Vec<(PathBuf, Vec<PathBuf>)> = Vec::new();
+    for (input, first) in group.iter().zip(&firsts) {
+        let Some(list_path) = lists.path_for(input)? else {
+            continue;
+        };
+        let layer = built.get(first).context("an input without its layer")?;
+        let paths = layer.index.entries.keys().map(|p| unpack_root.join(p));
+        list_writes.push((list_path, paths.collect()));
+    }
+    let layers = built.into_iter().collect();
 
     Ok(Some((layers, list_writes)))
 }
@@ -443,7 +472,19 @@ mod tests {
     use hcore::hartifactcontent::tar::TarPacker;
     use hcore::hartifactcontent::{Content, ReadSeek, WalkEntry};
     use hplugin::driver::inputartifact::{InputArtifact, Type};
+    use hplugin::driver::targetdef::{Output, TargetDef, path};
     use std::collections::BTreeMap;
+
+    /// The groups alone, for a target without outputs.
+    async fn prepare_groups_blocking(
+        groups: BTreeMap<PathBuf, Vec<RunInput>>,
+        lists: ListPaths,
+        addr: &hmodel::htaddr::Addr,
+        ctoken: &(dyn Cancellable + Send + Sync),
+    ) -> anyhow::Result<Vec<PreparedGroup>> {
+        let prepared = super::prepare_groups_blocking(groups, None, lists, addr, ctoken);
+        prepared.await.map(|(groups, _)| groups)
+    }
 
     /// A tar-backed input whose `seekable_reader` records whether it was
     /// opened inside a `blocking::run` job. Both the reader open and the
@@ -559,6 +600,35 @@ mod tests {
         }
     }
 
+    /// A target that two places of a declaration name is one layer, and a list
+    /// file for each of them.
+    #[tokio::test]
+    async fn an_input_of_two_places_is_one_layer_with_two_lists() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (unpack_root, list_dir) = fuse_dirs(dir.path());
+        let tar = ThreadRecordingTar::new(&["pkg/a.txt"]);
+        let opens = Arc::clone(&tar.opens);
+        let first = tar_input("a", tar);
+        let mut second = first.clone();
+        second.origin_id = "dep|a|1".to_owned();
+        let inputs = vec![first, second];
+        let lists = ListPaths::new(list_dir, &inputs);
+        let wanted: Vec<_> = inputs
+            .iter()
+            .map(|input| {
+                let list = lists.path_for(input).expect("listed").expect("a list");
+                (list, vec![unpack_root.join("pkg/a.txt")])
+            })
+            .collect();
+        assert_ne!(wanted[0].0, wanted[1].0);
+        let (layers, lists) = build_slot_layers(&unpack_root, &lists, &inputs, &|| false)
+            .expect("built")
+            .expect("every input is seekable");
+        assert_eq!(layers.len(), 1);
+        assert_eq!(opens.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert_eq!(lists, wanted);
+    }
+
     /// Two targets producing the same file in a layered group fail the
     /// collision check with both named, and nothing comes back to register.
     #[tokio::test]
@@ -585,6 +655,80 @@ mod tests {
              one target",
             "the mount path differs from run to run, so it must not be named"
         );
+    }
+
+    /// A layer's file and an output that are one file on a Mac are refused
+    /// there, too. Linux has two files.
+    #[tokio::test]
+    async fn an_output_that_is_an_input_on_a_mac_is_rejected_there() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (unpack_root, list_dir) = fuse_dirs(dir.path());
+        let input = tar_input("a", ThreadRecordingTar::new(&["pkg/README.md"]));
+        let groups = BTreeMap::from([(unpack_root.clone(), vec![input])]);
+        let target = TargetDef {
+            outputs: vec![Output {
+                group: String::new(),
+                paths: vec![path::Path {
+                    content: path::Content::FilePath("pkg/readme.md".to_owned()),
+                    codegen_tree: path::CodegenMode::None,
+                    collect: true,
+                }],
+            }],
+            ..TargetDef::default()
+        };
+        let outputs = DeclaredOutputs::new(&target, &unpack_root);
+        let lists = ListPaths::new(list_dir, groups.values().flatten());
+        let ct = hcore::hasync::StdCancellationToken::new();
+        let addr = hmodel::htaddr::parse_addr("//app:t").expect("addr");
+        let prepared = super::prepare_groups_blocking(groups, outputs, lists, &addr, &ct).await;
+        if !hcore::case_clash::refused_here() {
+            let (_, staged) = prepared.expect("two files on Linux");
+            assert!(staged.is_none(), "nothing is checked after the run");
+            return;
+        }
+        let err = format!("{:#}", prepared.err().expect("a clash"));
+        let want = "output-collision check for //app:t: the target holds pkg/README.md of \
+                    //pkg:_a, an input, and pkg/readme.md of its outputs";
+        assert!(err.contains(want), "{err}");
+    }
+
+    /// Two layers whose files are one on a Mac, or whose directories are, are
+    /// refused there as the copied and linked sandboxes refuse them. Linux has
+    /// both.
+    #[tokio::test]
+    async fn a_case_clash_between_layered_inputs_is_rejected_on_a_mac() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (unpack_root, list_dir) = fuse_dirs(dir.path());
+        let addr = hmodel::htaddr::parse_addr("//app:t").expect("addr");
+        let ct = hcore::hasync::StdCancellationToken::new();
+        for (one, two, want) in [
+            (
+                "pkg/A.h",
+                "pkg/a.h",
+                "the sandbox holds pkg/A.h of //pkg:_a and pkg/a.h of //pkg:_b, which are one name",
+            ),
+            (
+                "Pkg/x.h",
+                "pkg/y.h",
+                "the sandbox holds Pkg (in Pkg/x.h of //pkg:_a) and pkg (in pkg/y.h of //pkg:_b)",
+            ),
+        ] {
+            let groups = BTreeMap::from([(
+                unpack_root.clone(),
+                vec![
+                    tar_input("a", ThreadRecordingTar::new(&[one])),
+                    tar_input("b", ThreadRecordingTar::new(&[two])),
+                ],
+            )]);
+            let lists = ListPaths::new(list_dir.clone(), groups.values().flatten());
+            let prepared = prepare_groups_blocking(groups, lists, &addr, &ct).await;
+            if !hcore::case_clash::refused_here() {
+                assert_eq!(prepared.expect("two files on Linux").len(), 1);
+                continue;
+            }
+            let err = format!("{:#}", prepared.err().expect("a case clash"));
+            assert!(err.contains(want), "{err}");
+        }
     }
 
     /// A layered group is refused for what a copied one is refused for, in the

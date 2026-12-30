@@ -121,8 +121,9 @@ registration. The answer is a
 property of the code, not of `runner.json`, so it reaches no fingerprint,
 hashout or cache key.
 
-A runner implementation also answers **how a process inside it reaches the
-client** (`ExecRunner::route_to_client`): given an endpoint heph serves on
+A runner implementation may also answer **how a process inside it reaches the
+client** (`ExecRunner::host_route`, a `HostRoute`; without one there is no
+route): given an endpoint heph serves on
 this host for a run's credentials — a listener on this host's loopback
 (`ClientEndpoint::Loopback`), or the helper socket a rendering handed the
 target (`ClientEndpoint::HelperSocket`: the socket's path and heph's binary,
@@ -141,7 +142,7 @@ this heph does not know is taken as unreachable.
 |---|---|
 | `local`, `wrap`, `session` (and so devenv's runner) | direct |
 | `oci` (the container runner) | the helper socket: unreachable (neither the socket nor heph's binary is in the container). A loopback listener: direct only when `run_args` give the container the host's network (`--network=host`, `--net host`, …) *and* the daemon runs on this host — `docker info`'s `Name` is this host's name and its `SecurityOptions` have no `name=rootless`; otherwise unreachable, saying which. The daemon is asked once per docker binary for the plugin's life, and only for a host-network container; a failed query is unreachable and not remembered. The query stops with the run, and a daemon that has not answered within 10s is unreachable (`daemon did not answer within 10s`), its client killed |
-| a runner that does not answer (the trait's default, a cdylib built before 0.26.0) | unreachable |
+| a runner that does not answer (the trait's default) | unreachable |
 
 The default is unreachable because a run refused for want of a route says
 why, where a run let through to an endpoint it cannot reach fails later
@@ -174,7 +175,11 @@ absent because every absolute path the driver computed — tool symlinks, `$OUT`
 - `launch` — argv that runs a command *inside* the environment. The agent
   invocation is appended to it.
 - `cwd` — where to run `launch`. Not where targets run; they get their own
-  sandbox. Unset means `/`, never the directory heph was invoked from.
+  sandbox. Absolute, or relative to the workspace root (`.` is the root
+  itself), which keeps this machine's path out of the file, and so out of every
+  consumer's key: the devenv runner writes it so. A relative one that leaves
+  the workspace through `..` is refused. Unset means `/`, never the directory
+  heph was invoked from.
 - `launch_env` — the *launch command's* whole environment, over `env_clear`:
   what `launch` needs to start (`PATH` to find `devenv`, `HOME` for nix's
   settings). **Hashed**, because it lives in the runner target's output.
@@ -185,7 +190,7 @@ absent because every absolute path the driver computed — tool symlinks, `$OUT`
 
 ```json
 { "version": 1, "fingerprint": "…", "runner": "session",
-  "config": { "launch": ["devenv", "shell", "--"], "cwd": "/repo",
+  "config": { "launch": ["devenv", "shell", "--"], "cwd": ".",
               "launch_env": { "PATH": "/run/current-system/sw/bin:/usr/bin:/bin",
                               "HOME": "/home/me" } } }
 ```
@@ -430,8 +435,9 @@ nix store paths.
 
 Those paths are kept alive. Each run builds one store path whose closure covers
 every store path its `runner.json` names, roots it at
-`<home>/devenv-runner/gcroots/<addr hash>`, and declares it in `host_paths`, so
-if a garbage collection takes it anyway the engine turns the cached runner into
+`<home>/plugin-state/devenv/gcroots/<addr hash>` (`devenv` is the name that the
+plugin has in the workspace), and declares it in `host_paths`, so if a garbage
+collection takes it anyway the engine turns the cached runner into
 a cache miss and re-runs it rather than serving an environment that points at
 deleted paths. Rooting needs `nix` on the runner's `pass_env` PATH whenever its
 output names a store path; without one the run fails and writes no
@@ -450,17 +456,23 @@ The gcroot's lifecycle:
   and a run whose `nix build` fails leaves it as it was.
 - **Not removed by heph.** `heph tool clean` drops cache entries and heph's own
   gc sweeps the cache, `stage/` and `sandbox/`; neither touches
-  `<home>/devenv-runner/`. A runner that is deleted or renamed leaves its
+  `<home>/plugin-state/`. A runner that is deleted or renamed leaves its
   gcroot behind.
 - **It pins the environment's whole closure** against `nix-collect-garbage`
   for as long as it exists: everything the captured environment names, which
   for a typical devenv shell is the toolchain and its dependencies.
 
-To release them, delete the directory: `rm -rf <home>/devenv-runner/gcroots`
+To release them, delete the directory: `rm -rf <home>/plugin-state/devenv/gcroots`
 (`<home>` is `.heph/` under the workspace root by default). The next
 `nix-collect-garbage` may then collect what they kept, and a cached runner
 whose root was collected turns into a miss and re-runs, re-creating its
 gcroot.
+
+An older heph kept the gcroots in `<home>/devenv-runner/gcroots`, as this one
+does for a devenv plugin that it loads over the older plugin interface. heph
+neither moves nor deletes them: they go on pinning the environments they were
+made for, and a runner cached back then relies on its old one until it runs
+again. `rm -rf <home>/devenv-runner/gcroots` releases them, at the same cost.
 
 ## Containers
 
@@ -522,7 +534,10 @@ with neither flag, so a tool that changes its output on a terminal sees none.
 The workspace root and heph's home are bind-mounted **at the same paths**
 inside. This is correctness, not preference: every absolute path the driver
 computed is a host path, and a remapped mount would leave targets resolving
-paths that do not exist, silently.
+paths that do not exist, silently. heph tells the runner both when a target
+runs (`RunnerCtx.visible_dirs`). `runner.json` does not name them: its bytes
+are in every consumer's key, and would differ between two checkouts. One that
+an older heph wrote lists them as `mounts`, and is still read.
 
 ## Go
 
@@ -667,14 +682,14 @@ knowing.
 A cdylib statically links its own copy of every crate it uses, `hexecrunner`
 included, and statics are not shared across a dylib boundary. So the registry
 the engine fills with `install_exec_runner_host` is the *binary's*; the
-plugin's is empty. The host hands each plugin a handle to its own at load time,
-through the optional `heph_plugin_set_runner_host` symbol, and the SDK installs
-a forwarder behind it. This is the same shape as the log sink (a cdylib's
-`tracing` has no subscriber) and the supervisor (its `proc` tracker is
-uninstalled) — the third instance of one problem.
+plugin's is empty. So the SDK installs a forwarder there when the plugin is
+loaded, which asks heph with the op `run.prepare_exec` of the run it works for.
+This is the same shape as the log sink (a cdylib's `tracing` has no subscriber)
+and the supervisor (its `proc` tracker is uninstalled) — the third instance of
+one problem.
 
 ```
-plugin driver ──prepare──▶ SDK forwarder ──ABI──▶ host registry ──▶ wrap/session
+plugin driver ──prepare──▶ SDK forwarder ──run.prepare_exec──▶ host registry ──▶ wrap/session
 ```
 
 The **whole** `prepare` crosses, not just the resolution: resolving builds the
@@ -682,25 +697,22 @@ runner target, and a `session` runner holds an environment open. Keeping the
 pool on the host is what stops two plugins in one build from opening two
 `devenv shell`s for one environment. A plugin sends a spec and gets a spec back.
 
-The payload is bytes rather than a stabby struct (`hexecrunner::wire`), because
-a program, an argv entry or an environment value need not be UTF-8 and
-`SpecRewrite` holds `OsString` for that reason. That shape is frozen with
-`ABI_SEMVER`, since `get_stabbied` cannot type-check inside a byte buffer.
+The program, the arguments and the environment's values cross as `bytes`
+(`Command` in `proto/protocol/runner.proto`), because they need not be UTF-8 and
+`SpecRewrite` holds `OsString` for that reason.
 
-A plugin built against an SDK older than that symbol does not export it. Its
-targets then fail with "no runner host is installed in this component" rather
-than running locally — the same refusal to silently spawn in the wrong
-environment that applies everywhere else here.
+If heph cannot prepare the command, the run fails rather than running locally —
+the same refusal to silently spawn in the wrong environment that applies
+everywhere else here.
 
-A plugin can also *be* a runner (`ExecRunner`). Over the new plugin interface
-(the `plugin-protocol` feature), its author has three things to know:
+A plugin can also *be* a runner (`ExecRunner`). Its author has three things to
+know:
 
 - `RunnerCtx.visible_dirs` names the directories that the target must see, and
   write to, under the same paths; its sandbox is in one of them. A runner whose
   environment has files of its own, a container for one, mounts them all and
   keeps one environment per set. They are paths of this machine: keep them out
-  of the `fingerprint`. The list is empty where heph does not say, as over
-  today's interface.
+  of the `fingerprint`. The list is empty where heph does not say.
 - Start an environment that several targets share in a task of its own
   (`tokio::spawn`), and only wait for it in `prepare`. heph can cancel or drop
   the `prepare` that came first, which ends that call at its next await, and

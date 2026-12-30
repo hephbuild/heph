@@ -20,12 +20,18 @@
 //!   order the run cannot see, where it stays;
 //! - another content in any one place moves the key.
 //!
+//! A `${read://…}` or `${src://…}` in an option names a dep too, and
+//! [`reference_rows`] holds each driver that takes one to the same rules.
+//!
 //! Three addresses a def hash does hold are not in the table:
 //!
 //! - `go.golist`'s `thirdparty_download_addr`: the run writes it to its output;
 //! - `oci.load` without a `tag`: the loaded repository is named after the
 //!   image, so the row sets one;
-//! - the text of a `${read://…}` or `${src://…}` reference in an option.
+//! - the text of a `${runtime_read://…}`, whose content is in no key.
+//!
+//! `auth.credential` hashes its whole declaration, references included, and is
+//! exempt: its def hash reaches no consumer's key.
 //!
 //! One driver has deps whose addresses are in the key on purpose, though not in
 //! the def hash: `go.golist`, whose run writes them to its output. It annotates
@@ -72,7 +78,7 @@ use std::sync::{Arc, Mutex};
 pub(super) struct Row {
     pub(super) driver: &'static str,
     /// The spec. `$0`, `$1`, … stand for the addresses of its deps, and
-    /// `${runtime_read:$0}` for a reference to one.
+    /// [`OWN_PROBE`] for the probe of its Go toolchain and runner.
     pub(super) config: serde_json::Value,
     /// The deps that, trading places, make another build.
     swaps: Vec<(usize, usize)>,
@@ -86,7 +92,7 @@ pub(super) struct Row {
     source_mapped: &'static [usize],
 }
 
-fn row(driver: &'static str, config: serde_json::Value) -> Row {
+pub(super) fn row(driver: &'static str, config: serde_json::Value) -> Row {
     Row {
         driver,
         config,
@@ -111,10 +117,12 @@ impl Row {
 
     /// How many deps the row names: `$0` to the last one, no gap.
     fn deps(&self) -> usize {
-        (0..).take_while(|i| names_dep(&self.config, *i)).count()
+        (0..)
+            .take_while(|i| names_dep(&self.config, *i) || refers_to_dep(&self.config, *i))
+            .count()
     }
 
-    /// The options the row gives a dep.
+    /// The options the row gives a dep, other than in a reference.
     fn dep_options(&self) -> impl Iterator<Item = &str> {
         self.config
             .as_object()
@@ -139,21 +147,48 @@ impl Row {
         if row.deps() == toolchain {
             return None;
         }
-        let probe = toolchain + 1;
-        row.config.as_object_mut()?.insert(
-            "toolchain_probe".to_string(),
-            json!(format!("${{runtime_read:${probe}}}")),
-        );
-        row.unkeyed.push(probe);
-        row.swaps.extend([(0, toolchain), (toolchain, probe)]);
+        row.config
+            .as_object_mut()?
+            .insert("toolchain_probe".to_string(), json!(OWN_PROBE));
+        row.swaps.push((0, toolchain));
         Some(row)
     }
 }
 
-/// Whether `value` holds dep `i`, or a reference to it.
+/// Whether `value` holds dep `i`, not as a reference to it.
 fn names_dep(value: &serde_json::Value, i: usize) -> bool {
-    let text = value.to_string();
-    text.contains(&format!("\"${i}\"")) || text.contains(&format!("\"${{runtime_read:${i}}}\""))
+    value.to_string().contains(&format!("\"${i}\""))
+}
+
+/// Whether a string in `value` has a `${read:$<i>}` or a `${src:$<i>}`.
+fn refers_to_dep(value: &serde_json::Value, i: usize) -> bool {
+    value.to_string().contains(&format!(":${i}}}"))
+}
+
+/// As a row's `toolchain_probe`: a reference to the probe of the row's own
+/// toolchain and runner, whatever those are named. It is no dep of the row's
+/// own: a driver may refuse any other probe.
+pub(super) const OWN_PROBE: &str = "${own_probe}";
+
+/// Puts the probe of `config`'s toolchain and runner where [`OWN_PROBE`] is.
+fn name_own_probe(config: &mut BTreeMap<String, Value>) {
+    let text = |option: &str| match config.get(option) {
+        Some(Value::String(v)) => Some(v.clone()),
+        _ => None,
+    };
+    if text("toolchain_probe").as_deref() != Some(OWN_PROBE) {
+        return;
+    }
+    let tool = text("gotool").or_else(|| text("go_version"));
+    let runner = text("runner").unwrap_or_else(|| "local".to_owned());
+    let args = [("tool", tool.expect("a toolchain")), ("runner", runner)];
+    let probe = Addr::new(
+        PkgBuf::from("@heph/go/probe"),
+        "goroot".to_owned(),
+        args.map(|(k, v)| (k.to_owned(), v)).into(),
+    );
+    let read = format!("${{runtime_read:{}}}", probe.format());
+    config.insert("toolchain_probe".to_owned(), Value::String(read));
 }
 
 /// `exec` and `bash` read the same options.
@@ -408,6 +443,62 @@ pub(super) fn rows() -> Vec<Row> {
     rows
 }
 
+/// One row per driver that takes a `${read://…}` or a `${src://…}`, with one in
+/// each option that takes it. Not among [`rows`]: `recorded_hashes` numbers
+/// those, and records references by themselves.
+fn reference_rows() -> Vec<Row> {
+    let exec = |driver| {
+        row(
+            driver,
+            json!({
+                "run": ["a", "${read:$0}", "v${src:$1}w"],
+                "env": {"A": "${read:$2}", "B": "x${read:$3}y${read:$4}"},
+                "out": "o",
+            }),
+        )
+        .swaps(&[(0, 1), (0, 2), (2, 3), (3, 4)])
+    };
+    let mut go_link = rows()
+        .into_iter()
+        .find(|row| row.driver == "go.link")
+        .expect("a row of go.link");
+    let libs = go_link.deps();
+    let flags = [libs, libs + 1].map(|i| format!("-X=main.v{i}=${{read:${i}}}"));
+    let config = go_link.config.as_object_mut().expect("a config is a map");
+    config.insert("flags".to_owned(), json!(flags));
+    go_link.swaps.push((libs, libs + 1));
+    vec![
+        exec("exec"),
+        exec("bash"),
+        row(
+            "template",
+            json!({"src": "$0", "out": "o", "vars": {"a": "${read:$1}", "b": "x${read:$2}"}}),
+        )
+        .swaps(&[(0, 1), (1, 2)]),
+        row(
+            "http_fetch",
+            json!({
+                "url": "https://example.com/${read:$0}/${read:$1}",
+                "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                "out": "a",
+            }),
+        )
+        .swaps(&[(0, 1)]),
+        go_link,
+        row(
+            "oci.push",
+            json!({"image": "$0", "ref": "${read:$1}/a:${read:$2}"}),
+        )
+        .swaps(&[(0, 1), (1, 2)]),
+        row(
+            "oci.tag",
+            json!({"ref": "${read:$0}/a:b", "tags": ["${read:$1}", "${read:$2}"]}),
+        )
+        .swaps(&[(0, 1), (1, 2)]),
+        row("oci.exists", json!({"ref": "${read:$0}/a:${read:$1}"})).swaps(&[(0, 1)]),
+    ]
+}
+
 fn format_row(driver: &'static str) -> Row {
     row(
         driver,
@@ -435,12 +526,12 @@ const NO_DEPS: &[(&str, &str)] = &[
     ("fs", "reads the workspace"),
     ("go.toolchain", "downloads an SDK by version"),
     ("hostbin", "names a host binary"),
-    ("http_fetch", "only through `${read://…}`"),
+    ("http_fetch", "only in a reference: see `reference_rows`"),
     ("nix", "names nixpkgs packages"),
     ("oci.builder_platform", "asks the builder"),
     (
         "oci.exists",
-        "only through `${read://…}`, and unhashed credentials",
+        "only in a reference (`reference_rows`), and unhashed credentials",
     ),
     ("oci.pull", "only unhashed credentials"),
     ("oci.tag", "as `oci.exists`"),
@@ -486,6 +577,7 @@ const NEVER_DEPS: &[&str] = &[
     "resources",
     "run_go",
     "support_files",
+    "toolchain_probe",
     "workdir",
 ];
 
@@ -636,38 +728,47 @@ const NOT_DEPS: &[(&[&str], &[&str])] = &[
     (&["textfile"], &["text"]),
 ];
 
-const USE: &str = "//p:use";
+/// The target under test.
+pub(super) const USE: &str = "//p:use";
 
 /// Which address stands for dep `i` of a row.
-type Naming = Box<dyn Fn(usize) -> String + Send + Sync>;
+pub(super) type Naming = Box<dyn Fn(usize) -> String + Send + Sync>;
 
 /// The producer of file `d/f<i>.txt`.
 pub(super) fn dep(i: usize) -> String {
     format!("//d:dep{i}")
 }
 
-/// `value` with each string `$<i>` replaced by `naming(i)`.
+/// `value` with each `$<i>` in a string, the whole of it or the address of a
+/// reference, replaced by `naming(i)`.
 pub(super) fn fill(value: &serde_json::Value, naming: &Naming) -> Value {
     match value {
         serde_json::Value::Null => Value::Null(),
         serde_json::Value::Bool(b) => Value::Bool(*b),
         serde_json::Value::Number(n) => Value::Int(n.as_i64().expect("an integer")),
         serde_json::Value::String(s) => {
-            let dep = |s: &str| Some(naming(s.strip_prefix('$')?.parse().ok()?));
-            let read = |s: &str| {
-                let addr = dep(s.strip_prefix("${runtime_read:")?.strip_suffix('}')?)?;
-                Some(format!("${{runtime_read:{addr}}}"))
-            };
-            Value::String(dep(s).or_else(|| read(s)).unwrap_or_else(|| s.clone()))
+            let mut pieces = s.split('$');
+            let mut filled = pieces.next().unwrap_or_default().to_owned();
+            for piece in pieces {
+                let rest = piece.trim_start_matches(|c: char| c.is_ascii_digit());
+                let digits = piece.strip_suffix(rest).unwrap_or_default();
+                match digits.parse() {
+                    Ok(i) => filled.push_str(&naming(i)),
+                    Err(_) => filled.push('$'),
+                }
+                filled.push_str(rest);
+            }
+            Value::String(filled)
         }
         serde_json::Value::Array(items) => {
             Value::List(items.iter().map(|v| fill(v, naming)).collect())
         }
-        serde_json::Value::Object(map) => Value::Map(
-            map.iter()
-                .map(|(k, v)| (k.clone(), fill(v, naming)))
-                .collect(),
-        ),
+        serde_json::Value::Object(map) => {
+            let filled = map.iter().map(|(k, v)| (k.clone(), fill(v, naming)));
+            let mut filled = filled.collect();
+            name_own_probe(&mut filled);
+            Value::Map(filled.into_iter().collect())
+        }
     }
 }
 
@@ -693,10 +794,12 @@ pub(super) struct FixedTarget {
 
 impl Producers {
     fn spec(&self, addr: &Addr) -> TargetSpec {
-        if addr.format() == USE {
-            return self.under_test.lock().expect("lock").clone();
+        let under_test = self.under_test.lock().expect("lock").clone();
+        if *addr == under_test.addr {
+            return under_test;
         }
-        if addr.package.as_str() == "@heph/go/gocache" {
+        let scratch = addr.package.as_str() == "@heph/go/gocache";
+        if scratch || addr.format() == "//@heph/oci:blobs" {
             return TargetSpec {
                 addr: addr.clone(),
                 driver: "scratch".to_owned(),
@@ -754,11 +857,13 @@ impl Provider for Producers {
         })
     }
 
-    /// Those of a Go toolchain's address and of a Go cache's.
+    /// Those of a Go toolchain's address, of its probe's and of a Go cache's.
     fn address_args(&self) -> Vec<String> {
-        ["arch", "go", "goarch", "goos", "os"]
-            .map(str::to_owned)
-            .to_vec()
+        [
+            "arch", "go", "goarch", "goos", "mod", "os", "runner", "tool", "var",
+        ]
+        .map(str::to_owned)
+        .to_vec()
     }
 
     fn list<'a>(
@@ -852,10 +957,7 @@ impl Bench {
         let options = Default::default();
         let plugins = [
             ("go", hplugin_go::plugingo::managed_drivers(None)),
-            (
-                "oci",
-                hplugin_oci::pluginoci::managed_drivers(Ok(home.clone())),
-            ),
+            ("oci", hplugin_oci::pluginoci::managed_drivers()),
             ("gh", hplugin_gh::managed_drivers()),
             (
                 "devenv",
@@ -889,11 +991,25 @@ impl Bench {
     }
 
     /// The def hash and the key of `row` with its deps named by `naming`.
-    async fn keys(&self, row: &Row, naming: Naming) -> anyhow::Result<(Vec<u8>, String)> {
+    pub(super) async fn keys(
+        &self,
+        row: &Row,
+        naming: Naming,
+    ) -> anyhow::Result<(Vec<u8>, String)> {
+        self.keys_at(USE, row, naming).await
+    }
+
+    /// [`keys`](Self::keys), for a target of `row` at the address `at`.
+    async fn keys_at(
+        &self,
+        at: &str,
+        row: &Row,
+        naming: Naming,
+    ) -> anyhow::Result<(Vec<u8>, String)> {
         let Value::Map(config) = fill(&row.config, &naming) else {
             anyhow::bail!("a row's config is a map");
         };
-        let addr = parse_addr(USE)?;
+        let addr = parse_addr(at)?;
         *self.under_test.lock().expect("lock") = TargetSpec {
             addr: addr.clone(),
             driver: row.driver.to_owned(),
@@ -977,7 +1093,7 @@ impl Bench {
 async fn no_driver_keys_a_target_on_a_deps_address() -> anyhow::Result<()> {
     let bench = Bench::new()?;
     let mut wrong = Vec::new();
-    for row in rows() {
+    for row in rows().into_iter().chain(reference_rows()) {
         assert!(row.deps() > 0, "{}: a row names a dep", row.driver);
         match bench.check(&row).await {
             Ok(found) => wrong.extend(found.iter().map(|w| format!("{}: {w}", row.driver))),
@@ -990,6 +1106,156 @@ async fn no_driver_keys_a_target_on_a_deps_address() -> anyhow::Result<()> {
          (docs/CACHE_KEYS.md):\n{}",
         wrong.join("\n")
     );
+    Ok(())
+}
+
+/// `A` and `B` read two producers, and `C` one of the two. Which one is in no
+/// def hash, so the key has it from the records, one for each place.
+#[tokio::test]
+async fn one_reference_in_two_places_is_keyed_in_both() -> anyhow::Result<()> {
+    let bench = Bench::new()?;
+    for driver in ["exec", "bash"] {
+        let reads = |c: &str| {
+            let env = json!({"A": "${read:$0}", "B": "${read:$1}", "C": c});
+            row(driver, json!({"run": ["true"], "out": "o", "env": env}))
+        };
+        let (first, second) = (reads("${read:$0}"), reads("${read:$1}"));
+        let of_first = bench.keys(&first, Box::new(dep)).await?;
+        let of_second = bench.keys(&second, Box::new(dep)).await?;
+        assert_eq!(of_first.0, of_second.0, "{driver}: the def hashes");
+        assert_ne!(of_first.1, of_second.1, "{driver}: the keys");
+
+        // The names sort the other way around now.
+        let renamed = |i| format!("//d:{}{i}", if i == 0 { "z" } else { "a" });
+        let after = bench.keys(&first, Box::new(renamed)).await?;
+        assert_eq!(after, of_first, "{driver}: renamed");
+    }
+    Ok(())
+}
+
+/// The run of a `${src://…}` is given a path, which has the producer's package
+/// in it. The def hash does not, so the key has to move without it.
+#[tokio::test]
+async fn a_src_moved_to_another_package_moves_the_key() -> anyhow::Result<()> {
+    let bench = Bench::new()?;
+    for driver in ["exec", "bash"] {
+        let row = row(driver, json!({"run": ["cat", "${src:$0}"], "out": "o"}));
+        let (def, key) = bench.keys(&row, Box::new(dep)).await?;
+        let moved = |i| format!("//elsewhere:moved{i}");
+        let (moved_def, moved_key) = bench.keys(&row, Box::new(moved)).await?;
+        assert_eq!(def, moved_def, "{driver}: the def hash");
+        assert_ne!(key, moved_key, "{driver}: the path is another");
+    }
+    Ok(())
+}
+
+/// The drivers whose def hash moves with the target's own name, and what of the
+/// output the name is in. Everywhere else, a target renamed is not built again
+/// for a consumer.
+const NAMED_AFTER_THEMSELVES: &[(&str, &str)] = &[
+    ("hostbin", "the name is the binary it finds"),
+    (
+        "nix",
+        "its scripts name the target, and the store path of an environment named after it",
+    ),
+    ("oci.docker_build", "writes `<name>.digest`"),
+    ("oci.image", "writes `<name>.digest`"),
+    ("oci.index", "writes `<name>.digest`"),
+    ("oci.layer", "writes its descriptor, a file named after it"),
+    ("oci.load", "writes `<name>.ref`"),
+];
+
+/// The drivers without a target that can be renamed here: each target is made
+/// under a fixed name.
+const FIXED_NAMES: &[&str] = &[
+    "buildfile.format",
+    "buildfile.format_check",
+    "buildfile.lint_check",
+    "oci.builder_platform",
+    "plugin",
+];
+
+/// A target's name reaches its def hash only as part of its output. Each row
+/// names its output file where the driver takes one, so the default, which is
+/// the target's name in many drivers, does not count.
+#[tokio::test]
+async fn a_targets_own_name_is_in_no_def_hash() -> anyhow::Result<()> {
+    let bench = Bench::new()?;
+    let without_deps = super::recorded_hashes::without_deps();
+    let credential = json!({
+        "sources": [{"kind": "env", "names": "TOKEN"}],
+        "present": {"env": {"T": "${token}"}},
+    });
+    let rows = rows()
+        .into_iter()
+        .chain(without_deps.into_iter().map(|(d, config)| row(d, config)))
+        .chain([row("auth.credential", credential)]);
+    let mut covered: BTreeSet<String> = FIXED_NAMES.iter().map(|d| (*d).to_owned()).collect();
+    let mut moved = BTreeSet::new();
+    for mut row in rows {
+        let schema = bench.engine.driver_schema(row.driver).expect("registered");
+        let config = row.config.as_object_mut().expect("a config is a map");
+        if schema.fields.iter().any(|f| f.name == "out") {
+            config.entry("out").or_insert(json!("o"));
+        }
+        if row.driver == "scratch" {
+            // The variable is `SCRATCH_<NAME>` by default.
+            config.insert("env".to_owned(), json!("C"));
+        }
+        let (def, _) = bench.keys_at("//p:use", &row, Box::new(dep)).await?;
+        let (renamed, _) = bench.keys_at("//p:renamed", &row, Box::new(dep)).await?;
+        if def != renamed {
+            moved.insert(row.driver);
+        }
+        covered.insert(row.driver.to_owned());
+    }
+    let named: BTreeSet<&str> = NAMED_AFTER_THEMSELVES.iter().map(|(d, _)| *d).collect();
+    assert_eq!(moved, named, "the def hashes that hold their target's name");
+    let registered: BTreeSet<String> = bench.engine.driver_names().into_iter().collect();
+    assert_eq!(covered, registered, "each driver has a target here");
+    Ok(())
+}
+
+/// What a toolchain's probe says is in no key: the toolchain and the runner it
+/// is of are.
+#[tokio::test]
+async fn no_key_holds_what_a_probe_says() -> anyhow::Result<()> {
+    let probed: Vec<Row> = rows()
+        .into_iter()
+        .filter(|row| row.config.get("toolchain_probe").is_some())
+        .collect();
+    assert!(!probed.is_empty(), "no row reads a probe");
+    let mut others = Fixed::new();
+    for row in &probed {
+        let naming: Naming = Box::new(dep);
+        let Value::Map(config) = fill(&row.config, &naming) else {
+            anyhow::bail!("a row's config is a map");
+        };
+        let Some(Value::String(read)) = config.get("toolchain_probe") else {
+            anyhow::bail!("{}: a probe is a text", row.driver);
+        };
+        let addr = read.strip_prefix("${runtime_read:");
+        let addr = addr.and_then(|a| a.strip_suffix('}')).expect("a reference");
+        let target_spec = TargetSpec {
+            addr: parse_addr(addr)?,
+            driver: "textfile".to_owned(),
+            config: [("text", "another GOROOT"), ("out", "f0.txt")]
+                .map(|(k, v)| (k.to_owned(), Value::String(v.to_owned())))
+                .into(),
+            ..TargetSpec::default()
+        };
+        let target = FixedTarget {
+            target_spec,
+            meta: None,
+        };
+        others.insert(addr.to_owned(), target);
+    }
+    let bench = Bench::new()?;
+    let other = Bench::over(|_, driver| Ok(driver), others, Vec::new())?;
+    for row in &probed {
+        let key = bench.keys(row, Box::new(dep)).await?;
+        assert_eq!(key, other.keys(row, Box::new(dep)).await?, "{}", row.driver);
+    }
     Ok(())
 }
 
@@ -1010,9 +1276,15 @@ fn the_bench_registers_every_cdylib_with_drivers() -> anyhow::Result<()> {
         if !name.ends_with("-cdylib") || fixture.contains(&name.as_str()) {
             continue;
         }
-        let code = std::fs::read_to_string(entry.path().join("src/lib.rs"))?;
+        let mut code = String::new();
+        for file in std::fs::read_dir(entry.path().join("src"))? {
+            code += &std::fs::read_to_string(file?.path())?;
+        }
+        // Each `driver` of a loop over that list.
+        let of_the_list = code.matches(".driver(driver.into())").count();
+        let all = code.matches(".driver(").count();
         assert!(
-            !code.contains("named_managed_driver"),
+            all == of_the_list,
             "{name} exports a driver of its own: move it to its plugin's `managed_drivers`, which \
              `Bench::new` registers"
         );

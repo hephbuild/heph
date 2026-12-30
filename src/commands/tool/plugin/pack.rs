@@ -62,7 +62,8 @@ pub struct PackReport {
     /// manifest and its `.sha256`: `{path, kind, asset, platform, encoding,
     /// checksum}`.
     files: Vec<PackFileRow>,
-    /// Publisher warnings on the published manifest (plain `http`).
+    /// Publisher warnings on the published manifest (plain `http`, a
+    /// `requires` not checked against the library).
     warnings: Vec<String>,
 }
 

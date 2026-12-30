@@ -79,9 +79,9 @@ clock; what heph does to prepare the runner before the spawn is not.
 The driver marks the two moments: it says it does
 (`Driver::arms_run_clock`), starts the run's `RunClock` right after the spawn,
 and stops it when the process exits. `exec` and `bash` do. A driver that does
-not is timed over its whole `run`, preparation and collection included; that
-is every cdylib driver of the stabby ABI, which the clock does not cross. Over
-the plugin protocol (`proto/protocol`, not in a release yet) it does. A driver that arms the clock and never starts it (its spawn failed) is never
+not is timed over its whole `run`, preparation and collection included. A loaded
+plugin's driver can arm the clock too: both moments cross the plugin protocol. A
+driver that arms the clock and never starts it (its spawn failed) is never
 timed out; the run returns with its own error.
 
 Heph's own staging and collection stop within one chunk once the run is
@@ -123,22 +123,12 @@ and moving it onto `TargetDef.timeout`; it must not fold it into its own def or
 hash. A cdylib driver can do the same: its timeout is enforced exactly like an
 in-process driver's.
 
-A cdylib driver's timeout crosses the plugin ABI as `TargetDef.timeout_ms`
-(since ABI 0.19.1). Cancelling a timed-out run stops that run alone: each run
-call carries its own `ManagedRunRequest.cancel_key`, and the host cancels it by
-that key, not by the request id every target of the request shares (which would
-also stop every sibling run of the same driver). A cancelled request still
-stops every run.
+A cdylib driver's timeout crosses the plugin protocol as `TargetDef.timeout_ms`.
+Cancelling a timed-out run stops that run alone, since a cancel belongs to one
+call. A cancelled request still stops every run.
 
 The run's token says why it was cancelled. The engine cancels a timed-out
-run's token as timed out (`Cancellable::timed_out`), and the host sends a
-cdylib's run `StableCancel::cancel_timed_out(cancel_key)` rather than
-`cancel` (ABI 0.21.0), so the plugin's token reads the same. That is how the
-managed layer keeps a timed-out run's `failure_out` and nothing of a
-cancelled one's.
-
-Skew, both ways. A 0.19.0 plugin cannot declare a timeout (its `TargetDef` has
-none), so its runs are cancelled only with their request; the host cancels
-them by request id, as before. A 0.19.1 plugin on a 0.19.0 host has its
-timeout dropped at decode and its targets run unbounded: an accepted outcome,
-by decision, not refused.
+run's token as timed out (`Cancellable::timed_out`), and heph sends the
+plugin a cancel with the reason `TIMEOUT` (`proto/protocol/cancel.proto`), so
+the plugin's token reads the same. That is how the managed layer keeps a
+timed-out run's `failure_out` and nothing of a cancelled one's.

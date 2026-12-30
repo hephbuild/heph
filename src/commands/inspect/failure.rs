@@ -13,7 +13,9 @@ use serde::Serialize;
 use crate::commands::GlobalOptions;
 use crate::commands::bootstrap;
 use crate::commands::completion::complete_target_addr;
-use crate::commands::run_json::{ClientUnreachable, CredentialRefreshEntry, CredentialWalk};
+use crate::commands::run_json::{
+    ClientUnreachable, CredentialRefreshEntry, CredentialWalk, PluginFeatureAbsent,
+};
 use crate::commands::utils::{parse_addr_arg, require_target};
 use crate::engine::Engine;
 use crate::engine::failure_slot::{FIXES, FailureSlots, LOG, OUT, SlotFor, SlotManifest};
@@ -84,6 +86,10 @@ pub struct FailureView {
     /// has no route to an endpoint on this host a credential is presented
     /// through, as `run --json`'s `client_unreachable`. Null otherwise.
     pub client_unreachable: Option<ClientUnreachable>,
+    /// The target needs a feature its plugin and this heph do not have
+    /// between them, as `run --json`'s `plugin_feature_absent`. Null
+    /// otherwise.
+    pub plugin_feature_absent: Option<PluginFeatureAbsent>,
     /// What the run's refresh-ahead timer did before the run failed, oldest
     /// first, as `run --json`'s `credential_refresh` (less the `stopped` the
     /// run's teardown reports after the failure); the latest 32 when there
@@ -267,6 +273,10 @@ fn slot_view(dir: &Path, manifest: SlotManifest, text: &ViewText) -> anyhow::Res
         .as_ref()
         .and_then(|r| r.client_unreachable.as_ref())
         .map(|c| ClientUnreachable::of(c, |s| line(s, text)));
+    let plugin_feature_absent = record
+        .as_ref()
+        .and_then(|r| r.plugin_feature_absent.as_ref())
+        .map(|a| PluginFeatureAbsent::of(a, |s| line(s, text)));
     let credential_refresh = record.as_ref().map_or_else(Vec::new, |r| {
         r.credential_refresh
             .iter()
@@ -291,6 +301,7 @@ fn slot_view(dir: &Path, manifest: SlotManifest, text: &ViewText) -> anyhow::Res
         boundary,
         credential_walk,
         client_unreachable,
+        plugin_feature_absent,
         credential_refresh,
         hashin: manifest.hashin.filter(|_| !before_run),
         failed_at: (!before_run).then_some(manifest.failed_at),
@@ -705,6 +716,7 @@ mod tests {
             boundary: None,
             credential_walk: None,
             client_unreachable: None,
+            plugin_feature_absent: None,
             credential_refresh: Vec::new(),
             hashin: Some("h".into()),
             failed_at: Some(1),
@@ -749,6 +761,7 @@ mod tests {
                 "boundary": null,
                 "credential_walk": null,
                 "client_unreachable": null,
+                "plugin_feature_absent": null,
                 "credential_refresh": [],
                 "hashin": "h1",
                 "failed_at": 42,

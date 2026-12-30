@@ -445,11 +445,9 @@ impl FromSpecValue for bool {
 
 impl FromSpecValue for u32 {
     fn from_spec_value(v: &Value) -> anyhow::Result<Self> {
-        let n: i64 = match v {
-            Value::Int(i) => *i,
-            Value::Uint(u) => {
-                i64::try_from(*u).map_err(|_e| anyhow::anyhow!("integer too large"))?
-            }
+        let n = match v {
+            Value::Int(i) => i128::from(*i),
+            Value::Uint(u) => i128::from(*u),
             _ => anyhow::bail!("invalid: expected int, got: {}", v.render()),
         };
         // Said in a spec author's words: `u32` is not a type they wrote.
@@ -716,22 +714,28 @@ mod tests {
         assert_eq!(Deferred::<String>::spec_param_type(), ParamType::String);
     }
 
-    /// The invariant that makes retyping an existing field safe: the def hash
-    /// must not move for a target that uses no reference. Otherwise every target
-    /// of that driver invalidates on upgrade, and a mixed fleet double-populates
-    /// the shared remote for the whole workspace.
+    /// A def hash holds no address of a hashed input, so renaming a producer
+    /// moves none: the key binds its content to its place. A `runtime_read`'s
+    /// content is in no key, so its address stays.
     #[test]
-    fn a_deferred_field_hashes_identically_to_the_string_it_replaced() {
+    fn a_deferred_field_hashes_without_the_address_of_a_hashed_input() {
         use crate::driver::Deferred;
         use std::hash::{Hash as _, Hasher as _};
-        let digest = |h: &dyn Fn(&mut std::collections::hash_map::DefaultHasher)| {
+        let digest = |raw: &str| {
             let mut s = std::collections::hash_map::DefaultHasher::new();
-            h(&mut s);
+            Deferred::<String>::new(raw).hash(&mut s);
             s.finish()
         };
-        let plain = digest(&|s| "echo".to_string().hash(s));
-        let deferred = digest(&|s| Deferred::<String>::new("echo").hash(s));
-        assert_eq!(plain, deferred);
+        for (a, b, alike) in [
+            ("v${read://a:b}", "v${read://c:d}", true),
+            ("v${src://a:b}", "v${src://c:d}", true),
+            ("v${read://a:b}", "v${src://a:b}", false),
+            ("v${read://a:b}", "vread", false),
+            ("v${runtime_read://a:b}", "v${runtime_read://c:d}", false),
+            ("echo", "echoes", false),
+        ] {
+            assert_eq!(digest(a) == digest(b), alike, "{a} and {b}");
+        }
     }
 
     /// An env-shaped map takes a reference in a value, never in a key, and no
@@ -1132,11 +1136,19 @@ mod tests {
     /// An out-of-range `u32` says what is accepted in a BUILD author's words.
     #[test]
     fn a_negative_u32_names_the_accepted_range() {
-        let err = u32::from_spec_value(&Value::Int(-1)).unwrap_err();
-        assert_eq!(
-            format!("{err:#}"),
-            "invalid: expected a non-negative integer of at most 4294967295, got: -1"
-        );
+        for (v, shown) in [
+            (Value::Int(-1), "-1"),
+            (Value::Int(4_294_967_296), "4294967296"),
+            (Value::Uint(u64::MAX), "18446744073709551615"),
+        ] {
+            let err = u32::from_spec_value(&v).unwrap_err();
+            assert_eq!(
+                format!("{err:#}"),
+                format!(
+                    "invalid: expected a non-negative integer of at most 4294967295, got: {shown}"
+                )
+            );
+        }
     }
 
     /// A `NonZeroU64` takes any positive int, either sign of storage, and

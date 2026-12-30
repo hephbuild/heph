@@ -6,14 +6,15 @@ edition = "2024"
 [lints]
 workspace = true
 
-# Loadable plugin artifact: the azure plugin's remote cache backend behind the
-# stable ABI, loaded in-process by the host via `hplugin_stabby::load_stable::load`.
+# Loadable plugin artifact: the azure plugin, loaded in-process by the host.
 [lib]
 crate-type = ["cdylib"]
 
 [dependencies]
 hplugin-azure = { package = "plugin-azure", path = "../plugin-azure" }
-# Opt into the stabby cdylib transport — the SDK is transport-agnostic by default.
-plugin-sdk = { path = "../plugin-sdk", features = ["stabby"] }
-stabby = "72.1.16"
+plugin-sdk = { path = "../plugin-sdk" }
 anyhow = "1.0.104"
+
+[dev-dependencies]
+plugin-testkit = { path = "../plugin-testkit" }
+tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread"] }

@@ -5,8 +5,7 @@
 )]
 
 //! `heph.gh.release_asset(...)` end to end: the function reached behind the
-//! plugin ABI (exported with `make_plugin_functions`, loaded with
-//! `decode_functions`, as a cdylib's is), declaring an `http_fetch` of the
+//! plugin interface, as a library's is, declaring an `http_fetch` of the
 //! asset's download URL — `server_url` pointed at a loopback server — and a
 //! builtin `archive.extract` that unpacks it. The declared targets are fetched, verified and
 //! unpacked by the real engine.
@@ -17,16 +16,10 @@
 //! through `${read://…}`.
 
 use crate::http_fetch::serve;
-use heph::engine::PluginParts;
-use hplugin::function::PluginFnDef;
+use plugin_testkit::Plugin;
 use std::io::{BufRead as _, Read as _, Write as _};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
-
-fn behind_the_abi(plugin: &str, defs: Vec<PluginFnDef>) -> anyhow::Result<Vec<PluginFnDef>> {
-    let (named, handle) = hplugin_sdk::stabby::make_plugin_functions(plugin, defs)?;
-    hplugin_stabby::load_stable::decode_functions(plugin, named.into_iter().collect(), handle)
-}
 
 /// A workspace with BUILD files, `http_fetch`, `bash`, the builtin `archive`
 /// plugin, and the `gh` plugin's function and `asset_url` driver. The BUILD files pass
@@ -44,10 +37,12 @@ fn workspace() -> anyhow::Result<htestkit::Workspace> {
         .with_managed_driver(Box::new(
             heph::pluginexec::Driver::new_bash().with_host_path(),
         ))
-        .with_plugin("gh", |_| {
-            Ok(PluginParts::default()
-                .with_functions(behind_the_abi("gh", hplugin_gh::release::functions("gh"))?)
-                .with_managed_driver(Box::new(hplugin_gh::asset_url::Driver)))
+        .with_plugin("gh", |init| {
+            plugin_testkit::parts("gh", &init.root, &init.home, |cx| {
+                let functions = hplugin_gh::release::functions(&cx.name).into_iter();
+                let plugin = functions.fold(Plugin::new(), Plugin::function);
+                Ok(plugin.driver(Arc::new(hplugin_gh::asset_url::Driver)))
+            })
         })
         .build()
 }

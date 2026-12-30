@@ -14,13 +14,13 @@
 
 - **All diagnostics go through `tracing`** (`error!`/`warn!`/`info!`/`debug!`/`trace!`), with structured fields rather than a pre-formatted sentence.
 - **No `eprintln!` / `println!`** in engine, driver, provider, plugin, or library code. `println!` is only for command output the user asked for, and must respect the TUI's ownership of stdout. `eprintln!` is only for the diag/panic-render paths that run when no subscriber exists (`src/diag.rs`, `src/commands/errors.rs`) and for test skip messages.
-- A plugin cdylib statically links its **own** `tracing` whose global subscriber is never set — install the host sink (`hplugin_sdk::stabby::install_log_sink`) or every plugin log is dropped. Never write to stderr to be seen.
+- A plugin cdylib links its **own** `tracing`. A library exported with `plugin_sdk::export!` installs the subscriber that sends its events to heph; a plugin installs none, and never writes to stderr to be seen.
 
 ## Plugins
 
-- The author surface is the `hplugin_sdk` re-exports (`provider`, `driver`, `eresult`, `hook`). The transport (`stabby` cdylib today; proto/shm/wasm later) is an opt-in cargo feature — do not reach past the SDK into `plugin-abi` / `plugin-stabby` internals or into host binary internals.
-- Only ABI-stable types cross the seam. A panic across it is a non-unwinding **abort**, not an error.
-- **Assume nothing about the environment.** No tokio reactor (a cdylib's runtime is a separate instance polled by host workers — timers and IO panic), no installed subscriber, no particular cwd, no tool on `$PATH`, no `$HOME`/`$TMPDIR`/`$USER`, no terminal, no globals shared with the host (allocator, env, statics). Whatever the plugin needs is handed to it, not discovered.
+- The author surface is `plugin_sdk`: its re-exports and `export!`. heph loads a plugin over the plugin protocol (`docs/PLUGIN_PROTOCOL.md`): do not reach past the SDK into `plugin-abi`, the `plugin-link-*` crates or host binary internals. How to write one: `docs/PLUGINS.md`.
+- Only bytes and object references cross the seam, never a Rust type. The SDK turns a panic in a call into that call's error; nothing may unwind through the C layer.
+- **Assume nothing about the environment.** A component's calls run on the library's own tokio runtime, but there is none in the `build` function given to `PluginDef::new`. No particular cwd, no tool on `$PATH`, no `$HOME`/`$TMPDIR`/`$USER`, no terminal, no globals shared with the host (allocator, env, statics). Whatever the plugin needs is handed to it, not discovered.
 
 ## Portability
 

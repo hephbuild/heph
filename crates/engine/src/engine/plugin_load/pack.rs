@@ -12,11 +12,14 @@
 //! - A variant at an absolute `https` url is copied into it as written and not
 //!   fetched: it is another project's file, which its checksum pins.
 //! - `host` and `entries` are copied as written, so an entry keeps its form.
+//!   The `requires` of `core.native` may be left out: it is read from this
+//!   platform's library, which also has to agree with one that is written.
 //! - A key this heph does not know is refused, at any level: a loader ignores
 //!   it, so here is where its author hears of a misspelled one.
 //! - Everything is checked before the first file is written: the parse, the
 //!   publisher's lists ([`Manifest::check_publishable`]), the tree rules, the
-//!   output names, and the published manifest itself, parsed back.
+//!   output names, what the library requires, and the published manifest
+//!   itself, parsed back.
 
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -24,12 +27,15 @@ use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::Context as _;
+use hplugin_abi::protocol::Requires;
 use hplugin_store::{MAX_ASSET_BYTES, MAX_ASSET_ENTRIES, NodeKind, TreeViolation, check_tree};
 use serde_json::{Map, Value};
 
 use super::manifest::{
-    self, Encoding, FORMAT_VERSION, Manifest, ManifestBase, ManifestOrigin, Platform, VariantSource,
+    self, CORE_NATIVE, Encoding, FORMAT_VERSION, Manifest, ManifestBase, ManifestOrigin, Platform,
+    VariantSource,
 };
+use crate::engine::plugin_host::{LibraryRequires, library_requires};
 
 /// How `pack` writes a `local` directory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -95,7 +101,8 @@ pub struct Packed {
     /// Every file written, assets first in name and platform order, then the
     /// manifest and its checksum.
     pub files: Vec<PackedFile>,
-    /// Publisher warnings (plain `http`) on the published manifest.
+    /// Publisher warnings on the published manifest: plain `http`, and a
+    /// `requires` that the library was not asked about.
     pub warnings: Vec<String>,
 }
 
@@ -187,10 +194,10 @@ pub fn pack(manifest_path: &Path, opts: &PackOptions) -> anyhow::Result<Packed> 
     let src = manifest_path.display().to_string();
     let bytes =
         std::fs::read(manifest_path).with_context(|| format!("reading plugin manifest {src}"))?;
-    let m = manifest::parse_manifest_bytes(&bytes, &src, ManifestOrigin::Path)?;
+    let m = manifest::parse_manifest_bytes(&bytes, &src, ManifestOrigin::Pack)?;
     m.check_known_keys()?;
     m.check_publishable(None)?;
-    let raw: Map<String, Value> =
+    let mut raw: Map<String, Value> =
         serde_json::from_slice(&bytes).with_context(|| format!("reading plugin manifest {src}"))?;
 
     // Left out of a `local: "."` tree: the manifest and pack's own output.
@@ -199,6 +206,7 @@ pub fn pack(manifest_path: &Path, opts: &PackOptions) -> anyhow::Result<Packed> 
         .filter_map(|p| std::fs::canonicalize(p).ok())
         .collect();
     let plan = plan(&m, manifest_path, opts.dir_encoding, &excluded)?;
+    let unchecked = fill_requires(&m, manifest_path, &mut raw)?;
 
     let out_manifest = opts.out.join(manifest_file_name(&m.name));
     let url_of = |file: &str| match &opts.base_url {
@@ -242,7 +250,8 @@ pub fn pack(manifest_path: &Path, opts: &PackOptions) -> anyhow::Result<Packed> 
             .get(i)
             .map_or(placeholder.as_str(), String::as_str)
     })?;
-    let warnings = check_published(&text, &out_manifest)?;
+    let mut warnings = check_published(&text, &out_manifest)?;
+    warnings.extend(unchecked);
     std::fs::write(&out_manifest, &text)
         .with_context(|| format!("writing {}", out_manifest.display()))?;
     let checksum = sha256_bytes(text.as_bytes());
@@ -269,6 +278,106 @@ pub fn pack(manifest_path: &Path, opts: &PackOptions) -> anyhow::Result<Packed> 
         files,
         warnings,
     })
+}
+
+/// Writes what a native plugin's library requires into the hosts of `raw` that
+/// run it. The library is opened, which runs code of its. A `requires` that is
+/// there already has to be the library's; the warning returned says that it
+/// could not be compared.
+fn fill_requires(
+    m: &Manifest,
+    manifest_path: &Path,
+    raw: &mut Map<String, Value>,
+) -> anyhow::Result<Option<String>> {
+    // Its entries all name one library, and say one `requires`.
+    let Some(entry) = m.entries.iter().find(|e| e.host.name == CORE_NATIVE) else {
+        return Ok(None);
+    };
+    let written = &entry.host.requires;
+    let name = entry.path.asset();
+    let asset = m
+        .assets
+        .get(name)
+        .with_context(|| format!("{}: no asset {name}", prefix(m)))?;
+    let is_url = |v: &manifest::Variant| matches!(v.source, VariantSource::Url { .. });
+    if asset.variants().any(is_url) {
+        anyhow::bail!(
+            "{}: asset {name} is the plugin's library and has a url; pack reads what the library \
+             requires from the file, so name it with local",
+            prefix(m)
+        );
+    }
+    let this = Platform::host();
+    let (found, at) = match asset.select(&this).map(|v| &v.source) {
+        Some(VariantSource::Local { path }) => {
+            let root = manifest::url::resolve_local(path, manifest_path);
+            let library = match entry.path.relpath() {
+                Some(relpath) => root.join(relpath),
+                None => root,
+            };
+            let found = library_requires(&library).with_context(|| prefix(m))?;
+            (found, library.display().to_string())
+        }
+        _ => {
+            let platforms = asset.variants().filter_map(|v| v.platform.as_ref());
+            let platforms: Vec<String> = platforms.map(ToString::to_string).collect();
+            let found = LibraryRequires::NotOpened {
+                why: format!("asset {name} has no variant for {this}"),
+                pack_on: platforms.join(" or "),
+            };
+            (found, String::new())
+        }
+    };
+    let written_requires = written.as_object().and_then(Requires::parse);
+    let library = match found {
+        LibraryRequires::Says(library) => library,
+        LibraryRequires::NotOpened { why, pack_on } if written.is_null() => anyhow::bail!(
+            "{}: host {CORE_NATIVE} has no requires, and pack cannot read it from the library: \
+             {why}. Pack on {pack_on}",
+            prefix(m)
+        ),
+        // The version of the interface before the protocol, or no `requires`
+        // at all: no heph loads what it says.
+        LibraryRequires::NotOpened { why, pack_on } if written_requires.is_none() => anyhow::bail!(
+            "{}: host.requires is {written}, which is not what heph reads there, and pack cannot \
+             read it from the library: {why}. Leave requires out, and pack on {pack_on}",
+            prefix(m)
+        ),
+        LibraryRequires::NotOpened { why, .. } => {
+            return Ok(Some(format!(
+                "warning: {}: host.requires was not checked against the library: {why}",
+                prefix(m)
+            )));
+        }
+    };
+    if written_requires.as_ref() == Some(&library) {
+        return Ok(None);
+    }
+    let requires = library.to_json();
+    if !written.is_null() {
+        anyhow::bail!(
+            "{}: host.requires is {written}, but the library {at} requires {requires}. Leave \
+             requires out: pack reads it from the library",
+            prefix(m)
+        );
+    }
+    let mut hosts: Vec<&mut Value> = Vec::new();
+    for (key, value) in raw.iter_mut() {
+        match key.as_str() {
+            "host" => hosts.push(value),
+            "entries" => {
+                let entries = value.as_object_mut().into_iter().flat_map(Map::values_mut);
+                hosts.extend(entries.filter_map(|entry| entry.get_mut("host")));
+            }
+            _ => {}
+        }
+    }
+    for host in hosts.into_iter().filter_map(Value::as_object_mut) {
+        if host.get("name").and_then(Value::as_str) == Some(CORE_NATIVE) {
+            host.insert("requires".to_owned(), requires.clone());
+        }
+    }
+    Ok(None)
 }
 
 /// Every output, in asset and platform order, with its tree listed and

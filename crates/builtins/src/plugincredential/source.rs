@@ -2649,7 +2649,7 @@ mod tests {
         assert!(!overridden.passes_env("OTHER"));
     }
 
-    /// An empty `pass_env` keeps the key a source without it always had.
+    /// An empty `pass_env` has the key of a source without it.
     #[test]
     fn an_empty_pass_env_keeps_the_resolution_key() {
         let plain = SourceDecl::parse(&map(&[("kind", s("exec")), ("run", list(&["cloud"]))]))

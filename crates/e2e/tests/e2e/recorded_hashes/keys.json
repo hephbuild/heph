@@ -1,425 +1,421 @@
 {
-  "rule": "Def hashes and cache keys. A changed value rebuilds every workspace: in the stack that replaces the plugin interface it is allowed once, in the change of the key format (k3 to k4). Adding a target adds a line and changes none. Rewrite with HEPH_RECORD_KEYS=1.",
+  "rule": "Def hashes and cache keys. A changed value rebuilds every workspace, so undo what changed it: a value is recorded again only when what its target builds changed. See 'A recorded key never changes' in docs/CACHE_KEYS.md. Adding a target adds a line and changes none. Rewrite with HEPH_RECORD_KEYS=1.",
   "targets": {
     "//w:build-format": {
       "def": "313731646330653337326539643164",
-      "input": "70d77d354a371c40"
+      "input": "k4-0fc0bf2acf5d087a"
     },
     "//w:build-format-check": {
       "def": "37626466323866613330336330616161",
-      "input": "a12f9eb3ccde7701"
+      "input": "k4-feae1f90b287fbf9"
     },
     "//w:build-lint-check": {
       "def": "34383838663437303430313562363461",
-      "input": "f8d45de4682aab55"
+      "input": "k4-9889d8c303e352e0"
     },
     "archive.create 1": {
-      "def": "64376435373761636266363461353834",
-      "input": "adcc4a297686a2d2"
+      "def": "32366666316366653332383231303038",
+      "input": "k4-4215b86fa31d5834"
     },
     "archive.extract 1": {
-      "def": "61343263643336343561343261653635",
-      "input": "58eac1264eedaf52"
+      "def": "62626237643766346337313863666533",
+      "input": "k4-e3710d7621374a43"
     },
     "bash 1": {
-      "def": "34353164366137353338663930383337",
-      "input": "ed58649accd2e1cb"
+      "def": "36373964316434643530346139613139",
+      "input": "k4-71067143c811fb62"
     },
     "devenv.runner 1": {
       "def": "65306438666361333866383463373835",
-      "input": "48788b5ee0ad6bff"
+      "input": "k4-895a97fdcb6abc2d"
     },
     "exec 1": {
-      "def": "34353164366137353338663930383337",
-      "input": "4a216ee6f9c26c42"
+      "def": "36373964316434643530346139613139",
+      "input": "k4-54d771bdfb621994"
     },
     "exec: all reference": {
-      "def": "383439356433643536633736333535620072756e74696d655f726561642f31",
-      "input": "9c2e7d5ca6787de0"
+      "def": "37643039323536353339326138376162",
+      "input": "k4-005e1cd099dd1c06"
     },
     "exec: dep": {
-      "def": "33383633646235616638643332323431",
-      "input": "1ad767b04dd1005e"
+      "def": "61653532616661373336616133396630",
+      "input": "k4-58f0894d6389492a"
     },
     "exec: deps in groups": {
-      "def": "38353832663235643663326230333339",
-      "input": "77f28bcfa720ba28"
+      "def": "62663562643065643137633564373464",
+      "input": "k4-3eb5b079205be4a1"
     },
     "exec: endpoint reference": {
-      "def": "61353865333133316334656238383866",
-      "input": "eb0eac5d066d69b0"
+      "def": "36316436333937386138346166386438",
+      "input": "k4-383201bee8e8159c"
     },
     "exec: filtered": {
-      "def": "33383633646235616638643332323431",
-      "input": "2dc52e285831d66d"
+      "def": "61653532616661373336616133396630",
+      "input": "k4-cfddcadd24a31f03"
     },
     "exec: group selected": {
-      "def": "33383633646235616638643332323431",
-      "input": "1ad767b04dd1005e"
+      "def": "61653532616661373336616133396630",
+      "input": "k4-58f0894d6389492a"
     },
     "exec: hash dep": {
-      "def": "61386434333239336235353634613037",
-      "input": "9c68b9eeca17dfcd"
+      "def": "39643039353037326133613161323565",
+      "input": "k4-443ac3bb4a69bfa0"
     },
     "exec: read reference": {
-      "def": "38383730663065613366383332306462",
-      "input": "aed2e20e712f08fb"
+      "def": "38336531346461633637383732656630",
+      "input": "k4-b618559ad5e74658"
     },
     "exec: read-only": {
-      "def": "38356531393838396432343538353064",
-      "input": "8211d4c67eb3e5ec"
+      "def": "31313034353161396635633437623531",
+      "input": "k4-a0c783e9843bd084"
     },
     "exec: resource reference": {
-      "def": "38386363643462363663386432333338",
-      "input": "55cccf52306fe7f8"
+      "def": "66383066383562653133613035353739",
+      "input": "k4-db39c57bebfe976c"
     },
     "exec: runner_devenv_session": {
-      "def": "61386434333239336235353634613037",
-      "input": "8bc49d29cc728e06"
+      "def": "39643039353037326133613161323565",
+      "input": "k4-e34ea9c2d9e3e97b"
     },
     "exec: runner_devenv_wrap": {
-      "def": "61386434333239336235353634613037",
-      "input": "f464ed721710a923"
+      "def": "39643039353037326133613161323565",
+      "input": "k4-ec58356fe090ef3c"
     },
     "exec: runner_oci": {
-      "def": "61386434333239336235353634613037",
-      "input": "bf8a5474e516ac9e"
+      "def": "39643039353037326133613161323565",
+      "input": "k4-039f6c6209883a30"
     },
     "exec: runtime dep": {
-      "def": "6530323432363138653833323234",
-      "input": "d33418b04db4769"
+      "def": "32653162326364393163313463633864",
+      "input": "k4-3042c99063c4767d"
     },
     "exec: runtime_read reference": {
-      "def": "373432333139326232323066306562650072756e74696d655f726561642f31",
-      "input": "64aea542131d7e7e"
+      "def": "333932376339353165363163666466",
+      "input": "k4-dfd201345db1bc58"
     },
     "exec: src reference": {
-      "def": "33343862366661616134666432353462",
-      "input": "249174b2cc1be3a1"
+      "def": "63643136343038613762646264386337",
+      "input": "k4-48e1ba6c1db2bb35"
     },
     "exec: tool": {
-      "def": "35643061373834636365613564353830",
-      "input": "b5c29fa66f3be237"
+      "def": "316535306134343664646363666339",
+      "input": "k4-6325a7fb4029bd2a"
     },
     "exec: tool in a group": {
-      "def": "34373466636332386333343231316566",
-      "input": "fa8d80eede5e2ecf"
+      "def": "64646663326433383334336165313638",
+      "input": "k4-6754f896fbf5bc29"
     },
     "exec: whole group": {
-      "def": "33383633646235616638643332323431",
-      "input": "dde6f90f81d9e8d"
+      "def": "61653532616661373336616133396630",
+      "input": "k4-85582ff1729e2e44"
     },
     "fixture: all reference": {
-      "def": "666978747572650072756e74696d655f726561642f31",
-      "input": "75e5a082268c4e9a"
+      "def": "66697874757265",
+      "input": "k4-522d67d32540f474"
     },
     "fixture: dep": {
       "def": "66697874757265",
-      "input": "a1b7e870596215bb"
+      "input": "k4-4a6d1b7acacbd0e2"
     },
     "fixture: endpoint reference": {
       "def": "66697874757265",
-      "input": "9a03043f9c3c5d81"
+      "input": "k4-46d7624cfff63661"
     },
     "fixture: filtered": {
       "def": "66697874757265",
-      "input": "7b3b3a6ab2d58bb3"
+      "input": "k4-7973b9c86d45d16d"
     },
     "fixture: group selected": {
       "def": "66697874757265",
-      "input": "a1b7e870596215bb"
+      "input": "k4-4a6d1b7acacbd0e2"
     },
     "fixture: hash only": {
       "def": "66697874757265",
-      "input": "79f564157f2de650"
+      "input": "k4-637772f21a60c8ee"
     },
     "fixture: link": {
       "def": "66697874757265",
-      "input": "d3c1c0599507b702"
+      "input": "k4-51e34573111cf473"
     },
     "fixture: no input": {
       "def": "66697874757265",
-      "input": "9a03043f9c3c5d81"
+      "input": "k4-9837ce116aedb5d2"
     },
     "fixture: own annotation": {
       "def": "66697874757265",
-      "input": "c5b78ec026ee7d54"
-    },
-    "fixture: per file": {
-      "def": "66697874757265",
-      "input": "47abe2a5e0d5ce92"
+      "input": "k4-1bffd176ae491db7"
     },
     "fixture: read reference": {
       "def": "66697874757265",
-      "input": "18703c9fcd4fbc60"
+      "input": "k4-f601cf300fcc0fc0"
     },
     "fixture: read-only": {
       "def": "66697874757265",
-      "input": "a01d4c00be2778b"
+      "input": "k4-6c1376c720808b88"
     },
     "fixture: resource reference": {
       "def": "66697874757265",
-      "input": "9a03043f9c3c5d81"
+      "input": "k4-0d1ecf30720cdd9b"
     },
     "fixture: runner_devenv_session": {
       "def": "66697874757265",
-      "input": "41f73a3ae9ba2dce"
+      "input": "k4-5b34f05dce658abb"
     },
     "fixture: runner_devenv_wrap": {
       "def": "66697874757265",
-      "input": "1100122a3b9a4b49"
+      "input": "k4-be7813ce69a1961d"
     },
     "fixture: runner_oci": {
       "def": "66697874757265",
-      "input": "4193bdfd43b1586c"
+      "input": "k4-fe7d187d8463dac2"
     },
     "fixture: runtime_read reference": {
-      "def": "666978747572650072756e74696d655f726561642f31",
-      "input": "9f584474a55ead7e"
+      "def": "66697874757265",
+      "input": "k4-4559b1a56e1ea36b"
     },
     "fixture: source map": {
       "def": "66697874757265",
-      "input": "c068c1b6a394c23b"
+      "input": "k4-498ff230651a1f24"
     },
     "fixture: src reference": {
       "def": "66697874757265",
-      "input": "10d76fcc5e6db145"
+      "input": "k4-cc15edad69d60956"
     },
     "fixture: tool": {
       "def": "66697874757265",
-      "input": "79f6a8bc7e3ec29d"
+      "input": "k4-9625f3b6eac89886"
     },
     "fixture: two under one id": {
       "def": "66697874757265",
-      "input": "ab1f487461135551"
+      "input": "k4-384e45b2faddc367"
     },
     "fixture: two under two ids": {
       "def": "66697874757265",
-      "input": "57254bc583329efe"
+      "input": "k4-6aa0566d9230914c"
     },
     "fixture: unhashed": {
       "def": "66697874757265",
-      "input": "9a03043f9c3c5d81"
+      "input": "k4-9837ce116aedb5d2"
     },
     "fixture: unpack root": {
       "def": "66697874757265",
-      "input": "da593356f703ec9d"
+      "input": "k4-6b0f4678b6f02bb2"
     },
     "fixture: whole group": {
       "def": "66697874757265",
-      "input": "ab1f487461135551"
+      "input": "k4-384e45b2faddc367"
     },
     "fs 1": {
       "def": "37376263663935396535356535326333",
-      "input": "71bf2493b379f53c"
+      "input": "k4-d71cf1ecd43b2ad7"
     },
     "fs 2": {
-      "def": "61323330333537396637646562346433",
-      "input": "a0126c3b23b8859f"
+      "def": "38643364623734383565623336633231",
+      "input": "k4-4741103e802ef9ca"
     },
     "gh.asset_url 1": {
-      "def": "33396162353566393430653130663935",
-      "input": "b47ffe08c4390b29"
+      "def": "66623830643238656561353533326438",
+      "input": "k4-f3164a452b80391a"
     },
     "go.compile 1": {
       "def": "34646439653335383330663561363130",
-      "input": "33e50f8dda0a77ba"
+      "input": "k4-b42efe1f19230450"
     },
     "go.compile 2": {
-      "def": "666164346633376637393064306335620072756e74696d655f726561642f31",
-      "input": "3f0d4d14656719ad"
+      "def": "66616434663337663739306430633562",
+      "input": "k4-e2968ef3a2226ba9"
     },
     "go.download 1": {
       "def": "37643436346162303365393736376532",
-      "input": "9ff2b0f8f1020cb8"
+      "input": "k4-93e477929f5350d9"
     },
     "go.download 2": {
-      "def": "376263346661613766306666353162380072756e74696d655f726561642f31",
-      "input": "e2c2167f4692f04"
+      "def": "37626334666161376630666635316238",
+      "input": "k4-0cabc3d759249b86"
     },
     "go.format 1": {
       "def": "36663834306462613363383936306132",
-      "input": "e7c632fe91693ccf"
+      "input": "k4-279026a34427023f"
     },
     "go.format_check 1": {
       "def": "62383236363130616265393930346330",
-      "input": "380037c39d107b3d"
+      "input": "k4-d25319d247d09858"
     },
     "go.golist 1": {
       "def": "31323238386666616432396666363334",
-      "input": "2c4d5e8d379a1df7"
+      "input": "k4-004e029be4333641"
     },
     "go.golist 2": {
-      "def": "346437613436623731356361363736330072756e74696d655f726561642f31",
-      "input": "f65c2f2f30dfe361"
+      "def": "34643761343662373135636136373633",
+      "input": "k4-c4b6766c3a885733"
     },
     "go.golist: runner_devenv_session": {
       "def": "31323238386666616432396666363334",
-      "input": "33f336f9cdad15f5"
+      "input": "k4-60cc9611dc7e1b2e"
     },
     "go.golist: runner_devenv_wrap": {
       "def": "31323238386666616432396666363334",
-      "input": "8e65a8979fbdbb65"
+      "input": "k4-3f9380aa1ae2b941"
     },
     "go.golist: runner_oci": {
       "def": "31323238386666616432396666363334",
-      "input": "b5a26738ba6054e0"
+      "input": "k4-47c4d5fb7e2a9dcf"
     },
     "go.host_toolchain 1": {
       "def": "663938666230303563643365633564",
-      "input": "fc5f7b35c81b8613"
+      "input": "k4-7c24df6b34ec32a6"
     },
     "go.link 1": {
       "def": "34633731653238356366373033643264",
-      "input": "61a6f1a258422f65"
+      "input": "k4-ff51c079528e8a06"
     },
     "go.link 2": {
-      "def": "636334333065383336373235303833630072756e74696d655f726561642f31",
-      "input": "fc451f0e691fef5b"
+      "def": "63633433306538333637323530383363",
+      "input": "k4-ce2e263d43846465"
     },
     "go.link: all reference": {
-      "def": "656133316161653731666330303163650072756e74696d655f726561642f31",
-      "input": "db3be65b163eed9d"
+      "def": "36373333633962353330386466643539",
+      "input": "k4-adc4f2161811bd63"
     },
     "go.link: read reference": {
-      "def": "35663066313030663134653139373230",
-      "input": "370193b59bc5de64"
+      "def": "39613864626532333835383939303566",
+      "input": "k4-7fadfc5226661b67"
     },
     "go.link: resource reference": {
-      "def": "66636130633036303238656237323436",
-      "input": "7cca2d9e7d94756d"
+      "def": "37633035363063636138636338336337",
+      "input": "k4-a61c0518e0059815"
     },
     "go.link: runtime_read reference": {
-      "def": "376430386535343033343135386630370072756e74696d655f726561642f31",
-      "input": "b4e3da4b953ff0ab"
+      "def": "63333561396263303831326633313132",
+      "input": "k4-02949ece53faaca0"
     },
     "go.link: src reference": {
-      "def": "626261363664663161303530316538",
-      "input": "80429d1a74906399"
+      "def": "35643462646337663739646633633966",
+      "input": "k4-7c3817c111097870"
     },
     "go.lint 1": {
       "def": "35396634653931383831313638396436",
-      "input": "a7fe988ce0d8a50d"
+      "input": "k4-24d0e04c722e952e"
     },
     "go.lint 2": {
-      "def": "3534623538323362363964373966380072756e74696d655f726561642f31",
-      "input": "3bdfd5d05b03b8a7"
+      "def": "353462353832336236396437396638",
+      "input": "k4-5008f7edbf960065"
     },
     "go.lint_facts 1": {
       "def": "34666334316161336136373036323861",
-      "input": "2174fedfa8415afc"
+      "input": "k4-df28b6a7e57c4e58"
     },
     "go.lint_fix 1": {
       "def": "38623161303734336139383862303261",
-      "input": "85b34da5ad14f019"
+      "input": "k4-e3cfa38e50f54e65"
     },
     "go.lint_gate 1": {
       "def": "38623161303734336139383862303261",
-      "input": "7fe11d2d4225ff09"
+      "input": "k4-6bd4d5145fb5ddef"
     },
     "go.lint_inspect 1": {
       "def": "65626162303362613835633764383561",
-      "input": "4bc0cfccd4f9894b"
+      "input": "k4-b089110f80297956"
     },
     "go.lint_std_facts 1": {
       "def": "34623664363730643363633464353366",
-      "input": "1d3521b97da7dcc1"
+      "input": "k4-e70dc39449df37a3"
     },
     "go.lint_std_facts 2": {
-      "def": "663534383535636539396431303366370072756e74696d655f726561642f31",
-      "input": "7bb3466f84bead88"
+      "def": "66353438353563653939643130336637",
+      "input": "k4-65aed662dbe37e2b"
     },
     "go.testmain 1": {
       "def": "31653236373431633437643036326134",
-      "input": "431a1d390457430b"
+      "input": "k4-1b8ca49b39636d3c"
     },
     "go.toolchain 1": {
       "def": "66313264663531393331623338303861",
-      "input": "82a4cfdc27a30486"
+      "input": "k4-d69b13e786e17fd7"
     },
     "go.toolchain_probe 1": {
       "def": "64623032333334653936643635373038",
-      "input": "cc9bee02f2571c93"
+      "input": "k4-cc9cf828ee6efd7e"
     },
     "group 1": {
-      "def": "31306564333765333664643632326436",
-      "input": "a7f4a06433d17bfb"
+      "def": "38376538623434386662643631306233",
+      "input": "k4-a79c406684976093"
     },
     "group 2": {
-      "def": "31623739326531373863636164383563",
-      "input": "a41f38f60b846714"
+      "def": "66653337326166326437346264353966",
+      "input": "k4-344d9f558255234f"
     },
     "hostbin 1": {
       "def": "34653565343062363762353839663139",
-      "input": "77db35ad86fad6d4"
+      "input": "k4-4b5921a36a011863"
     },
     "http_fetch 1": {
-      "def": "35323237633765613436623736373265",
-      "input": "579a27cacc9ef1d1"
+      "def": "61623539623936396161613366323362",
+      "input": "k4-41d4ee86f7e96d8b"
     },
     "nix 1": {
       "def": "39636362633531393939333032653630",
-      "input": "47ceee85a72a7528"
+      "input": "k4-2814f1debd6508af"
     },
     "oci.docker_build 1": {
       "def": "61626430303935383566616361306364",
-      "input": "cd34ab34b493d2a9"
+      "input": "k4-869f0dc357b91aa5"
     },
     "oci.exists 1": {
-      "def": "32653335343465363565626262653864",
-      "input": "7efa7fbdfde3b5cc"
+      "def": "32373132333438666538366634303965",
+      "input": "k4-87f6f3436308491f"
     },
     "oci.image 1": {
       "def": "66333832376265393639656437646536",
-      "input": "1d0bdc5054d54765"
+      "input": "k4-83f96f063aca43e0"
     },
     "oci.index 1": {
       "def": "34356334376662396239383039386339",
-      "input": "57998e9a584977e5"
+      "input": "k4-6d32069252e0aaf7"
     },
     "oci.layer 1": {
       "def": "35363531633261336238393265303166",
-      "input": "99dd8596af00bed7"
+      "input": "k4-2e2611025373919b"
     },
     "oci.layer 2": {
       "def": "64623966633561393232346532623730",
-      "input": "41f3f413b2c541b2"
+      "input": "k4-aa0a14d560d0cb2b"
     },
     "oci.load 1": {
       "def": "35383765633933643266313735623161",
-      "input": "13495e7e4e6c92db"
+      "input": "k4-07749b6c9a8b241f"
     },
     "oci.pull 1": {
-      "def": "33343866333064623963323833633134",
-      "input": "eaf9acc90b8a2c9d"
+      "def": "37636133303132316636613939323761",
+      "input": "k4-c2776dd7fa1da89b"
     },
     "oci.push 1": {
-      "def": "63383535353431396165383235323665",
-      "input": "b2f6e174ab4e7764"
+      "def": "36623433313338613834616339383430",
+      "input": "k4-e6e9e4ee180b105c"
     },
     "oci.runner 1": {
       "def": "61383533333266326266313465616365",
-      "input": "6b84ba7fa2fa5bb1"
+      "input": "k4-6c2aa9e45ce97beb"
     },
     "oci.tag 1": {
-      "def": "39653036386536313739626431633063",
-      "input": "2fe15698e8a03108"
+      "def": "666465616662376539633263656232",
+      "input": "k4-20ac5e97561ec754"
     },
     "relocate 1": {
-      "def": "66303336653965353064643961303630",
-      "input": "326164fbf3d89796"
+      "def": "61666439326331326663343866653762",
+      "input": "k4-e4ab689d1e4bd0f3"
     },
     "scratch 1": {
-      "def": "32613336303264633463373136613537",
-      "input": "f153ac91e57a6763"
+      "def": "34616339643234323830336461616531",
+      "input": "k4-7d263788fee685f6"
     },
     "template 1": {
-      "def": "32393538323763326131303135326435",
-      "input": "946e73ddb3b6d876"
+      "def": "61393133626362316431346530323664",
+      "input": "k4-5948546e728e70bf"
     },
     "textfile 1": {
-      "def": "36386438363564333661373538616336",
-      "input": "5f44d9bf57218869"
+      "def": "32353136393638626436663634376263",
+      "input": "k4-3c1cb69f80018999"
     }
   }
 }

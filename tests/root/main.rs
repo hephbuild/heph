@@ -22,6 +22,7 @@
 //! `test_layout::every_test_file_is_compiled` holds that list, and fails when
 //! a file under an aggregated directory is not declared by its `main.rs`.
 
+mod author_types_gate;
 mod build_fmt_cli;
 mod c_layer_gate;
 mod cache_tier_gate;
@@ -36,6 +37,7 @@ mod coreutils_cli;
 mod darwin_linker;
 mod descriptors_gate;
 mod dev_debuginfo;
+mod docs_example;
 mod endpoint_cli;
 mod execrunner_gate;
 mod family_cli;
@@ -50,17 +52,20 @@ mod json_cli;
 mod json_out_cli;
 mod json_print_gate;
 mod license_notice;
+mod limited_plugin_cli;
 mod lint_gate;
 mod load_stable_gate;
 mod log_cmd;
 mod lsp_lifecycle;
 mod missing_target_cli;
 mod number_free_core_gate;
+mod old_plugins_cli;
 mod origin_id_gate;
 mod pattern_table;
 mod patterns;
 mod plugin_agnostic_gate;
 mod plugin_host_gate;
+mod plugin_layout_gate;
 mod plugin_library_gate;
 mod plugin_log_table_gate;
 mod pluginmanifest_contract;

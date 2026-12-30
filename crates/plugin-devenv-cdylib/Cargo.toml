@@ -11,7 +11,11 @@ workspace = true
 
 [dependencies]
 hplugin-devenv = { package = "plugin-devenv", path = "../plugin-devenv" }
-plugin-sdk = { path = "../plugin-sdk", features = ["stabby"] }
-stabby = "72.1.16"
+hplugin = { package = "plugin", path = "../plugin", features = ["in-tree"] }
+plugin-sdk = { path = "../plugin-sdk" }
 anyhow = "1.0.104"
-tracing = "0.1"
+
+[dev-dependencies]
+plugin-testkit = { path = "../plugin-testkit" }
+tempfile = "3"
+tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread"] }

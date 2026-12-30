@@ -1150,6 +1150,78 @@ async fn a_changed_output_leaves_dependents_cached() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The text that `addr` makes, on a request of its own.
+async fn text(engine: &Arc<Engine>, addr: &str) -> anyhow::Result<String> {
+    let rs = engine.new_state();
+    let text = {
+        let addr = parse_addr(addr)?;
+        let opts = ResultOptions::default();
+        let run = Arc::clone(engine).result_addr(rs.clone(), &addr, OutputMatcher::All, &opts);
+        let built = tokio::time::timeout(std::time::Duration::from_secs(60), run).await??;
+        htestkit::artifact_string(&built)
+    };
+    drain(rs).await;
+    Ok(text)
+}
+
+/// A run sees its package, in `$PWD`, and its `hashin` does not hold it: two
+/// targets that differ in nothing else have one `hashin` and other outputs. A
+/// consumer switched from one to the other is built again. A new name in the
+/// same package, which no run of `bash` sees, leaves it cached.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dep_of_another_package_is_another_dep() -> anyhow::Result<()> {
+    for (file, [(package, out), (other, other_out)]) in [
+        ("shared/x", [("a", "../shared/x"), ("b", "../shared/x")]),
+        ("a/b/x", [("a", "b/x"), ("a/b", "x")]),
+    ] {
+        let root = hcore::fsutil::tempdir()?;
+        let knobs = knobs(root.path());
+        let write = |package: &str, build: String| -> anyhow::Result<()> {
+            let dir = root.path().join(package);
+            std::fs::create_dir_all(&dir)?;
+            Ok(std::fs::write(dir.join("BUILD"), build)?)
+        };
+        let producer = |name: &str, out: &str| {
+            format!(
+                "target(name = \"{name}\", driver = \"bash\", out = \"{out}\",\n\
+                 cache = {{\"key_on\": \"inputs\"}},\n\
+                 run = \"echo ${{PWD##*/}} > $WORKSPACE_ROOT/{file}\")\n"
+            )
+        };
+        write(package, producer("gen", out) + &producer("renamed", out))?;
+        write(other, producer("gen", other_out))?;
+
+        let mut seen = Vec::new();
+        for (package, name) in [(package, "gen"), (package, "renamed"), (other, "gen")] {
+            let dep = format!("//{package}:{name}");
+            write(
+                "c",
+                format!(
+                    "target(name = \"c\", driver = \"bash\", deps = {{\"in\": [\"{dep}\"]}},\n\
+                     out = \"o\", run = \"read -r x < $SRC_IN; echo $x > $OUT\")\n"
+                ),
+            )?;
+            let engine = engine(root.path(), &knobs, None)?;
+            let (dep_key, _) = key(&engine, &dep).await?;
+            let (own_key, _) = key(&engine, "//c:c").await?;
+            seen.push((dep_key, own_key, text(&engine, "//c:c").await?));
+        }
+        let [first, renamed, moved] = seen.as_slice() else {
+            anyhow::bail!("three deps");
+        };
+        assert_eq!(first, renamed, "the same package");
+        assert_eq!(first.0, moved.0, "or this shows nothing: one hashin");
+        let ends = |package: &str| format!("{}\n", package.rsplit('/').next().unwrap_or(package));
+        assert_eq!(
+            (&first.2, &moved.2),
+            (&ends(package), &ends(other)),
+            "what the consumer made of each"
+        );
+        assert_ne!(first.1, moved.1, "the consumer's key");
+    }
+    Ok(())
+}
+
 /// Drives `run` until `hp`, which it needs, has started, then `during` while
 /// `hp` waits. `store` is where `hp` looks for `slow` and says it started.
 async fn while_hp_runs<T>(
@@ -1872,22 +1944,39 @@ target(name = "push", driver = "oci.push", image = ":img", ref = "reg.invalid/a:
         ("linux", _) => linux_arm64,
         _ => darwin_arm64,
     };
-    let of_ins = by_platform("e72313fbbff9d398", "e1b6b2bdf1997687", "f60df54b4a21d01c");
-    let of_both = by_platform("354e432842e9a22a", "54774790758ebebc", "c9815393dd6f2fb4");
-    for (name, def, hashin) in [
-        ("out", "2cbcb92f05eb5499", "3ed2060cd5094647"),
-        ("ins", "728fc4b2014442cf", "ff4ab610dd187ebd"),
-        ("of_out", "500d0b58b11ad9d7", "b30b97b6ee59ef4a"),
-        ("of_ins", "500d0b58b11ad9d7", of_ins),
-        ("of_both", "52024c65ecafb0c", of_both),
-        ("push", "619087a14905b380", "220ad10776e14d6f"),
-    ] {
+    // The two for Linux were computed outside of heph, from the table in
+    // `docs/CACHE_KEYS.md`; the same way gives the ones for macOS.
+    let of_ins = by_platform(
+        "k4-e5c7515b508fca41",
+        "k4-a518483fb92806dc",
+        "k4-2db7c2184803e13f",
+    );
+    let of_both = by_platform(
+        "k4-0acda3c828c732dd",
+        "k4-f60678dce424b5a3",
+        "k4-f5eb73ead455df7f",
+    );
+    let recorded = [
+        ("out", "6b571a8b2655efa5", "k4-d28de24fd7e6c72b"),
+        ("ins", "d695b1d4bd8c08d1", "k4-642f3c05a13172eb"),
+        ("of_out", "de34c6dc26ccaeab", "k4-b05c7232e32499af"),
+        ("of_ins", "de34c6dc26ccaeab", of_ins),
+        ("of_both", "f6ded35083ef520b", of_both),
+        ("push", "ff1aa7da4ae41f34", "k4-b33f5024a9ab66ed"),
+    ];
+    let mut now = Vec::new();
+    for (name, _, _) in recorded {
         let addr = parse_addr(&format!("//pkg:{name}"))?;
         let rs = ws.engine.new_state();
-        let now = Arc::clone(&ws.engine).get_def(rs, &addr).await?;
-        let now = String::from_utf8(now.target_def.hash.clone())?;
+        let def = Arc::clone(&ws.engine).get_def(rs, &addr).await?;
+        let def = String::from_utf8(def.target_def.hash.clone())?;
         let (key, _) = key(&ws.engine, &addr.format()).await?;
-        assert_eq!((now.as_str(), key.as_str()), (def, hashin), "{name}");
+        now.push((name, def, key));
     }
+    let now: Vec<_> = now
+        .iter()
+        .map(|(name, def, key)| (*name, def.as_str(), key.as_str()))
+        .collect();
+    assert_eq!(now, recorded);
     Ok(())
 }

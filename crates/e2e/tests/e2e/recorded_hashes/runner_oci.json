@@ -2,10 +2,6 @@
   "config": {
     "docker": "<bin>/docker",
     "image": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-    "mounts": [
-      "<root>",
-      "<home>"
-    ],
     "run_args": [
       "--network=none"
     ]

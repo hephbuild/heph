@@ -1,41 +1,38 @@
-//! The k8s plugin as a loadable cdylib behind the stable ABI.
+//! The k8s plugin as a loadable library.
 //!
-//! Exports a single stabby `create` entry that hands back the plugin's
-//! credential presenter (`k8s.kubernetes`, the client-go `ExecCredential` a
-//! kubeconfig `user.exec` reads) as an ABI-stable handle, and its BUILD
-//! function (`heph.k8s.exec_credential`). No provider, no driver, no hook. The
-//! host registers the presenter exactly as a builtin's, under the same
-//! declaration and render checks.
+//! It has a credential presenter (`k8s.kubernetes`, the client-go
+//! `ExecCredential` a kubeconfig `user.exec` reads) and a BUILD function
+//! (`heph.k8s.exec_credential`). No provider, no driver, no hook. The host
+//! registers them exactly as a builtin's, under the same declaration and
+//! render checks.
 //!
-//! The presenter and the function are pure: they read nothing from
-//! [`CreateConfig`] but the plugin's name, spawn nothing and read no
+//! The presenter and the function are pure: they read nothing of the
+//! configuration but the plugin's name, spawn nothing and read no
 //! environment.
 
-use plugin_sdk::stabby::abi::{DynFunctionRegistry, PluginComponents};
-use plugin_sdk::stabby::{CreateConfig, create_entry, make_plugin_functions, named_presenters};
+use plugin_sdk::{CreateCx, Plugin, PluginDef};
 
-/// Stable ABI create entry. `#[stabby::export]` emits the type-report symbols the
-/// host's `get_stabbied` checks for ABI compatibility. The plugin's function
-/// calls no other plugin's, so the engine's function registry goes unused.
-#[stabby::export]
-pub extern "C" fn heph_plugin_create(
-    cfg: stabby::vec::Vec<u8>,
-    _functions: DynFunctionRegistry,
-) -> PluginComponents {
-    create_entry(&cfg, build)
+plugin_sdk::export!(PluginDef::new(build));
+
+/// All that the plugin has, under the name it is configured as.
+fn build(cx: CreateCx) -> anyhow::Result<Plugin> {
+    let functions = hplugin_k8s::functions::functions(&cx.name).into_iter();
+    let plugin = functions.fold(Plugin::new(), Plugin::function);
+    let presenters = hplugin_k8s::presenters().into_iter();
+    Ok(presenters.fold(plugin, Plugin::presenter))
 }
 
-// The log sink carries the presenter's diagnostics; the rest of the host
-// entries cost nothing to a plugin that uses none of them.
-plugin_sdk::export_host_entries!();
+#[cfg(test)]
+mod tests {
+    #[tokio::test]
+    async fn its_release_manifest_is_true() {
+        plugin_testkit::release_manifest::<super::HephPlugin>(env!("CARGO_MANIFEST_DIR"), &[])
+            .expect("true");
+    }
 
-fn build(cfg: CreateConfig) -> anyhow::Result<PluginComponents> {
-    let (functions, function_handle) =
-        make_plugin_functions(&cfg.name, hplugin_k8s::functions::functions(&cfg.name))?;
-    Ok(PluginComponents {
-        presenters: named_presenters(hplugin_k8s::presenters()),
-        functions,
-        function_handle: function_handle.into(),
-        ..PluginComponents::empty()
-    })
+    #[tokio::test]
+    async fn the_new_interface_has_every_component() {
+        let names = plugin_testkit::names("k8s", super::build).expect("load");
+        assert_eq!(names, ["function exec_credential", "presenter kubernetes"]);
+    }
 }

@@ -11,7 +11,7 @@ const SUM: &str = "sha256:000000000000000000000000000000000000000000000000000000
 fn files() -> PluginFiles {
     let m = json!({
         "manifest": 1, "name": "p", "version": "1.0.0",
-        "host": {"name": "core.native", "requires": "0.25.0"},
+        "host": {"name": "core.native", "requires": {"protocol": [1, 1]}},
         "entries": {"drivers": "tool"},
         "assets": {
             "tool": [{"url": "tool", "checksum": SUM}],
@@ -44,7 +44,7 @@ fn local_paths_are_path_manifests_and_their_local_assets() {
     let files = files();
     let m = json!({
         "manifest": 1, "name": "l", "version": "1.0.0",
-        "host": {"name": "core.native", "requires": "0.25.0"},
+        "host": {"name": "core.native", "requires": {"protocol": [1, 1]}},
         "entries": {"drivers": "tool"},
         "assets": {
             "tool": [

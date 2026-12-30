@@ -3,10 +3,9 @@
 
 The `install-<name>-plugin` devenv scripts build a cdylib from *this tree* and
 write a manifest whose artifact is a sibling file on disk. That is the right
-thing while developing a plugin, and the wrong thing for an installed `heph`:
-the host and the cdylib are linked at load time through stabby, so a plugin
-built from a different commit fails the ABI check with a wall of type-report
-text and no hint about the cause.
+thing while developing a plugin, and the wrong thing for an installed `heph`,
+which does without whatever of this tree it does not know yet, or refuses the
+plugin if that is a must (docs/PLUGIN_PROTOCOL.md).
 
 This script takes the other route — it installs the manifests published
 *alongside the binary that is running*, so host and plugins always come from one
@@ -77,9 +76,9 @@ def check_version(version: str, binary: str) -> None:
     """Reject a version that no release can exist for.
 
     A source build reports `v0.0.0-dev`. Installing release plugins for it would
-    404 here, and — worse — installing plugins from some *other* release would
-    load a mismatched ABI. Either way the answer is to build the plugins from
-    the same tree instead.
+    404 here, and the plugins of some *other* release may need what this build
+    does not have. Either way the answer is to build the plugins from the same
+    tree instead.
     """
     if version.startswith("v0.0.0"):
         die(
@@ -158,6 +157,15 @@ def local_downloads(
         doc = json.loads(manifest)
     except json.JSONDecodeError as e:
         die(f"{manifest_name}: not JSON: {e}")
+    # Both forms that heph refuses as that: `artifacts` in place of a format
+    # version, and a version string where a library now says what it requires.
+    if ("artifacts" in doc and "manifest" not in doc) or isinstance(
+        doc.get("host", {}).get("requires"), str
+    ):
+        die(
+            f"{manifest_name} was built before heph's plugin protocol, and heph refuses it now: "
+            "upgrade heph, or give a newer release with --version"
+        )
     if doc.get("manifest") != 1:
         die(
             f"{manifest_name}: `manifest: {doc.get('manifest')}` is not one this script knows",

@@ -1,6 +1,7 @@
 //! D8: the typed record of what one hashed input contributes to its
 //! consumer's key, the one source for the `HEPH_DEBUG_HASH` trace, the
-//! stale-rebuild report and `heph inspect hashin --inputs`.
+//! stale-rebuild report and `heph inspect hashin --inputs`, and
+//! [`KeyReport`], which adds what a key holds of the target itself.
 //!
 //! A record is built from [`keyed_entries`], the very selection the key's
 //! bytes are written from, so it cannot say a different thing than the key
@@ -8,25 +9,176 @@
 //! the key itself never allocates one.
 
 use crate::engine::Engine;
-use crate::engine::driver::targetdef::{DependentsKey, Input, InputMode, wants_source_map};
+use crate::engine::driver::targetdef::{DependentsKey, Input, InputMode};
 use crate::engine::expand::Via;
-use crate::engine::meta::{keyed_entries, selects};
+use crate::engine::meta::{
+    InputParts, KeyParts, PathPart, ReferencePart, input_parts, keyed_entries, selects,
+};
 use crate::engine::request_state::RequestState;
 use hmodel::htaddr::Addr;
+use hplugin::driver::input_facts::{Role, Staging};
 use hplugin::eresult::{ArtifactMeta, MetaKind};
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-/// The key format `hashin` writes today (K6).
-pub const KEY_FORMAT_NAME: &str = "k3";
+/// The key format `hashin` writes today: the tag its bytes begin with,
+/// and what its text begins with, so that no store ever finds a result of
+/// another format. Bumped when what a key means changes; a name that a release
+/// wrote is never used again.
+pub const KEY_FORMAT_NAME: &str = "k4";
 
-/// `heph inspect hashin --inputs`: a target's key and the record of each of
-/// its hashed inputs, in expansion order.
+/// What `selection` says where no group is selected.
+const ALL_GROUPS: &str = "all";
+
+/// `heph inspect hashin --inputs`: a target's key and all that it holds, so
+/// that two reports of different keys differ in more than the key.
 #[derive(Debug)]
 pub struct KeyReport {
     pub hashin: String,
+    /// The driver's name.
+    pub driver: String,
+    /// The def hash, in hex.
+    pub def_hash: String,
+    /// Sorted by kind, then text; each once.
+    pub references: Vec<KeyReference>,
+    /// Sorted by group.
+    pub outputs: Vec<KeyOutput>,
+    /// Sorted by kind, then path.
+    pub support_files: Vec<KeyPath>,
+    /// The record of each hashed input, in expansion order.
     pub inputs: Vec<KeyRecord>,
+}
+
+impl KeyReport {
+    pub(crate) fn of(hashin: String, parts: KeyParts<'_>, inputs: Vec<KeyRecord>) -> Self {
+        // Destructured, so that what is new in keys is shown here.
+        let KeyParts {
+            driver,
+            def_hash,
+            references,
+            outputs,
+            support_files,
+        } = parts;
+        let paths = |paths: Vec<PathPart<'_>>| paths.into_iter().map(KeyPath::of).collect();
+        Self {
+            hashin,
+            driver: driver.to_owned(),
+            def_hash: hex::encode(def_hash),
+            references: references.into_iter().map(KeyReference::of).collect(),
+            outputs: outputs
+                .into_iter()
+                .map(|(group, of)| KeyOutput {
+                    group: group.to_owned(),
+                    paths: paths(of),
+                })
+                .collect(),
+            support_files: paths(support_files),
+            inputs,
+        }
+    }
+}
+
+/// A kind of `${…}` that heph resolves in the target's options. The key says
+/// that one is there, not where or how often: the def hash does.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, output::Shape)]
+pub struct KeyReference {
+    pub kind: KeyReferenceKind,
+    /// The whole reference as written, for a `resource` or an `endpoint`.
+    /// Null for one that names a target: the key holds no address, and what
+    /// the target gives is among the inputs.
+    pub text: Option<String>,
+}
+
+impl KeyReference {
+    fn of(part: ReferencePart<'_>) -> Self {
+        let ReferencePart {
+            word: _,
+            text,
+            kind,
+        } = part;
+        Self {
+            kind,
+            text: (!text.is_empty()).then(|| text.to_owned()),
+        }
+    }
+}
+
+/// The word of a reference: additive only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, output::Shape)]
+#[serde(rename_all = "snake_case")]
+pub enum KeyReferenceKind {
+    Read,
+    RuntimeRead,
+    Src,
+    Resource,
+    Endpoint,
+}
+
+impl KeyReferenceKind {
+    /// The JSON spelling, for text output.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Read => "read",
+            Self::RuntimeRead => "runtime_read",
+            Self::Src => "src",
+            Self::Resource => "resource",
+            Self::Endpoint => "endpoint",
+        }
+    }
+}
+
+/// An output group that the target declares.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, output::Shape)]
+pub struct KeyOutput {
+    pub group: String,
+    /// Sorted by kind, then path.
+    pub paths: Vec<KeyPath>,
+}
+
+/// A path that the target declares, as an output or as a support file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, output::Shape)]
+pub struct KeyPath {
+    pub kind: KeyPathKind,
+    /// From the workspace's root.
+    pub path: String,
+    /// Whether heph collects it from the sandbox after the run.
+    pub collect: bool,
+}
+
+impl KeyPath {
+    fn of(part: PathPart<'_>) -> Self {
+        let PathPart {
+            kind,
+            path,
+            collect,
+        } = part;
+        Self {
+            kind,
+            path: path.to_owned(),
+            collect,
+        }
+    }
+}
+
+/// What a declared path is. In the order that keys sort them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, output::Shape)]
+#[serde(rename_all = "snake_case")]
+pub enum KeyPathKind {
+    File,
+    Dir,
+    Glob,
+}
+
+impl KeyPathKind {
+    /// The JSON spelling, for text output.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::File => "file",
+            Self::Dir => "dir",
+            Self::Glob => "glob",
+        }
+    }
 }
 
 /// What one hashed input contributes to its consumer's key.
@@ -47,8 +199,21 @@ pub struct KeyRecord {
     /// Where the run reads it: the driver's own id, whose text means nothing
     /// outside the driver. Inputs that share one are keyed in no order.
     pub origin_id: String,
-    /// The output group the reference selects, or `all`.
+    /// Whether its files are in the sandbox.
+    pub staged: bool,
+    /// How they get there. An input that says nothing is `copied`.
+    pub staging: KeyStaging,
+    /// The directory of the sandbox it is unpacked in, if the driver says one.
+    pub unpack_root: Option<String>,
+    /// What the input is to heph.
+    pub role: KeyRole,
+    /// The driver's own annotations, which mean nothing to heph.
+    pub annotations: BTreeMap<String, String>,
+    /// The output group the reference selects, or `all`. A group may have that
+    /// name too: `selected_group` tells the two apart.
     pub selection: String,
+    /// The output group the reference selects, or null for all of them.
+    pub selected_group: Option<String>,
     /// The reference's filters, sorted: bound into the key.
     pub filters: Vec<String>,
     /// Whether filters narrow what is staged while the key still reads the
@@ -64,6 +229,72 @@ pub struct KeyRecord {
     pub keyed: Vec<KeyedEntry>,
     /// Each output group of the dep the key does not read, sorted.
     pub skipped: Vec<SkippedGroup>,
+}
+
+/// How an input is staged, as its key record binds it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, output::Shape)]
+#[serde(rename_all = "snake_case")]
+pub enum KeyStaging {
+    Copied,
+    ReadOnly,
+    ReadOnlyPerFile,
+}
+
+impl KeyStaging {
+    fn of(staging: Staging) -> Self {
+        match staging {
+            Staging::Copied => Self::Copied,
+            Staging::ReadOnly => Self::ReadOnly,
+            Staging::ReadOnlyPerFile => Self::ReadOnlyPerFile,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Copied => "copied",
+            Self::ReadOnly => "read_only",
+            Self::ReadOnlyPerFile => "read_only_per_file",
+        }
+    }
+}
+
+/// An input's role, as its key record binds it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, output::Shape)]
+#[serde(rename_all = "snake_case")]
+pub enum KeyRole {
+    Dep,
+    Scratch,
+    Credential,
+    Runner,
+    RuntimeRead,
+    Src,
+    Driver,
+}
+
+impl KeyRole {
+    fn of(role: Role) -> Self {
+        match role {
+            Role::Dep => Self::Dep,
+            Role::Scratch => Self::Scratch,
+            Role::Credential => Self::Credential,
+            Role::Runner => Self::Runner,
+            Role::RuntimeRead => Self::RuntimeRead,
+            Role::Src => Self::Src,
+            Role::Driver => Self::Driver,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Dep => "dep",
+            Self::Scratch => "scratch",
+            Self::Credential => "credential",
+            Self::Runner => "runner",
+            Self::RuntimeRead => "runtime_read",
+            Self::Src => "src",
+            Self::Driver => "driver",
+        }
+    }
 }
 
 /// An input's mode, as its key record binds it.
@@ -212,10 +443,24 @@ impl KeyRecord {
         via: Option<KeyVia>,
     ) -> anyhow::Result<Self> {
         let r = &input.r#ref;
+        // Destructured, so that what is new in keys is shown here.
+        let InputParts {
+            origin_id,
+            producer,
+            source_map,
+            staged,
+            mode,
+            staging,
+            unpack_root,
+            role,
+            own,
+            group,
+            filters,
+        } = input_parts(input)?;
         let mut keyed: Vec<KeyedEntry> = keyed_entries(r, meta)?
             .filter_map(|m| {
                 let kind = KeyKind::of(m.kind)?;
-                let reason = match (kind, &r.output) {
+                let reason = match (kind, group) {
                     (KeyKind::Support, _) => KeyedReason::SupportAlwaysKeyed,
                     (KeyKind::Output, Some(_)) => KeyedReason::SelectedGroup,
                     (KeyKind::Output, None) => KeyedReason::AllGroups,
@@ -244,19 +489,27 @@ impl KeyRecord {
         skipped.sort_unstable();
         skipped.dedup();
 
-        let mut filters = r.filters.clone();
+        let mut filters = filters.to_vec();
         filters.sort_unstable();
         Ok(Self {
-            addr: r.r#ref.clone(),
-            mode: match input.mode {
+            addr: producer.clone(),
+            mode: match mode {
                 InputMode::Standard => KeyMode::Standard,
                 InputMode::Link => KeyMode::Link,
                 InputMode::Tool => KeyMode::Tool,
             },
             via,
-            origin_id: input.origin_id.clone(),
-            address_keyed: wants_source_map(&input.annotations),
-            selection: r.output.clone().unwrap_or_else(|| "all".to_owned()),
+            origin_id: origin_id.to_owned(),
+            address_keyed: source_map,
+            staged,
+            staging: KeyStaging::of(staging),
+            unpack_root: unpack_root.map(str::to_owned),
+            role: KeyRole::of(role),
+            annotations: own
+                .map(|(name, value)| (name.to_owned(), value.to_owned()))
+                .collect(),
+            selection: group.unwrap_or(ALL_GROUPS).to_owned(),
+            selected_group: group.map(str::to_owned),
             filters_ignored_by_content: !filters.is_empty(),
             filters,
             keyed_on: keyed_on.into(),
@@ -271,12 +524,40 @@ impl KeyRecord {
         })
     }
 
-    /// `id=<origin_id>`, then ` address_keyed` when the key holds the address:
-    /// how a text line says where the run reads the input.
+    /// `selection=<selection>`, as a text line has it. A group that is named as
+    /// the word for all of them is said to be one.
+    pub fn selection_text(&self) -> String {
+        match self.selected_group.as_deref() {
+            Some(ALL_GROUPS) => format!("selection={ALL_GROUPS} selected_group={ALL_GROUPS}"),
+            _ => format!("selection={}", self.selection),
+        }
+    }
+
+    /// `id=<origin_id>`, then ` address_keyed` when the key holds the address,
+    /// then what of the rest is not as in most inputs: how a text line says
+    /// where and how the run reads the input.
     pub fn place(&self) -> String {
         let mut place = format!("id={}", self.origin_id);
         if self.address_keyed {
             place.push_str(" address_keyed");
+        }
+        if !self.staged {
+            place.push_str(" not_staged");
+        }
+        if self.staging != KeyStaging::Copied {
+            place.push_str(" staging=");
+            place.push_str(self.staging.name());
+        }
+        if let Some(root) = &self.unpack_root {
+            place.push_str(" unpack_root=");
+            place.push_str(root);
+        }
+        if self.role != KeyRole::Dep {
+            place.push_str(" role=");
+            place.push_str(self.role.name());
+        }
+        if !self.annotations.is_empty() {
+            place.push_str(&format!(" annotations={:?}", self.annotations));
         }
         place
     }
@@ -292,12 +573,7 @@ impl std::fmt::Display for KeyRecord {
             KeyMode::Link => "link",
             KeyMode::Tool => "tool",
         };
-        write!(
-            f,
-            "{mode} {} selection={}",
-            self.addr.format(),
-            self.selection
-        )?;
+        write!(f, "{mode} {} {}", self.addr.format(), self.selection_text())?;
         if !self.filters.is_empty() {
             write!(f, " filters=[{}]", self.filters.join(","))?;
         }
@@ -374,8 +650,8 @@ pub(crate) fn changed_groups(was: &[ArtifactMeta], now: &[ArtifactMeta]) -> Vec<
 }
 
 impl Engine {
-    /// The key of `addr` and the record of each of its hashed inputs (D8),
-    /// for `heph inspect hashin --inputs`. Every read is memoized on `rs`,
+    /// The key of `addr` and all that it holds, the record of each hashed
+    /// input among it (D8), for `heph inspect hashin --inputs`. Every read is memoized on `rs`,
     /// so the records describe the very results the key was computed from.
     pub async fn key_report(
         self: Arc<Self>,
@@ -402,7 +678,7 @@ impl Engine {
             };
             inputs.push(KeyRecord::of(input, key.keyed_on, &key.entries, via)?);
         }
-        Ok(KeyReport { hashin, inputs })
+        Ok(KeyReport::of(hashin, KeyParts::of(&def), inputs))
     }
 
     /// E-T: when `input` was merged from the `transitive` of a member of a
@@ -479,6 +755,32 @@ mod tests {
         assert!(changed_groups(&was, &was).is_empty());
     }
 
+    /// No group selected, and a group named `all`, which `selection` alone
+    /// shows as one.
+    #[test]
+    fn a_group_named_all_is_told_from_all_groups() -> anyhow::Result<()> {
+        use crate::engine::driver::TargetAddr;
+        use hmodel::htpkg::PkgBuf;
+
+        for (addr, group, text) in [
+            ("//d:a", None, "selection=all"),
+            ("//d:a|all", Some("all"), "selection=all selected_group=all"),
+            ("//d:a|lib", Some("lib"), "selection=lib"),
+        ] {
+            let input = Input::standard(
+                TargetAddr::parse(addr, &PkgBuf::from(""))?,
+                InputMode::Standard,
+                "x|y".to_owned(),
+                Default::default(),
+            );
+            let record = KeyRecord::of(&input, DependentsKey::Hashout, &[], None)?;
+            assert_eq!(record.selection, group.unwrap_or("all"));
+            assert_eq!(record.selected_group.as_deref(), group);
+            assert_eq!(record.to_string(), format!("dep //d:a {text} id=x|y:"));
+        }
+        Ok(())
+    }
+
     /// A record says what of the input's place its key holds: always the id,
     /// and that the address is keyed only when it is.
     #[test]
@@ -492,6 +794,22 @@ mod tests {
             (
                 Some((SOURCE_MAP_ANNOTATION, "true")),
                 "dep //d:a selection=all id=x|y address_keyed:",
+            ),
+            (
+                Some(("read_only", "true")),
+                "dep //d:a selection=all id=x|y staging=read_only:",
+            ),
+            (
+                Some(("unpack_root", "r")),
+                "dep //d:a selection=all id=x|y unpack_root=r:",
+            ),
+            (
+                Some(("heph.deferred.src", "")),
+                "dep //d:a selection=all id=x|y role=src:",
+            ),
+            (
+                Some(("k", "v")),
+                "dep //d:a selection=all id=x|y annotations={\"k\": \"v\"}:",
             ),
         ] {
             let input = Input::standard(

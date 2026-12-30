@@ -29,7 +29,7 @@ use std::sync::Arc;
 /// string `"true"`. Set by producers for artifacts the consuming target only
 /// reads and never mutates (e.g. exec `tools`). Absent (the default) keeps the
 /// legacy copy-into-sandbox behavior.
-pub const READ_ONLY_ANNOTATION: &str = "read_only";
+pub use hplugin::driver::input_facts::READ_ONLY_ANNOTATION;
 
 /// Input annotation (value `"true"`) forcing per-file staging: the artifact is
 /// linked file-by-file (see `share_file`) and the list records every file,
@@ -43,7 +43,7 @@ pub const READ_ONLY_ANNOTATION: &str = "read_only";
 /// It applies to the artifacts that have a list: an input's `Support`
 /// artifacts (its `support_files`) have none, and the OS runner links them as
 /// a subtree whatever this annotation says.
-pub const STAGE_PER_FILE_ANNOTATION: &str = "stage_per_file";
+pub use hplugin::driver::input_facts::STAGE_PER_FILE_ANNOTATION;
 
 /// Map an arbitrary key (a source addr like `//pkg/sub:name`) to a single
 /// filesystem-safe path component, so the stage tree stays human-readable.

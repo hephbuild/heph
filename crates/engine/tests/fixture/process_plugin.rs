@@ -8,8 +8,7 @@
 
 use anyhow::Context as _;
 use hplugin::hook::Hook;
-use plugin_sdk::stabby::abi::{DynFunctionRegistry, NamedHook, PluginComponents};
-use plugin_sdk::stabby::{create_entry, make_dyn_hook};
+use plugin_sdk::{CreateCx, Plugin, PluginDef};
 use process::{socket, start_cat};
 use std::io::Read as _;
 use std::os::unix::net::UnixStream;
@@ -17,24 +16,13 @@ use std::sync::Arc;
 
 mod process;
 
-plugin_sdk::export_host_entries!();
+plugin_sdk::export!(PluginDef::new(build));
 
-#[stabby::export]
-pub extern "C" fn heph_plugin_create(
-    cfg: stabby::vec::Vec<u8>,
-    _functions: DynFunctionRegistry,
-) -> PluginComponents {
-    create_entry(&cfg, |cfg| {
-        let process = socket(&cfg.options, "process")?;
-        start_cat(process.context("the option `process`")?)?;
-        let hook = GatedHook(socket(&cfg.options, "gate")?);
-        let mut components = PluginComponents::empty();
-        components.hooks.push(NamedHook {
-            name: "gated".into(),
-            hook: make_dyn_hook(Arc::new(hook)),
-        });
-        Ok(components)
-    })
+fn build(cx: CreateCx) -> anyhow::Result<Plugin> {
+    let process = socket(&cx.options, "process")?;
+    start_cat(process.context("the option `process`")?)?;
+    let hook = GatedHook(socket(&cx.options, "gate")?);
+    Ok(Plugin::new().hook(Arc::new(hook)))
 }
 
 struct GatedHook(Option<UnixStream>);

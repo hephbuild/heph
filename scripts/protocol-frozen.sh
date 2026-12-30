@@ -9,10 +9,9 @@
 #
 # What is held, and what an exception lifts: `tools/protogen/src/frozen.rs`.
 #
-# Usage: scripts/protocol-frozen.sh [--changed] [base-ref]
-#   --changed  only prints `changed=true` or `changed=false`: whether there is anything to check, or
-#              the gate itself is another one. Needs git alone, so that CI can ask before it sets up
-#              a toolchain.
+# CI runs this when a file changed that the filter `protocol` in `.github/workflows/heph.yml` takes.
+#
+# Usage: scripts/protocol-frozen.sh [base-ref]
 #   base-ref   defaults to origin/master.
 #   PROTOGEN   a built `protogen` to use in place of `cargo run`.
 
@@ -24,11 +23,6 @@ fail() {
   exit 1
 }
 
-only_changed=""
-if [ "${1:-}" = "--changed" ]; then
-  only_changed=1
-  shift
-fi
 base_ref="${1:-origin/master}"
 
 root=$(git rev-parse --show-toplevel) || fail "this is no git checkout"
@@ -41,22 +35,6 @@ git rev-parse --verify --quiet "$base_ref^{commit}" >/dev/null ||
   fail "there is no \`$base_ref\` here, so nothing says what is merged; run \`git fetch origin\`"
 base=$(git merge-base "$base_ref" HEAD) ||
   fail "\`$base_ref\` and this branch have no commit in common, so nothing says what is merged"
-
-if [ -n "$only_changed" ]; then
-  # What is held, and the gate itself; `protocol-frozen.test.sh` asks this in every case that is
-  # refused, so that a file cannot be held and forgotten here. A failing `git diff` says `true`.
-  if git diff --quiet "$base" -- proto/protocol buf.yaml ':(glob)crates/plugin-abi/*' \
-    crates/plugin-abi/include crates/plugin-abi/protocol crates/plugin-abi/src/revs \
-    crates/plugin-abi/src/ledger.rs crates/plugin-test-fixture/tests/conformance/recorded \
-    ':(glob)crates/plugin-runtime/tests/old_sources/number_*' \
-    crates/bin-e2e/fixtures ':(glob)crates/**/transcripts/**' tools/protogen \
-    ':(glob)scripts/protocol-frozen*'; then
-    echo "changed=false"
-  else
-    echo "changed=true"
-  fi
-  exit 0
-fi
 
 # In two steps: a failing git must not read as "nothing is merged".
 ledger=$(git ls-tree --name-only "$base" -- crates/plugin-abi/protocol/ledger.txt) ||

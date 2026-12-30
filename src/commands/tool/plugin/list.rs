@@ -11,8 +11,12 @@ use crate::commands::GlobalOptions;
 use crate::commands::bootstrap;
 use crate::engine::plugin_listing::{AssetInfo, HostInfo, ManifestPluginInfo};
 use crate::engine::plugin_manifest::skipped_entry_text;
-use crate::engine::{CacheBackendInfo, Engine, PluginInfo};
+use crate::engine::{
+    CacheBackendInfo, Engine, FailedPlugin, PluginConnection, PluginInfo, RefusedPlugin,
+};
 use crate::tui::LogSink;
+
+use super::connection::{self, ErrorRow, FeaturesRow, ProtocolRow, RefusedRow};
 
 #[derive(clap::Args, Clone)]
 pub struct Args {
@@ -23,7 +27,8 @@ pub struct Args {
 /// One registered plugin in `heph tool plugin list --json`.
 #[derive(Debug, serde::Serialize, output::Record)]
 pub struct PluginRow<'a> {
-    /// The plugin's name.
+    /// The plugin's name; its `manifest` when that could not be read, which is
+    /// what names a plugin.
     name: &'a str,
     /// Where it came from: `builtin plugin "fs"`, or a manifest plugin's
     /// name, version and manifest.
@@ -63,6 +68,20 @@ pub struct PluginRow<'a> {
     assets: Vec<AssetRow>,
     /// Whether its assets are `local`: used in place and live.
     local: bool,
+    /// `ok`; `partial` when a feature is off between it and this heph, as its
+    /// host's `features` says; `refused` and `failed` when it is not loaded, as
+    /// `refused` and `error` say. An open set.
+    status: &'static str,
+    /// Why this heph does not load it, `{reason, feature, upgrade, message}`:
+    /// it then has no components. `null` for a plugin that loaded.
+    refused: Option<RefusedRow>,
+    /// Why it did not load, `{at, module, message}` as in `heph tool plugin
+    /// check`, when `status` is `failed`: it then has no components. `null` for
+    /// any other. `message` is one line, and its wording is not contract.
+    error: Option<ErrorRow>,
+    /// For the text, which words them itself.
+    #[serde(skip)]
+    connections: &'a [(String, PluginConnection)],
 }
 
 /// One remote cache backend in [`PluginRow::cache_backends`].
@@ -114,6 +133,12 @@ pub struct HostRow {
     requires: serde_json::Value,
     /// The `entries` kinds the host runs, sorted by name.
     kinds: Vec<String>,
+    /// The numbers of the plugin protocol, `{picked, plugin, heph}`; `null`
+    /// where the plugin and this heph have none to agree on.
+    protocol: Option<ProtocolRow>,
+    /// The features of the protocol, `{on, off, not_implemented}`; `null`
+    /// where `protocol` is.
+    features: Option<FeaturesRow>,
 }
 
 /// One asset of a manifest plugin, on this platform.
@@ -138,12 +163,15 @@ pub struct AssetRow {
     local_path: Option<String>,
 }
 
-impl From<&HostInfo> for HostRow {
-    fn from(h: &HostInfo) -> Self {
+impl HostRow {
+    /// The row of `h`, which made `connection` with the plugin.
+    pub fn new(h: &HostInfo, connection: Option<&PluginConnection>) -> Self {
         Self {
             name: h.name.clone(),
             requires: h.requires.clone(),
             kinds: h.kinds.iter().map(|k| (*k).to_owned()).collect(),
+            protocol: connection.map(ProtocolRow::from),
+            features: connection.map(FeaturesRow::from),
         }
     }
 }
@@ -165,6 +193,7 @@ impl From<&AssetInfo> for AssetRow {
 impl<'a> PluginRow<'a> {
     /// `p`'s row, with `manifest`'s details when it is a manifest plugin.
     pub fn new(p: &'a PluginInfo, manifest: Option<&ManifestPluginInfo>) -> Self {
+        let host = |h: &HostInfo| HostRow::new(h, connection::on_host(p, &h.name));
         Self {
             name: &p.name,
             source: &p.source,
@@ -179,7 +208,7 @@ impl<'a> PluginRow<'a> {
             hosts: &p.hosts,
             version: manifest.map(|m| m.version.clone()),
             runs_on: manifest
-                .map(|m| m.hosts.iter().map(HostRow::from).collect())
+                .map(|m| m.hosts.iter().map(host).collect())
                 .unwrap_or_default(),
             skipped_entries: manifest
                 .map(|m| m.skipped_entries.clone())
@@ -189,17 +218,74 @@ impl<'a> PluginRow<'a> {
                 .map(|m| m.assets.iter().map(AssetRow::from).collect())
                 .unwrap_or_default(),
             local: manifest.is_some_and(|m| m.local),
+            status: connection::status(p),
+            refused: None,
+            error: None,
+            connections: &p.connections,
+        }
+    }
+
+    /// The row of a plugin that was refused, whose manifest is at `manifest`.
+    pub fn refused(p: &'a RefusedPlugin, manifest: String) -> Self {
+        Self {
+            version: p.version.clone(),
+            manifest: Some(manifest),
+            status: connection::REFUSED,
+            refused: Some(RefusedRow::from(p)),
+            ..Self::empty(&p.name, &p.source)
+        }
+    }
+
+    /// The row of a plugin that failed to load, whose manifest is at `manifest`.
+    pub fn failed(p: &'a FailedPlugin, manifest: Option<String>) -> Self {
+        Self {
+            version: p.version.clone(),
+            manifest,
+            status: connection::FAILED,
+            error: Some(ErrorRow::new(p.why(), p.error())),
+            ..Self::empty(&p.name, &p.source)
+        }
+    }
+
+    /// A row without components.
+    fn empty(name: &'a str, source: &'a str) -> Self {
+        Self {
+            name,
+            source,
+            provider: None,
+            drivers: &[],
+            functions: &[],
+            runners: &[],
+            hooks: 0,
+            cache_backends: Vec::new(),
+            presenters: &[],
+            sources: &[],
+            hosts: &[],
+            version: None,
+            runs_on: Vec::new(),
+            skipped_entries: Vec::new(),
+            manifest: None,
+            assets: Vec::new(),
+            local: false,
+            status: connection::OK,
+            refused: None,
+            error: None,
+            connections: &[],
         }
     }
 }
 
-/// Every plugin `engine` registered, sorted by name.
+/// Every plugin `engine` registered or was built without, sorted by name.
 pub fn rows(engine: &Engine) -> Vec<PluginRow<'_>> {
-    engine
-        .plugins()
-        .into_iter()
-        .map(|p| PluginRow::new(p, engine.manifest_plugin_info(&p.name).as_ref()))
-        .collect()
+    let loaded = (engine.plugins().into_iter())
+        .map(|p| PluginRow::new(p, engine.manifest_plugin_info(&p.name).as_ref()));
+    let refused = (engine.refused_plugins().iter())
+        .map(|p| PluginRow::refused(p, engine.refused_plugin_manifest(p)));
+    let failed = (engine.failed_plugins().iter())
+        .map(|p| PluginRow::failed(p, engine.failed_plugin_manifest(p)));
+    let mut rows: Vec<_> = loaded.chain(refused).chain(failed).collect();
+    rows.sort_by_key(|row| row.name);
+    rows
 }
 
 pub fn execute(
@@ -218,8 +304,9 @@ async fn execute_async(
     global: GlobalOptions,
 ) -> anyhow::Result<()> {
     // Lists plugins and uses no cache: it must work while a cache's backend
-    // plugin is missing, which is when it is most wanted (D23).
-    let (engine, _shutdown) = bootstrap::new_lenient_engine(&global, session)?;
+    // plugin is missing, which is when it is most wanted (D23). The same goes
+    // for a plugin that is refused, or fails to load, which it lists as that.
+    let (engine, _shutdown) = bootstrap::new_listing_engine(&global, session)?;
     let rows = rows(&engine);
     if args.out.enabled() {
         return args.out.list_iter(rows, &output::never_cancelled);
@@ -234,9 +321,18 @@ async fn execute_async(
 /// The kind column's width: the longest kind, `presenter`.
 const KIND_WIDTH: usize = 9;
 
+/// Whether nothing names `p`, as its manifest was not read: its name is then
+/// where that is.
+fn is_unread(p: &PluginRow<'_>) -> bool {
+    p.manifest.as_deref() == Some(p.name)
+}
+
 /// The first line of `p`: its name and its version, or that it is a builtin.
 /// Both are the publisher's text, so they are escaped.
 fn header(p: &PluginRow<'_>) -> String {
+    if is_unread(p) {
+        return format!("{}  (manifest not read)", p.name);
+    }
     let name = p.name.escape_debug();
     match (&p.version, &p.manifest) {
         (_, None) => format!("{name}  (builtin)"),
@@ -277,7 +373,9 @@ fn asset_text(a: &AssetRow, manifest: &str, named: bool) -> String {
 /// One header line per plugin (its name, and its version or that it is a
 /// builtin); for a manifest plugin its manifest, one `code` line per asset
 /// that is the plugin itself, as `entries` name it, and one line per host it
-/// runs on; then one indented line per
+/// runs on; for a refused one why, and what
+/// to do; for one that failed to load why; for one that agreed on a protocol number with this heph its status
+/// and the number, with one line per feature that is off; then one indented line per
 /// component under the full name it is reachable by, a host it provides
 /// included, with the host that runs it where the plugin runs on several (a
 /// cache backend's line also names the schemes it serves, and is
@@ -287,7 +385,7 @@ pub fn render_text(rows: &[PluginRow<'_>]) -> Vec<String> {
     let mut lines = Vec::new();
     for p in rows {
         lines.push(header(p));
-        if let Some(manifest) = &p.manifest {
+        if let Some(manifest) = p.manifest.as_ref().filter(|_| !is_unread(p)) {
             let live = if p.local { ", local (live)" } else { "" };
             lines.push(format!("  {:<KIND_WIDTH$}  {manifest}{live}", "manifest"));
         }
@@ -303,6 +401,24 @@ pub fn render_text(rows: &[PluginRow<'_>]) -> Vec<String> {
                 "  {:<KIND_WIDTH$}  {host}  requires {requires}",
                 "runs on"
             ));
+        }
+        if let Some(refused) = &p.refused {
+            let message = refused.message();
+            lines.push(format!("  {:<KIND_WIDTH$}  {message}", "refused"));
+        }
+        if let Some(error) = &p.error {
+            let message = error.message();
+            lines.push(format!("  {:<KIND_WIDTH$}  {message}", "failed"));
+        }
+        let label = [Some(p.name), p.version.as_deref()];
+        let label = label.into_iter().flatten().collect::<Vec<_>>().join(" ");
+        for (_, connection) in p.connections {
+            let status = connection::state(connection);
+            let protocol = connection::protocol_text(connection);
+            lines.push(format!("  {:<KIND_WIDTH$}  {status}, {protocol}", "status"));
+            for line in connection::off_text(connection, &label) {
+                lines.push(format!("  {:<KIND_WIDTH$}  {line}", "off"));
+            }
         }
         let host_of = |kind: &str| {
             // With one host, its `runs on` line has said which.

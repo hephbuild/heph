@@ -634,11 +634,13 @@ async fn link() {
     // tool `go` (D4). `inputs` moved again when the toolchain input gained its
     // tool hint (D19), which is off every hash: `hash` did not. All but
     // `outputs` moved when the pin stopped taking the SDK's platform from the
-    // machine running it (`HOST`); no production hash did.
+    // machine running it (`HOST`); no production hash did. `hash` moved with
+    // the key format `k4`, when an option's text became hashed by its parts,
+    // without the address of a `${read://…}`.
     assert_eq!(
         pin(&driver, spec).await,
         golden(
-            "86c98655fd0306f6",
+            "125ac56f41221097",
             5716814595557719309,
             6768305426914331700,
             17831427871649063360,

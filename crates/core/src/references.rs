@@ -142,7 +142,8 @@ impl Part {
 /// [`read`] makes one, and [`Template::received`] one that heph sent to a
 /// plugin. So its parts always put together to its text and at least one of
 /// them is a reference. The parts follow from the text, so the text alone is
-/// what is hashed, compared, printed and encoded.
+/// what is compared, printed and encoded. A def hash takes the parts, a hashed
+/// input's without its address: [`hash_text`].
 #[derive(Clone)]
 pub struct Template {
     text: String,
@@ -221,6 +222,43 @@ impl Template {
             }
         }
         Ok(out)
+    }
+}
+
+/// Writes an option string into a def hash, by its parts and not by its text:
+/// their number, then for each a tag, the length of its bytes and its bytes.
+/// Numbers are 8 bytes, little-endian. A string without a reference is one
+/// part. So `v${read://a:b}` is `2 | 0, 1, "v" | 1, 4, "read"`.
+///
+/// Tag 0 is text. Tag 1 is a `${read://…}` or a `${src://…}`, of which only the
+/// word goes in: it is a hashed input, and its record in the cache key says
+/// which content fills which place, so an address here would build a target
+/// again because its producer was renamed. Tag 2 is any other reference, in
+/// full: no record binds it to its place.
+///
+/// [`Template::of`] splits it, as it does for the input a reference becomes, so
+/// a reference loses its address here only when it has that record.
+pub fn hash_text<H: std::hash::Hasher>(s: &str, state: &mut H) {
+    fn part<H: std::hash::Hasher>(state: &mut H, tag: u8, bytes: &str) {
+        state.write(&[tag]);
+        state.write(&(bytes.len() as u64).to_le_bytes());
+        state.write(bytes.as_bytes());
+    }
+    let Some(template) = Template::of(s) else {
+        state.write(&1u64.to_le_bytes());
+        return part(state, 0, s);
+    };
+    state.write(&(template.parts.len() as u64).to_le_bytes());
+    for p in &template.parts {
+        match p {
+            Part::Text(t) => part(state, 0, t),
+            Part::Reference(r) => match r.kind {
+                ReferenceKind::Read | ReferenceKind::Src => part(state, 1, r.kind.word()),
+                ReferenceKind::RuntimeRead | ReferenceKind::Resource | ReferenceKind::Endpoint => {
+                    part(state, 2, &r.text)
+                }
+            },
+        }
     }
 }
 
@@ -903,6 +941,92 @@ mod tests {
             }
         }
         assert!(split > 10_000, "the property was tested on {split} strings");
+    }
+
+    /// What [`hash_text`] writes, byte for byte.
+    fn hashed(s: &str) -> Vec<u8> {
+        struct Bytes(Vec<u8>);
+        impl std::hash::Hasher for Bytes {
+            fn write(&mut self, bytes: &[u8]) {
+                self.0.extend_from_slice(bytes);
+            }
+            fn finish(&self) -> u64 {
+                0
+            }
+        }
+        let mut bytes = Bytes(Vec::new());
+        hash_text(s, &mut bytes);
+        bytes.0
+    }
+
+    /// Written out by hand: these bytes are in the def hash of every target
+    /// with such an option, so one that changes rebuilds them all.
+    #[test]
+    fn the_hashed_bytes_of_an_option_string() {
+        for (s, want) in [
+            ("", &b"\x01\0\0\0\0\0\0\0\x00\0\0\0\0\0\0\0\0"[..]),
+            ("v$$1", b"\x01\0\0\0\0\0\0\0\x00\x04\0\0\0\0\0\0\0v$$1"),
+            ("${OUT}", b"\x01\0\0\0\0\0\0\0\x00\x06\0\0\0\0\0\0\0${OUT}"),
+            (
+                "v${read://a:b}",
+                b"\x02\0\0\0\0\0\0\0\
+                  \x00\x01\0\0\0\0\0\0\0v\
+                  \x01\x04\0\0\0\0\0\0\0read",
+            ),
+            (
+                "${src://a:b|g}/${OUT}${runtime_read://c:d}${resource:cpu}${endpoint:db}",
+                b"\x05\0\0\0\0\0\0\0\
+                  \x01\x03\0\0\0\0\0\0\0src\
+                  \x00\x07\0\0\0\0\0\0\0/${OUT}\
+                  \x02\x15\0\0\0\0\0\0\0${runtime_read://c:d}\
+                  \x02\x0f\0\0\0\0\0\0\0${resource:cpu}\
+                  \x02\x0e\0\0\0\0\0\0\0${endpoint:db}",
+            ),
+        ] {
+            assert_eq!(hashed(s).escape_ascii().to_string(), {
+                want.escape_ascii().to_string()
+            });
+        }
+    }
+
+    /// The address of a hashed input is left out, and nothing else is: a text
+    /// that looks like what is left of a reference is still another string.
+    #[test]
+    fn only_the_address_of_a_hashed_input_is_left_out() {
+        assert_eq!(
+            hashed("${read://a:x}-${read://a:y}"),
+            hashed("${read://a:y}-${read://a:x}"),
+            "which one is where is in the records of the key"
+        );
+        let mut strings = vec![
+            "read",
+            "${read}",
+            "${read://a:b}",
+            "${src://a:b}",
+            "src",
+            "x${read://a:b}",
+            "${read://a:b}x",
+            "xread",
+            "${read://a:b}${read://a:b}",
+            "${read://a:b}read",
+            "read${read://a:b}",
+            "$${read://a:b}",
+            "${runtime_read://a:b}",
+            "${runtime_read://a:c}",
+            "${resource:cpu}",
+            "${resource:memory}",
+        ];
+        // The bytes of a reference, and of a whole split string, as text.
+        strings.extend([
+            "\u{1}\u{4}\0\0\0\0\0\0\0read",
+            "\u{1}\0\0\0\0\0\0\0\u{1}\u{4}\0\0\0\0\0\0\0read",
+        ]);
+        let mut seen = std::collections::HashMap::new();
+        for s in strings {
+            if let Some(same) = seen.insert(hashed(s), s) {
+                panic!("{s:?} and {same:?} hash alike");
+            }
+        }
     }
 
     /// [`read`] refuses every string the tokenizer refuses for a reference

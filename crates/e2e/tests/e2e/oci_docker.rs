@@ -45,6 +45,13 @@ fn probe(args: &[&str]) -> bool {
     probe_bin("docker", args, PROBE_TIMEOUT)
 }
 
+/// Whether `tag` is a target's key, which a derived tag is.
+fn is_hashin(tag: &str) -> bool {
+    tag.strip_prefix(heph::engine::key_record::KEY_FORMAT_NAME)
+        .and_then(|rest| rest.strip_prefix('-'))
+        .is_some_and(|hex| hex.len() == 16 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
 fn probe_for(args: &[&str], timeout: std::time::Duration) -> bool {
     probe_bin("docker", args, timeout)
 }
@@ -874,7 +881,7 @@ target(name = "namedload", driver = "oci.load", image = ":img", tag = "{named_re
          read the first segment as a registry host"
     );
     assert!(
-        !hash.is_empty() && hash != "<none>" && hash.chars().all(|c| c.is_ascii_hexdigit()),
+        is_hashin(hash),
         "the derived tag must be the input hash, got: {:?}",
         derived[0]
     );
@@ -906,7 +913,7 @@ target(name = "namedload", driver = "oci.load", image = ":img", tag = "{named_re
     // Its own input hash, not the untagged target's: the repository is part of
     // the def, so these are two different targets.
     assert!(
-        !got_tag.is_empty() && got_tag.chars().all(|c| c.is_ascii_hexdigit()),
+        is_hashin(got_tag),
         "the tag must still be derived, got: {named_ref:?}"
     );
     Ok(())

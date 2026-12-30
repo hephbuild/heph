@@ -39,10 +39,6 @@ on:
   # from a master-targeting PR: it does nothing there. In practice the
   # dominant case is `gh stack submit`, which pushes and rewrites PR bodies
   # seconds apart — same concurrency group, so those collapse into one run.
-  #
-  # The ABI guard diffs against `github.base_ref` rather than a hardcoded
-  # master, so it keeps working on a stacked PR and reports the ABI delta for
-  # that layer alone.
   pull_request:
     types: [opened, synchronize, reopened, labeled, unlabeled, edited]
 
@@ -170,6 +166,7 @@ jobs:
       run: ${{ steps.decide.outputs.run }}
       reason: ${{ steps.decide.outputs.reason }}
       c_layer: ${{ steps.changed.outputs.c_layer }}
+      protocol: ${{ steps.changed.outputs.protocol }}
       macos_runner_build: ${{ steps.macos.outputs.build }}
       macos_runner_test: ${{ steps.macos.outputs.test }}
     steps:
@@ -302,8 +299,9 @@ jobs:
         with:
           token: ""
           base: master
-          # Files, or directories with `/**`: `tests/root/c_layer_gate.rs` reads
-          # them, and fails if a file that the checkers compile is not here.
+          # Files, or directories with `/**`. `tests/root/c_layer_gate.rs` fails if
+          # a file that the C layer's checkers compile is not here, and
+          # `scripts/protocol-frozen.test.sh` if one that it holds is not.
           filters: |
             c_layer:
               - .github/workflows/heph.yml
@@ -332,6 +330,21 @@ jobs:
               - tools/c-layer/**
               - tools/protogen/Cargo.toml
               - tools/protogen/src/**
+            protocol:
+              - buf.yaml
+              - crates/**/transcripts/**
+              - crates/bin-e2e/fixtures/**
+              - crates/plugin-abi/*
+              - crates/plugin-abi/include/**
+              - crates/plugin-abi/protocol/**
+              - crates/plugin-abi/src/ledger.rs
+              - crates/plugin-abi/src/revs/**
+              - crates/plugin-test-fixture/tests/conformance/recorded/**
+              - crates/plugin-runtime/tests/old_sources/number_*
+              - proto/protocol/**
+              - scripts/protocol-frozen.sh
+              - scripts/protocol-frozen.test.sh
+              - tools/protogen/**
 
   gen:
     name: Codegen
@@ -1187,42 +1200,27 @@ jobs:
           name: heph-govet
           path: dist
 
-      # This runner's heph (linux/amd64), outside dist/ so it is never taken
-      # for a release asset here. The manifests read each plugin's ABI and
-      # component kinds from the built library through it.
-      - name: Download heph (linux/amd64)
-        uses: actions/download-artifact@v8
-        with:
-          name: heph_linux_amd64
-          path: probe
-
       - name: List artifacts
-        run: ls -lahR dist probe
+        run: ls -lahR dist
 
       # One `manifest: 1` per plugin in $CDYLIB_PLUGINS, via
-      # tools/pluginmanifest: a `core.native`
-      # host whose `requires` is the ABI the library exports, `entries` from the
-      # kinds its `create` returns (`heph tool probe-native` on this runner's
-      # library), and one `lib` variant per platform. Each variant's url is
-      # relative: the libraries are published beside the manifest, in the same
-      # release. A `<manifest>.sha256` sidecar (published too) holds the
-      # manifest's own checksum, which a `.hephconfig` `url:` entry must pin as
-      # `checksum:`.
-      #
-      # The go plugin's `create` refuses to run without `gotool`; the probe
-      # passes "host", which changes nothing it reports.
+      # tools/pluginmanifest: a `core.native` host whose `requires` has the
+      # protocol numbers of this commit's ledger, `entries` from the kinds in
+      # the crate's heph-plugin.json (a test of each crate holds both to what
+      # the plugin says and creates), and one `lib` variant per platform. Each
+      # variant's url is relative: the libraries are published beside the
+      # manifest, in the same release. A `<manifest>.sha256` sidecar (published
+      # too) holds the manifest's own checksum, which a `.hephconfig` `url:`
+      # entry must pin as `checksum:`.
       - name: Generate plugin manifests
         run: |
           set -euo pipefail
           VERSION="${{needs.gen.outputs.version}}"
-          HEPH="$GITHUB_WORKSPACE/probe/heph_linux_amd64"
-          chmod +x "$HEPH"
           for p in $CDYLIB_PLUGINS; do
-            opts=()
-            if [ "$p" = go ]; then opts=(-options '{"gotool":"host"}'); fi
-            ( cd tools/pluginmanifest && go run . -heph "$HEPH" -name "$p" -version "$VERSION" \
+            ( cd tools/pluginmanifest && go run . -crate "../../crates/plugin-$p-cdylib" \
+                -name "$p" -version "$VERSION" \
                 -prefix "heph-$p-plugin" -from-dir "$GITHUB_WORKSPACE/dist" \
-                -out "$GITHUB_WORKSPACE/dist/heph-$p-plugin.json" "${opts[@]}" )
+                -out "$GITHUB_WORKSPACE/dist/heph-$p-plugin.json" )
             cat "dist/heph-$p-plugin.json"
             echo "manifest checksum: $(cat "dist/heph-$p-plugin.json.sha256")"
           done
@@ -1344,24 +1342,52 @@ jobs:
         shell: devenv shell bash -- -e {0}
         run: tools/c-layer/run.sh miri rust-tsan
 
-  abi:
-    name: ABI guard
-    # PR-only: it diffs the branch against the PR base. Pure git + bash, so it
-    # skips the devenv toolchain and runs in seconds — but it still reports on
-    # a layer nobody can merge yet, so it rides the same gate as everything
-    # else rather than being a lone check on a skipped stacked PR.
+  # Fails a PR that changes what is merged of the plugin protocol:
+  # `scripts/protocol-frozen.sh`, which says what that is. On master itself only
+  # the script's tests can fail. It compiles for less than a minute, so without
+  # the shared cache.
+  protocol_frozen:
+    name: Protocol frozen
     needs: gate
-    if: github.event_name == 'pull_request' && needs.gate.outputs.run == 'true'
+    if: needs.gate.outputs.run == 'true'
+    permissions:
+      contents: read
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 30
     steps:
+      - name: Nothing to check
+        if: needs.gate.outputs.protocol == 'false'
+        run: echo "Nothing that this job checks has changed."
+
       - name: Checkout
+        if: needs.gate.outputs.protocol != 'false'
         uses: actions/checkout@v7
         with:
-          # Full history so merge-base with the PR base resolves.
+          # All of it: the merge base with master says what is merged, and the
+          # script refuses a shallow clone.
           fetch-depth: 0
-      - name: Check plugin ABI version
-        run: scripts/abi-check.sh "origin/${{ github.base_ref }}"
+          persist-credentials: false
+
+      - name: Setup Nix + devenv
+        if: needs.gate.outputs.protocol != 'false'
+        uses: ./.github/actions/setup-nix
+
+      # Cargo does not load the workspace without what it writes.
+      - name: Gen
+        if: needs.gate.outputs.protocol != 'false'
+        shell: devenv shell bash -- -e {0}
+        run: gen
+
+      # Never with `github.base_ref`: the top of a stack answers for every layer.
+      - name: Compare with master
+        if: needs.gate.outputs.protocol != 'false'
+        shell: devenv shell bash -- -e {0}
+        run: scripts/protocol-frozen.sh
+
+      - name: Tests of the comparison
+        if: needs.gate.outputs.protocol != 'false'
+        shell: devenv shell bash -- -e {0}
+        run: scripts/protocol-frozen.test.sh
 
   # The gate check-builds every workspace member's libs *and* test targets,
   # three times (default features, --all-features, --no-default-features),
@@ -2295,11 +2321,11 @@ jobs:
   # `make_latest`) and deploys the site, and the one job that waits for every
   # check: the complete pre-release (`manifests`, hence every build), lint on
   # all three platforms, both test tiers, every go_e2e shard and their count,
-  # bin-e2e on all three platforms, and the C layer's checks. `tests/root/ci_gate.rs`
+  # bin-e2e on all three platforms, and the plugin interface's checks. `tests/root/ci_gate.rs`
   # holds it to that, and holds every other job to never promoting.
   release:
     name: Release
-    needs: [gen, manifests, lint, test, go_e2e, go_e2e_count, bin_e2e, c_layer, c_layer_miri]
+    needs: [gen, manifests, lint, test, go_e2e, go_e2e_count, bin_e2e, c_layer, c_layer_miri, protocol_frozen]
     if: github.ref == 'refs/heads/master'
     # Build/test run concurrently for every master commit (see top-level
     # concurrency), but only the latest landed commit should ever mark a

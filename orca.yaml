@@ -25,12 +25,10 @@ scripts:
   setup: |
     set -euo pipefail
 
-    # Protobuf codegen. `gen/proto` is generated and not committed, so a fresh
-    # worktree cannot build — and `cargo test` cannot even resolve the
-    # workspace, because `gen/proto` is a declared member whose Cargo.toml does
-    # not exist yet. The plugin protocol's code in `crates/plugin-abi` comes
-    # with it. This is the one step a new worktree genuinely requires
-    # (see the `gen` note in CLAUDE.md), so it is fatal if it fails.
+    # The plugin protocol's code in `crates/plugin-abi` is generated and not
+    # committed, so a fresh worktree cannot build. This is the one step a new
+    # worktree genuinely requires (see the `gen` note in CLAUDE.md), so it is
+    # fatal if it fails.
     #
     # This also warms the devenv shell for the worktree, which is what puts the
     # Rust toolchain, buf, and kache on PATH.

@@ -2,12 +2,11 @@
 //!
 //! Every builtin source kind and every `heph.auth.*` preset, written the way a
 //! BUILD file writes it, through the functions a BUILD file calls, and keyed
-//! the way the store keys it. The expected keys were captured from the code
-//! **before** sources and presenters became plugin components and must never
-//! change: a moved key is a forced re-acquire (and maybe a re-login) for every
-//! user on upgrade. If one moves on purpose, it moves once, and the release
-//! note says which credentials re-acquire. The helper presets moved once, when
-//! a helper started naming its presenter component (see `GOLDEN_PRESETS`).
+//! the way the store keys it. The expected keys were recorded when the store's
+//! `KEY_FORMAT` became 2 and must never change: a moved key is a forced
+//! re-acquire (and maybe a re-login) for every user on upgrade. If one moves on
+//! purpose, it moves once, and the release note says which credentials
+//! re-acquire.
 //!
 //! The plumbing below may follow the code; the table may not.
 
@@ -241,16 +240,15 @@ fn generic_component_resolution_key() {
             ("component_sorted", sorted),
         ],
         &[
-            ("component_unsorted", "f87488480740d647"),
-            ("component_sorted", "f87488480740d647"),
+            ("component_unsorted", "e4ba66a424ccaecd"),
+            ("component_sorted", "e4ba66a424ccaecd"),
         ],
     );
 }
 
 /// A target source whose target is a producer `P` is keyed on the declaration
-/// naming `P` plus `P`'s driver and definition hash. It moved once, on
-/// purpose, from the bare declaration (the `target` row of
-/// [`GOLDEN_SOURCES`]), when `P`'s definition joined the key.
+/// naming `P` plus `P`'s driver and definition hash. The bare declaration is
+/// the `target` row of [`GOLDEN_SOURCES`].
 #[test]
 fn golden_key_for_a_producer_source() {
     let key_with = |driver: &str, hash: &[u8]| {
@@ -275,15 +273,12 @@ fn golden_key_for_a_producer_source() {
     );
 }
 
-// Captured when the producer's definition joined its key.
-const GOLDEN_PRODUCER: &str = "637d8e2f1fb54ced";
+const GOLDEN_PRODUCER: &str = "6f33d8bdbd55f7c9";
 
 /// A producer whose dependency closure uses credentials folds each one's key
 /// after the chain's, as `producer-credential:<addr>:<key>:<digest>` by
-/// address, the digest over its presentation and the targets that use it. It
-/// moved once, on purpose, from [`GOLDEN_PRODUCER`]'s shape (the chain's keys
-/// alone), when those credentials joined the key (D22), and again, on
-/// purpose, when that digest did. A producer whose closure uses none keeps
+/// address, the digest over its presentation and the targets that use it. A
+/// producer whose closure uses none has the chain's keys alone, as
 /// [`GOLDEN_PRODUCER`].
 #[test]
 fn golden_key_for_a_producer_whose_closure_uses_credentials() {
@@ -334,11 +329,9 @@ fn used_by(consumer: &str, position: usize) -> super::CredentialUse {
     }
 }
 
-// Captured when what uses each of a producer's closure credentials joined its
-// key.
 const GOLDEN_PRODUCER_CREDENTIAL_PARENT: &str =
     "producer-credential://auth:g:0123456789abcdef:d8dd9640e6a20648";
-const GOLDEN_PRODUCER_WITH_CREDENTIAL: &str = "34b4ad652978f955";
+const GOLDEN_PRODUCER_WITH_CREDENTIAL: &str = "66f5141d4249c75b";
 
 /// What a closure credential's part of the key tells apart, and what it does
 /// not: the order the walk met its uses in.
@@ -449,10 +442,8 @@ fn golden_key_for_a_producer_with_hashed_inputs() {
     );
 }
 
-// Captured when a producer's inputs started being keyed by where each is read.
 const GOLDEN_PRODUCER_INPUTS_PART: &str = "producer-inputs:c5a937d42ad13669";
-// Captured when what uses each of its closure's credentials joined its key.
-const GOLDEN_PRODUCER_WITH_INPUTS: &str = "d95acee826fe0586";
+const GOLDEN_PRODUCER_WITH_INPUTS: &str = "7ccbc5b00e608a34";
 
 /// D21: every `heph.auth.*` presentation preset, on a source, keeps its key
 /// bytes, and so does every kind of literal presentation. The vendor
@@ -694,52 +685,33 @@ fn resolution_key_adversarial() {
     }
 }
 
-// Captured at 432ef87b4, before the presenter seam. The rows whose fixture
-// named a vendor (`env`, `exec`, `exec_full`, `exec_env`, `passthrough`) were
-// recaptured once when their fixtures became vendor-neutral: the declaration
-// changed, not how it is keyed. The vendor rows (a CI provider's OIDC
-// source) are pinned in `crates/e2e/tests/e2e/credential_vendor_keys.rs`.
+// The vendor rows (a CI provider's OIDC source) are pinned in
+// `crates/e2e/tests/e2e/credential_vendor_keys.rs`.
 const GOLDEN_SOURCES: &[(&str, &str)] = &[
-    ("env", "4b8ea2abe9a4fab9"),
-    ("env_when", "d07e80eb2d21bebb"),
-    ("file", "d1e750c95fe109db"),
-    ("exec", "2de710cb387ab682"),
-    ("exec_full", "bb49b0483fff907d"),
-    ("exec_env", "289bf343f527c42d"),
-    ("passthrough", "ce032af19babef32"),
-    // Before stage 4 this row passed `provider` by name, which the function
-    // ignores, so it keyed a CI provider's source with audience `aud`
-    // (5714be054c837ca6). It now passes it positionally and keys `generic`;
-    // the reference became `auth.generic` without moving the key, since the
-    // declaration still named the builtin `generic` (8af5a27e27625a2f). It
-    // moved once more when an `oidc` source lost `provider`, which selected
-    // nothing: the material is derived from the job's environment and never
-    // persisted (D22), so no stored entry is orphaned and nothing
-    // re-acquires that would not have anyway.
-    ("oidc_generic", "9e421288a406be85"),
-    ("target", "f263b37676e3ca98"),
+    ("env", "4937cc669b9693f8"),
+    ("env_when", "a340d2f01c3f4bc4"),
+    ("file", "b3676fe18e8ab4e7"),
+    ("exec", "9efbd154e7297f8e"),
+    ("exec_full", "8d3bcf09d69a6855"),
+    ("exec_env", "a9600175aa1831cc"),
+    ("passthrough", "3e36440b07da4745"),
+    ("oidc_generic", "332e904fb4fa31d4"),
+    ("target", "e6911e67a25153a2"),
 ];
 
-// Captured at 432ef87b4, before the presenter seam. The six presets that
-// present through a helper (all but one now a vendor plugin's) moved once,
-// on purpose, when a helper started naming its presenter component instead
-// of a dialect (G1). Every row was recaptured once more when the source
-// fixture they share and the helper template's fixture became
-// vendor-neutral: the declaration changed, not how it is keyed. The vendor
-// plugins' rows are pinned in `crates/e2e/tests/e2e/credential_vendor_keys.rs`.
+// The vendor plugins' rows are pinned in
+// `crates/e2e/tests/e2e/credential_vendor_keys.rs`.
 const GOLDEN_PRESETS: &[(&str, &str)] = &[
-    ("netrc", "ef127f5233287254"),
-    ("helper_template", "2beee64059e768b0"),
-    ("template", "1f8387b9cdf1e61d"),
+    ("netrc", "b4032e725356f4bb"),
+    ("helper_template", "9d73c2d5db609173"),
+    ("template", "6009a50535fb2b37"),
 ];
 
-// Captured when `kind` and the source `ttl` were added (stage 4, U1). The
-// rows over an `exec` or `env` source were recaptured once when that fixture
-// became vendor-neutral.
+// Sources that declare a `kind`, a `ttl`, or both.
 const GOLDEN_DECLARED: &[(&str, &str)] = &[
-    ("exec_bearer", "b9bee4f3ebd720a3"),
-    ("exec_ttl", "3cc83c01cbfeb66c"),
-    ("exec_bearer_ttl", "dcdfe5e0bf13866c"),
-    ("env_bearer", "8f05cf4c1b46eb01"),
-    ("file_id_token_ttl", "d00c55c92e44284c"),
+    ("exec_bearer", "9df0483dd4d7c16c"),
+    ("exec_ttl", "740f8b14b5b8b461"),
+    ("exec_bearer_ttl", "c1bddf9207ff55ff"),
+    ("env_bearer", "b133b50f2748d2dc"),
+    ("file_id_token_ttl", "943413adea389298"),
 ];

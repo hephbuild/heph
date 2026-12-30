@@ -1,10 +1,10 @@
-//! A run gets only the exec runner its target declared (N23).
+//! A run gets only the exec runner its target declared.
 //!
 //! The runner a command runs inside moves the target's cache key through one
 //! thing alone: the `Runner` input its driver declares. A driver that asks for
 //! another runner at run builds something no key describes, so the engine
-//! refuses it, for a builtin driver (`local`) and for one behind the seam a
-//! plugin's driver crosses (`seam`) alike.
+//! refuses it, for a builtin driver (`local`) and for one behind the plugin
+//! interface that a library's driver crosses (`protocol`) alike.
 
 #![expect(
     clippy::panic_in_result_fn,
@@ -18,12 +18,17 @@ use hplugin::driver::{
     ApplyTransitiveRequest, ApplyTransitiveResponse, ConfigRequest, ConfigResponse, DriverSchema,
     ParseRequest, ParseResponse, TargetAddr,
 };
+use plugin_testkit::Plugin;
 use std::sync::Arc;
 use std::time::Duration;
 
 /// What a [`Declares`] driver does to the runner input that bash declared.
 #[derive(Clone, Copy)]
 enum Declared {
+    /// Leaves it as it is.
+    Runner,
+    /// Leaves it as it is, and asks for `//p:other`.
+    Other,
     /// Drops it.
     Nothing,
     /// Declares it as one of the target's `deps`.
@@ -33,8 +38,8 @@ enum Declared {
 }
 
 /// Parses as bash, then changes the input for the target's `runner`. Its run
-/// still asks for that runner, which is the whole of its own def (a `String`,
-/// so that it crosses the seam).
+/// still asks for that runner (or for [`Declared::Other`]'s), which is the
+/// whole of its own def (a `String`, so that it crosses the seam).
 struct Declares {
     bash: heph::pluginexec::Driver,
     name: String,
@@ -63,6 +68,8 @@ impl ManagedDriver for Declares {
         let asks = asks.map_or_else(String::new, |i| i.r#ref.to_string());
         res.target_def.raw_def = Arc::new(asks);
         match self.declared {
+            Declared::Runner => {}
+            Declared::Other => res.target_def.raw_def = Arc::new("//p:other".to_string()),
             Declared::Nothing => inputs.retain(|i| !is_runner(i)),
             Declared::Dep => inputs
                 .iter_mut()
@@ -112,15 +119,17 @@ impl ManagedDriver for Declares {
     }
 }
 
-const KINDS: [(&str, Declared); 3] = [
+/// The ones that are refused.
+const KINDS: [(&str, Declared); 4] = [
+    ("other", Declared::Other),
     ("nothing", Declared::Nothing),
     ("dep", Declared::Dep),
     ("unhashed", Declared::Unhashed),
 ];
-const SEAMS: [&str; 2] = ["local", "seam"];
+const SEAMS: [&str; 2] = ["local", "protocol"];
 
-/// A workspace with bash and a `<kind>_<seam>` driver for each of [`KINDS`]
-/// and [`SEAMS`].
+/// A workspace with bash and, for each of [`SEAMS`], a `runner_<seam>` driver
+/// and a `<kind>_<seam>` one for each of [`KINDS`].
 fn workspace() -> anyhow::Result<htestkit::Workspace> {
     let bash = || heph::pluginexec::Driver::new_bash().with_host_path();
     let mut ws = htestkit::WorkspaceBuilder::new()?
@@ -132,7 +141,7 @@ fn workspace() -> anyhow::Result<htestkit::Workspace> {
             ))
         })
         .with_managed_driver(Box::new(bash()));
-    for (kind, declared) in KINDS {
+    for (kind, declared) in [("runner", Declared::Runner)].into_iter().chain(KINDS) {
         for seam in SEAMS {
             let name = format!("{kind}_{seam}");
             let driver = Declares {
@@ -140,16 +149,19 @@ fn workspace() -> anyhow::Result<htestkit::Workspace> {
                 name: name.clone(),
                 declared,
             };
-            ws = ws.with_managed_driver(match seam {
-                "local" => Box::new(driver),
-                _ => Box::new(
-                    hplugin_stabby::load_stable::StableRemoteManagedDriver::new(
-                        hplugin_sdk::stabby::make_dyn_managed_driver(Arc::new(driver)),
-                        &name,
-                    )?
-                    .with_plugin("seamplug"),
-                ),
-            });
+            ws = match seam {
+                "local" => ws.with_managed_driver(Box::new(driver)),
+                "protocol" => {
+                    // The driver has the plugin's name, so it is reached as the plugin.
+                    let name: &'static str = name.leak();
+                    ws.with_plugin(name, move |init| {
+                        plugin_testkit::parts(name, &init.root, &init.home, move |_| {
+                            Ok(Plugin::new().driver(Arc::new(driver)))
+                        })
+                    })
+                }
+                _ => anyhow::bail!("no driver is made for {seam}"),
+            };
         }
     }
     ws.build()
@@ -206,6 +218,28 @@ fn assert_all(outcomes: Vec<(String, Vec<String>)>) {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// The runner a target declares is what the same driver's command runs in.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_declared_runner_is_run_in() -> anyhow::Result<()> {
+    let ws = workspace()?;
+    let mut build = runner("r", "one", "");
+    for seam in SEAMS {
+        let name = format!("runner_{seam}");
+        build.push_str(&consumer(&name, &name, "//p:r"));
+    }
+    ws.write_build_file("p", &build);
+
+    let mut outcomes = Vec::new();
+    for seam in SEAMS {
+        outcomes.push((
+            outcome(&ws, &format!("//p:runner_{seam}")).await,
+            vec!["ran under the runner \"one\"".to_string()],
+        ));
+    }
+    assert_all(outcomes);
+    Ok(())
+}
+
 /// A runner the target does not declare as its runner, or declares outside its
 /// key, is refused: an edit to it would leave the target's old output cached.
 /// The error names the target, the driver, the runner and the runners the
@@ -213,7 +247,7 @@ fn assert_all(outcomes: Vec<(String, Vec<String>)>) {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_runner_outside_the_key_is_refused() -> anyhow::Result<()> {
     let ws = workspace()?;
-    let mut build = runner("r", "one", "");
+    let mut build = runner("r", "one", "") + &runner("other", "two", "");
     for (kind, _) in KINDS {
         for seam in SEAMS {
             let name = format!("{kind}_{seam}");
@@ -226,17 +260,31 @@ async fn a_runner_outside_the_key_is_refused() -> anyhow::Result<()> {
     for (kind, _) in KINDS {
         for seam in SEAMS {
             let name = format!("{kind}_{seam}");
-            let has = match kind {
-                "unhashed" => "it declares //p:r (not hashed)",
-                _ => "it declares no runner",
+            let asked = |runner: &str| match seam {
+                // Refused where the plugin interface ends in heph, which names an input.
+                "protocol" => format!(
+                    "//p:{name}: driver `{name}` asked to run in the runner input \"{runner}\""
+                ),
+                _ => format!("//p:{name}: driver \"{name}\" asked to run in the runner {runner}"),
             };
-            outcomes.push((
-                outcome(&ws, &format!("//p:{name}")).await,
-                vec![
-                    format!("//p:{name}: driver \"{name}\" asked to run in the runner //p:r"),
-                    has.to_string(),
+            let want = match (kind, seam) {
+                ("other", "protocol") => vec![
+                    asked("//p:other"),
+                    "and its runner inputs are ".to_string(),
+                    " (//p:r).".to_string(),
                 ],
-            ));
+                ("other", _) => vec![asked("//p:other"), "it declares //p:r.".to_string()],
+                // Refused before it can ask: the plugin interface has no unhashed runner.
+                ("unhashed", "protocol") => vec![
+                    format!("//p:{name}: {name} parse: "),
+                    "the input //p:r: Input.role is RUNNER, which has `hashed` true".to_string(),
+                ],
+                ("unhashed", _) => {
+                    vec![asked("//p:r"), "it declares //p:r (not hashed)".to_string()]
+                }
+                _ => vec![asked("//p:r"), "it declares no runner".to_string()],
+            };
+            outcomes.push((outcome(&ws, &format!("//p:{name}")).await, want));
         }
     }
     assert_all(outcomes);

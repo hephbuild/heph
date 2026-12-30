@@ -3273,8 +3273,7 @@ exit 0
     async fn the_runner_digest_stays_out_of_the_log() {
         let sbx = Sandbox::new("app");
         let bin = sbx.fake("docker", "echo 'sha256:feedface'\necho 'slow daemon' >&2");
-        let driver =
-            super::super::runner::Driver::new(sbx.dir.path().join("home")).with_docker_bin(bin);
+        let driver = super::super::runner::Driver::new().with_docker_bin(bin);
         let def = driver
             .parse(
                 parse_req(

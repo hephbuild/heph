@@ -18,7 +18,8 @@ use crate::engine::failure_slot::{FailureSlot, RunStreamed};
 use hcore::diagnostic::{FILE_CAP, HINT_CAP, Hint, HintKind, bound_text, one_line};
 use hcore::failure::{
     CAUSE_CAP, CAUSES_CAP, ClientUnreachableData, CredentialSourceData, CredentialWalkData,
-    ExitData, FailedIn, FailureRecord, LogRef, RECORD_CAP, WALK_SOURCES_CAP,
+    ExitData, FailedIn, FailureRecord, LogRef, PluginFeatureAbsentData, RECORD_CAP,
+    WALK_SOURCES_CAP,
 };
 use hcore::hmemoizer::{MultiError, downcast_chain_ref};
 use hdriver_support::redact::{Needles, redact_str};
@@ -30,6 +31,7 @@ use hplugin::error::{
     Culprit, Exit, FailureLog, FrozenCheckError, MissingDep, ProcessFailed, RemoteProcessFailed,
     RevisionChangedError, RunExit, TargetFailure, is_after_exit_frame,
 };
+use hplugin_abi::agree::TargetLacks;
 use std::borrow::Cow;
 use std::fmt;
 use std::sync::{Arc, OnceLock};
@@ -420,6 +422,8 @@ pub(crate) fn compact_as(
     // too, which a box would print twice.
     rec.client_unreachable =
         downcast_chain_ref::<ClientUnreachable>(e).map(client_unreachable_data);
+    rec.plugin_feature_absent =
+        downcast_chain_ref::<TargetLacks>(e).map(plugin_feature_absent_data);
 
     (rec.exit, rec.timed_out) = (exit, timed_out);
     let frozen = downcast_chain_ref::<FrozenCheckError>(e);
@@ -566,6 +570,19 @@ fn client_unreachable_data(refused: &ClientUnreachable) -> ClientUnreachableData
         endpoint: bound_text(&endpoint, CAUSE_CAP, &mut cut),
         runner: refused.runner.format(),
         reason: bound_text(&refused.reason, CAUSE_CAP, &mut cut),
+    }
+}
+
+/// The record's [`PluginFeatureAbsentData`], each word within [`CAUSE_CAP`]:
+/// a manifest or a plugin wrote them.
+fn plugin_feature_absent_data(lacks: &TargetLacks) -> PluginFeatureAbsentData {
+    let short = |s: &str| bound_text(s, CAUSE_CAP, &mut false);
+    PluginFeatureAbsentData {
+        plugin: short(&lacks.plugin),
+        version: lacks.version.as_deref().map(short),
+        feature: short(&lacks.feature),
+        reason: lacks.reason.code().to_owned(),
+        upgrade: lacks.upgrade.map(|side| side.word().to_owned()),
     }
 }
 
@@ -816,8 +833,6 @@ fn scrubbed(mut rec: FailureRecord, clean: &impl Fn(&str) -> String) -> FailureR
         // Addresses, file names, typed outcomes and times (R-D12): the
         // timer's events carry no material.
         credential_refresh: _,
-        // Nothing sets it yet.
-        plugin_feature_absent: _,
         left_behind,
         diagnostic,
         causes,
@@ -827,7 +842,19 @@ fn scrubbed(mut rec: FailureRecord, clean: &impl Fn(&str) -> String) -> FailureR
         log,
         credential_walk,
         client_unreachable,
+        plugin_feature_absent,
     } = &mut rec;
+    // The feature's name can be the plugin's word.
+    if let Some(PluginFeatureAbsentData {
+        plugin: _,
+        version: _,
+        feature,
+        reason: _,
+        upgrade: _,
+    }) = plugin_feature_absent
+    {
+        *feature = clean(feature);
+    }
     // Addresses and a component's name, then the endpoint and the runner's
     // reason: a runner's words, scrubbed all the same.
     if let Some(ClientUnreachableData {
@@ -2638,6 +2665,53 @@ mod tests {
             rec.diagnostic.message
         );
         assert_eq!(of(&anyhow::anyhow!("boom")).client_unreachable, None);
+    }
+
+    /// A target that needs a feature its plugin lacks is typed in the
+    /// record, from the error and not from its words, and what the plugin
+    /// wrote is cut, escaped and scrubbed. A record from before the field
+    /// has none.
+    #[test]
+    fn a_feature_that_is_absent_is_typed_and_scrubbed() {
+        let lacks = |feature: &str| {
+            let refused = TargetLacks {
+                plugin: "acme".to_owned(),
+                version: Some("1.4.0".to_owned()),
+                feature: feature.to_owned(),
+                reason: hplugin_abi::agree::Reason::PluginLacksFeature,
+                upgrade: Some(hplugin_abi::feature::Side::Plugin),
+                message: "words that name nothing".to_owned(),
+            };
+            let e = anyhow::anyhow!("a cause")
+                .context(refused)
+                .context("around");
+            let scrub = Scrub::new(["hunter2-hunter2".to_owned()]);
+            let rec = compact(&e, &target("//p:t"), &addr("//p:t"), &scrub);
+            rec.plugin_feature_absent.expect("typed")
+        };
+        assert_eq!(
+            lacks("driver.x"),
+            PluginFeatureAbsentData {
+                plugin: "acme".to_owned(),
+                version: Some("1.4.0".to_owned()),
+                feature: "driver.x".to_owned(),
+                reason: "plugin_lacks_feature".to_owned(),
+                upgrade: Some("plugin".to_owned()),
+            }
+        );
+        assert_eq!(lacks("a hunter2-hunter2").feature, "a [redacted]");
+        assert!(!lacks("\u{1b}[2J").feature.contains('\u{1b}'));
+        assert!(lacks(&"x".repeat(1 << 16)).feature.len() <= CAUSE_CAP);
+
+        let before = of(&anyhow::anyhow!("boom"));
+        assert_eq!(before.plugin_feature_absent, None);
+        let json = serde_json::to_string(&before).expect("json");
+        assert!(!json.contains("plugin_feature_absent"), "{json}");
+        // What a heph from before the field does with it, and this one with
+        // what a newer heph adds: the rest of the record is read.
+        let newer = json.replacen('{', r#"{"of_a_newer_heph": {"plugin": "acme"}, "#, 1);
+        let read: FailureRecord = serde_json::from_str(&newer).expect("ignored");
+        assert_eq!(read, before);
     }
 
     /// The walk keeps [`WALK_SOURCES_CAP`] sources and counts the rest, and

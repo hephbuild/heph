@@ -22,6 +22,7 @@ use async_recursion::async_recursion;
 use enclose::enclose;
 use hcore::hasync::Cancellable;
 use hcore::hmemoizer::{downcast_chain_ref, unwrap_arc_err};
+use hcore::references::Reference;
 use hmodel::htaddr::Addr;
 use hmodel::htmatcher::MatchResult;
 use hmodel::htpkg::PkgBuf;
@@ -965,6 +966,15 @@ async fn hand_up(engine: &Arc<Engine>, rs: &RequestState, addr: &Addr) {
     }
 }
 
+/// What [`Engine::parse_def`] makes of a target's spec.
+#[derive(Clone)]
+pub(crate) struct ParsedDef {
+    /// The driver's def, without the edges of `references`.
+    def: TargetDef,
+    /// The references in the target's options.
+    references: Vec<crate::engine::deferred::DeferredRef>,
+}
+
 /// Whether `addr` matches `m`, as far as its spec and its own definition say:
 /// a shrug if the full def has to.
 async fn own_match(
@@ -1013,7 +1023,7 @@ async fn own_match(
             // One that does not parse goes on to `get_def`, which fails with
             // the error every other way to the def reports.
             match parsed {
-                Ok(parsed) if !matches(&parsed) => MatchResult::MatchNo,
+                Ok(parsed) if !matches(&parsed.def) => MatchResult::MatchNo,
                 _ => MatchResult::MatchShrug,
             }
         }
@@ -1087,9 +1097,12 @@ pub struct ExtendedTargetDef {
     /// input. Empty, allocating nothing, for a def that merged none.
     ///
     /// Beside `target_def`, never in it: no driver sees it, and
-    /// [`Engine::hashin`] reads `driver`, `target_def.hash` and the deps'
-    /// hashouts, never this.
+    /// [`Engine::hashin`] never reads it.
     pub(crate) merged_transitives: MergedTransitives,
+    /// Every reference in the target's options, as its author wrote it once
+    /// its params are put in: part 4 of the key. Those of a credential it
+    /// names are not among them, they only add inputs.
+    pub(crate) references: Vec<Reference>,
 }
 
 /// Aggregate of a multi-target fanout. `errors` is non-empty only when the
@@ -8093,36 +8106,45 @@ impl Engine {
                     .await
                     .stage(Boundary::Execute, &addr)?;
 
-                let checked = match artifacts
-                    .iter()
-                    .filter(|a| ManifestArtifactType::from(&a.r#type).reaches_dependents())
-                    .filter_map(|a| {
-                        let hashout = match a.hashout() {
-                            Ok(hashout) => hashout,
-                            Err(e) => return Some(Err(e)),
-                        };
-                        ManifestArtifactType::from(&a.r#type)
-                            .meta(hashout, a.group.clone())
-                            .map(Ok)
-                    })
-                    .collect::<anyhow::Result<Arc<[_]>>>()
+                let hashed =
+                    match crate::engine::artifact_hash::hashed(artifacts, rs.ctoken()).await {
+                        Err(err) if hplugin::error::is_cancelled(&err) => return Err(err),
+                        hashed => hashed,
+                    };
+                let metas = |artifacts: &[outputartifact::OutputArtifact]| {
+                    artifacts
+                        .iter()
+                        .filter(|a| ManifestArtifactType::from(&a.r#type).reaches_dependents())
+                        .filter_map(|a| {
+                            let hashout = match a.hashout() {
+                                Ok(hashout) => hashout,
+                                Err(e) => return Some(Err(e)),
+                            };
+                            ManifestArtifactType::from(&a.r#type)
+                                .meta(hashout, a.group.clone())
+                                .map(Ok)
+                        })
+                        .collect::<anyhow::Result<Arc<[_]>>>()
+                };
+                let checked = match hashed
+                    .and_then(|artifacts| Ok((metas(&artifacts)?, artifacts)))
                     .with_context(|| format!("read artifact metas for {addr}"))
                 {
                     // A run that writes no durable entry (caching off, a
                     // shell) has nowhere to keep its host paths: ignored.
-                    Ok(metas) if use_tmp_cache => Ok((metas, Vec::new())),
+                    Ok((metas, artifacts)) if use_tmp_cache => Ok((metas, artifacts, Vec::new())),
                     // I6 and I8, before anything is written: a refused
                     // list leaves no manifest behind.
-                    Ok(metas) => crate::engine::host_paths::checked_for_entry(
+                    Ok((metas, artifacts)) => crate::engine::host_paths::checked_for_entry(
                         &addr,
                         def.target.cache.remote(),
                         host_paths,
                     )
                     .await
-                    .map(|host_paths| (metas, host_paths)),
+                    .map(|host_paths| (metas, artifacts, host_paths)),
                     Err(err) => Err(err),
                 };
-                let (artifacts_meta, host_paths) = match checked {
+                let (artifacts_meta, artifacts, host_paths) = match checked {
                     Ok(checked) => checked,
                     Err(err) => {
                         // A target failure, like any `Err` leaving the
@@ -9008,11 +9030,16 @@ impl Engine {
         rs: &RequestState,
         addr: &Addr,
         spec: &EngineTargetSpec,
-    ) -> anyhow::Result<TargetDef> {
+    ) -> anyhow::Result<ParsedDef> {
         let driver = self.spec_driver(rs, addr, spec).await?;
         // heph reads its references, and refuses what it cannot, before the
-        // driver sees any: a driver is told which strings hold one.
-        let target_spec = crate::engine::deferred::split_spec(&spec.spec)?;
+        // driver sees any: a driver is told which strings hold one. The one
+        // search of the options on the way to a def.
+        let crate::engine::deferred::SplitSpec {
+            spec: target_spec,
+            references,
+            any: any_ref,
+        } = crate::engine::deferred::split_spec(&spec.spec)?;
         let parsed = driver
             .driver
             .parse(
@@ -9045,7 +9072,7 @@ impl Engine {
         let parsed_def = res.target_def;
         // Here, so that no def without the check is ever kept: each way to a
         // def, a query's too, is through this function.
-        if parsed_def.strict_references {
+        if parsed_def.strict_references && any_ref {
             crate::engine::references::check_unknown(&spec.spec.config).map_err(|e| e.of(addr))?;
         }
         check_inputs(&parsed_def, &driver.name)?;
@@ -9058,7 +9085,7 @@ impl Engine {
         // which no provider serves.
         crate::engine::expand::expand_introspect_inputs(&mut def)
             .with_context(|| format!("{addr}: expanding its introspect:outputs input"))?;
-        Ok(def)
+        Ok(ParsedDef { def, references })
     }
 
     async fn get_def_inner(
@@ -9085,8 +9112,11 @@ impl Engine {
 
         let driver = self.spec_driver(&rs, addr, &spec).await?;
         // A query that looked at this target has parsed it already.
-        let mut def = match rs.data.mem_parsed.peek(&AddrKey(addr.clone())) {
-            Some(Ok(parsed)) => TargetDef::clone(&parsed),
+        let ParsedDef {
+            mut def,
+            references: deferred_refs,
+        } = match rs.data.mem_parsed.peek(&AddrKey(addr.clone())) {
+            Some(Ok(parsed)) => ParsedDef::clone(&parsed),
             _ => self.parse_def(&rs, addr, &spec).await?,
         };
 
@@ -9097,12 +9127,10 @@ impl Engine {
         // Here, and by the host, for the reason the module docs give: both of the
         // obligations a driver could have had — collect the edges, substitute the
         // values — fail silently, and a missed edge means the producer never
-        // builds and the value never enters the key. Appending *after* the driver
-        // computed `def.hash` is also what makes the def hash cover the
-        // unresolved reference while the producer's content still reaches
-        // `hashin` — the correct behaviour as a consequence of where the work
-        // happens rather than as a rule anyone follows.
-        let deferred_refs = self.deferred_refs(&spec.spec, &spec.driver)?;
+        // builds and the value never enters the key. Appended *after* the driver
+        // computed `def.hash`, so the def hash never holds a value while the
+        // producer's content still reaches `hashin`.
+        self.check_accepts(&spec.spec.addr, &spec.driver, &deferred_refs)?;
         def.inputs
             .extend(crate::engine::deferred::inputs_for(&deferred_refs));
 
@@ -9196,16 +9224,6 @@ impl Engine {
         if def.hash.is_empty() {
             anyhow::bail!("missing hash");
         }
-        // I9: a `${runtime_read://…}` adds nothing to `hashin`, so without a
-        // marker a heph that predates the kind (which reads it as literal
-        // text) computes this target's key too, and can put a literal-stamped
-        // artifact into a shared cache. Folded in here, on the final def —
-        // after `apply_transitive`, which may rebuild the hash — and only for
-        // a target that carries one, so every other target keeps its key.
-        if crate::engine::deferred::has_runtime_read(&deferred_refs) {
-            def.hash
-                .extend_from_slice(crate::engine::deferred::RUNTIME_READ_DEF_HASH_MARKER);
-        }
         // On the final def: what a dep's `transitive` brings in, and what the
         // engine appended, can go against "inputs" as well as what the driver
         // parsed.
@@ -9282,6 +9300,10 @@ impl Engine {
             applied_transitive: all_transitive,
             driver: spec.driver.clone(),
             merged_transitives,
+            references: deferred_refs
+                .into_iter()
+                .flat_map(|r| r.references)
+                .collect(),
         }))
     }
 
@@ -9374,10 +9396,9 @@ impl Engine {
                     if forwarded.is_none() && own.is_none() {
                         return anyhow::Ok(None);
                     }
-                    // `frozen_hash_str` digests the whole addr and formats it, so
-                    // build the id only once something will actually merge under
-                    // it.
-                    let hash = spec.addr.frozen_hash_str();
+                    // `hash_str` digests the whole addr and formats it, so build
+                    // the id only once something will actually merge under it.
+                    let hash = spec.addr.hash_str();
                     let id = crate::engine::expand::transitive_id(&hash, i);
                     anyhow::Ok(Some((id, forwarded, own, spec)))
                 })
@@ -9878,7 +9899,7 @@ mod dep_name_check_tests {
     }
 }
 
-/// Stamp `_origin = dest.frozen_hash_str()` (and, when known, `exclude_provider =
+/// Stamp `_origin = dest.hash_str()` (and, when known, `exclude_provider =
 /// dest_provider`) onto any input whose ref points at a query target.
 ///
 /// `_origin` makes each requesting target get its own per-dest variant of the
@@ -9894,10 +9915,10 @@ mod dep_name_check_tests {
 /// memoizer re-entrance deadlocks (see `pluginquery::PACKAGE`). User-supplied
 /// `exclude_provider` values are not overwritten.
 ///
-/// Hash stability: `def.hash` already covers `def.addr` and these stamps are
-/// pure functions of `def.addr` + `dest_provider`. Same dest ⇒ same stamp;
+/// The stamps reach no key. The driver has made its def hash by now, and a
+/// query is expanded into its matches, whose content the key covers. They are
+/// pure functions of `def.addr` + `dest_provider`: same dest ⇒ same stamp;
 /// different dests live in distinct `mem_def` cells already keyed by addr.
-/// No re-hash.
 fn rewrite_query_inputs(
     mut def: crate::engine::driver::targetdef::TargetDef,
     dest: &Addr,
@@ -9908,9 +9929,7 @@ fn rewrite_query_inputs(
     for input in &mut def.inputs {
         let r = &input.r#ref.r#ref;
         if r.package.as_str() == hplugin_query::pluginquery::PACKAGE {
-            // Frozen: `_origin` is an arg of a dep's address, which reaches
-            // the def hash.
-            let origin = origin.get_or_insert_with(|| dest.frozen_hash_str());
+            let origin = origin.get_or_insert_with(|| dest.hash_str());
             let mut args = r.args.clone();
             args.insert(
                 hplugin_query::pluginquery::ORIGIN_ARG.to_string(),
@@ -11930,52 +11949,45 @@ pub(super) mod tests {
         }
     }
 
-    /// I1, I9: a consumer's def hash covers the `${runtime_read://…}` text and
-    /// the `runtime_read/1` marker, never the producer's value. The marker is
-    /// there iff the config carries a claimed runtime read — a `${read:}` or a
-    /// bash `${runtime_read}` keeps the key it always had.
+    /// I1, I9: a consumer's def hash covers the `${runtime_read://…}` text,
+    /// never the producer's value, and its def has the reference for the key.
+    /// A `${runtime_read}` that heph takes for text is no reference there.
     #[tokio::test]
-    async fn runtime_read_text_and_marker_in_def_hash_not_the_value() -> anyhow::Result<()> {
-        use crate::engine::deferred::RUNTIME_READ_DEF_HASH_MARKER as MARKER;
-        // The consumer's def hash with `//pkg:c` running `consumer` and the
-        // producer `//pkg:p` running `producer`.
-        async fn hash(consumer: &str, producer: &str) -> anyhow::Result<Vec<u8>> {
+    async fn runtime_read_text_in_def_hash_and_reference_on_the_def() -> anyhow::Result<()> {
+        // The consumer's def hash, and the references on its def, with
+        // `//pkg:c` running `consumer` and the producer `//pkg:p` running
+        // `producer`.
+        async fn hash(consumer: &str, producer: &str) -> anyhow::Result<(Vec<u8>, String)> {
             let engine = engine_with(vec![
                 run_target("//pkg:p", &[], producer),
                 run_target("//pkg:c", &[], consumer),
             ])?;
             let addr = hmodel::htaddr::parse_addr("//pkg:c")?;
             let def = engine.clone().get_def(engine.new_state(), &addr).await?;
-            Ok(def.target_def.hash.clone())
+            let refs: Vec<&str> = def.references.iter().map(|r| r.text()).collect();
+            Ok((def.target_def.hash.clone(), refs.join(" ")))
         }
 
         let rr = "echo ${runtime_read://pkg:p}";
         let v1 = hash(rr, "echo v1 > out").await?;
-        assert!(
-            v1.ends_with(MARKER),
-            "a claimed runtime read carries the marker"
-        );
+        assert_eq!(v1.1, "${runtime_read://pkg:p}");
         // The producer changing — its command, and so its value — moves nothing.
         assert_eq!(v1, hash(rr, "echo v2 > out").await?);
         // The reference text does.
-        assert_ne!(
-            v1,
-            hash("echo ${runtime_read://pkg:p} ", "echo v1 > out").await?
-        );
-        assert_ne!(
-            v1,
-            hash("echo ${runtime_read://pkg:p|g}", "echo v1 > out").await?
-        );
-
-        // No claimed runtime read, no marker.
         for other in [
-            "echo ${read://pkg:p}",
-            "echo ${runtime_read}",
-            "echo $${runtime_read://pkg:p}",
-            "echo hi",
+            "echo ${runtime_read://pkg:p} ",
+            "echo ${runtime_read://pkg:p|g}",
         ] {
-            let h = hash(other, "echo v1 > out").await?;
-            assert!(!h.ends_with(MARKER), "{other}");
+            assert_ne!(v1.0, hash(other, "echo v1 > out").await?.0, "{other}");
+        }
+
+        for (run, refs) in [
+            ("echo ${read://pkg:p}", "${read://pkg:p}"),
+            ("echo ${runtime_read}", ""),
+            ("echo $${runtime_read://pkg:p}", ""),
+            ("echo hi", ""),
+        ] {
+            assert_eq!(hash(run, "echo v1 > out").await?.1, refs, "{run}");
         }
         Ok(())
     }
@@ -12039,6 +12051,47 @@ pub(super) mod tests {
         let provider = pluginstatictarget::Provider::new(targets)?;
         engine.register_provider(move |_| Box::new(provider))?;
         Ok(Arc::new(engine))
+    }
+
+    /// Every target of every build goes this way, a cache hit included: its
+    /// options are searched for references once, also if a query target looked
+    /// at its definition first.
+    #[tokio::test]
+    async fn a_target_is_searched_for_references_once() -> anyhow::Result<()> {
+        let _rt = crate::engine::test_rt_enter();
+        for (name, run, refs) in [
+            ("plain", "echo hi", 0),
+            ("var", "echo ${HOME}", 0),
+            ("ref", "echo ${read://dep:v}", 1),
+        ] {
+            for looked_at in [false, true] {
+                // A package of this test alone: the count is the process's.
+                let addr = format!("//searched_once/{looked_at}:{name}");
+                let engine = engine_with(vec![pluginstatictarget::Target {
+                    addr: addr.clone(),
+                    driver: "exec".to_string(),
+                    run: Some(run.to_string()),
+                    ..Default::default()
+                }])?;
+                let addr = hmodel::htaddr::parse_addr(&addr)?;
+                let rs = engine.new_state();
+                if looked_at {
+                    let spec = Arc::clone(&engine).get_spec(rs.clone(), &addr).await?;
+                    let m = Matcher::TreeOutputTo(PkgBuf::from("elsewhere"));
+                    let no = own_match(&engine, &rs, &m, &addr, &spec).await;
+                    assert_eq!(no, MatchResult::MatchNo);
+                }
+                let def = Arc::clone(&engine).get_def(rs, &addr).await?;
+                assert_eq!(def.references.len(), refs, "{addr}");
+                let edges = def.target_def.inputs.iter();
+                let edges = edges.filter(|i| i.r#ref.r#ref.format() == "//dep:v");
+                assert_eq!(edges.count(), refs, "{addr}");
+                let searched = crate::engine::deferred::SEARCHED.lock().expect("searched");
+                let times = searched.iter().filter(|a| **a == addr).count();
+                assert_eq!(times, 1, "{addr}, looked_at={looked_at}");
+            }
+        }
+        Ok(())
     }
 
     /// Like [`engine_with_home`] but wired to a read+write remote cache at
@@ -12549,6 +12602,8 @@ pub(super) mod tests {
         /// Milliseconds each blob GET waits before answering, so concurrent
         /// readers overlap.
         blob_delay_ms: std::sync::atomic::AtomicU64,
+        /// Each key and prefix asked for, reads and writes, in order.
+        asked: std::sync::Mutex<Vec<String>>,
     }
 
     impl CountingRemoteBackend {
@@ -12557,6 +12612,9 @@ pub(super) mod tests {
                 root: root.to_path_buf(),
                 ..Default::default()
             }
+        }
+        fn note(&self, key: &str) {
+            self.asked.lock().expect("lock").push(key.to_owned());
         }
         fn metadata(&self) -> usize {
             self.metadata.load(Ordering::SeqCst)
@@ -12572,6 +12630,7 @@ pub(super) mod tests {
             &self,
             key: &str,
         ) -> anyhow::Result<Option<Pin<Box<dyn tokio::io::AsyncRead + Send>>>> {
+            self.note(key);
             if key.ends_with(crate::engine::remote_cache::REMOTE_MANIFEST) {
                 self.metadata.fetch_add(1, Ordering::SeqCst);
             } else {
@@ -12589,15 +12648,18 @@ pub(super) mod tests {
         }
         async fn open_write(
             &self,
-            _key: &str,
+            key: &str,
         ) -> anyhow::Result<Pin<Box<dyn tokio::io::AsyncWrite + Send>>> {
+            self.note(key);
             Ok(Box::pin(tokio::io::sink()))
         }
         async fn exists(&self, key: &str) -> anyhow::Result<bool> {
+            self.note(key);
             self.metadata.fetch_add(1, Ordering::SeqCst);
             Ok(self.root.join(key).exists())
         }
         async fn list_names(&self, prefix: &str) -> anyhow::Result<Vec<String>> {
+            self.note(prefix);
             self.metadata.fetch_add(1, Ordering::SeqCst);
             self.lists.fetch_add(1, Ordering::SeqCst);
             let Ok(entries) = std::fs::read_dir(self.root.join(prefix)) else {
@@ -13014,6 +13076,120 @@ pub(super) mod tests {
             1,
             "the second open waits for the first fetch instead of pulling again"
         );
+        Ok(())
+    }
+
+    /// An entry that an older heph uploaded, under a key without a format name
+    /// and with blobs named by no digest, still gives `heph log` the log of
+    /// the mirror that heph left here. A build never asks for such an entry:
+    /// every key it looks up says the format of today, even where the old key
+    /// has the same digits.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_older_hephs_remote_entry_serves_its_log_and_no_build() -> anyhow::Result<()> {
+        use crate::engine::cache_codec::parse_remote_entry_name;
+        use crate::engine::key_record::KEY_FORMAT_NAME;
+        use crate::engine::local_cache::{
+            MANIFEST_V2, MANIFEST_V2_VERSION, ManifestArtifact, ManifestV2,
+        };
+        use crate::engine::remote_cache::{REMOTE_MANIFEST, RemoteManifest};
+
+        let remote = tempdir()?;
+        let remote_uri = format!("file://{}", remote.path().display());
+        let addr = hmodel::htaddr::parse_addr("//pkg:t")?;
+        let target = || pluginstatictarget::Target {
+            run: Some("echo a log line; echo hi > $OUT".to_string()),
+            ..out_target("//pkg:t")
+        };
+
+        let (seeder, _seeder_home) = engine_with_remote_bash(vec![target()], &remote_uri)?;
+        let seed_rs = seeder.new_state();
+        resolve(&seeder, &seed_rs, &addr, OutputMatcher::All).await?;
+        drain_bg(seed_rs).await;
+        let hashins = seeder.local_cache.list_target_entries(&addr)?;
+        let [hashin] = hashins.as_slice() else {
+            panic!("expected one seeded revision, got {hashins:?}");
+        };
+
+        // The remote revision as an older heph's: 16 hex digits, plain names.
+        let old = hashin.rsplit('-').next().expect("the key's digits");
+        assert_eq!(old.len(), 16, "{hashin}");
+        let target_dir = remote.path().join("pkg/t");
+        let revision = target_dir.join(old);
+        std::fs::rename(target_dir.join(hashin), &revision)?;
+        let manifest_path = revision.join(REMOTE_MANIFEST);
+        let mut uploaded: RemoteManifest = borsh::from_slice(&std::fs::read(&manifest_path)?)?;
+        uploaded.hashin = old.to_string();
+        for a in &mut uploaded.artifacts {
+            let (digest, entry) = parse_remote_entry_name(&a.name);
+            assert!(digest.is_some(), "this heph names {} by digest", a.name);
+            let entry = entry.to_string();
+            std::fs::rename(revision.join(&a.name), revision.join(&entry))?;
+            a.name = entry;
+        }
+        std::fs::write(&manifest_path, borsh::to_vec(&uploaded)?)?;
+
+        // What that heph's remote hit left here: the manifest, and no blob.
+        let backend = Arc::new(CountingRemoteBackend::new(remote.path()));
+        let (engine, _home) = engine_with_remote_bash(vec![target()], &remote_uri)?;
+        let engine = with_counting_remote(engine, backend.clone());
+        let mirrored = ManifestV2 {
+            version: MANIFEST_V2_VERSION.to_string(),
+            target: uploaded.target.clone(),
+            created_at_nanos: 1,
+            hashin: old.to_string(),
+            artifacts: uploaded
+                .artifacts
+                .iter()
+                .map(|a| ManifestArtifact {
+                    hashout: a.hashout.clone(),
+                    group: a.group.clone(),
+                    name: a.name.clone(),
+                    size: a.size,
+                    r#type: a.r#type.clone(),
+                    content_type: a.content_type.clone(),
+                    encoding: a.encoding.clone(),
+                })
+                .collect(),
+        };
+        let mut w = engine.local_cache.writer(&addr, old, MANIFEST_V2)?;
+        borsh::to_writer(&mut w, &mirrored)?;
+        w.commit()?;
+
+        let opts = crate::engine::log_api::LogOptions {
+            fetch_remote: true,
+            ..Default::default()
+        };
+        let log = engine.open_log(&addr, &opts).await?.expect("a stored log");
+        assert_eq!(
+            log.info().source,
+            crate::engine::log_api::LogSource::Cache { remote: true }
+        );
+        assert_eq!(log.info().hashin, old);
+        let mut text = String::new();
+        std::io::Read::read_to_string(&mut log.reader()?, &mut text)?;
+        assert_eq!(text, "a log line\n");
+        assert_eq!(backend.blobs(), 1, "the log came from the remote");
+
+        backend.asked.lock().expect("lock").clear();
+        let (res, events) = resolve_collecting_events(&engine, &addr).await;
+        res?;
+        assert!(
+            events.iter().any(
+                |e| matches!(&e.kind, BuildEventKind::ExecuteStart { addr, .. } if addr == "//pkg:t")
+            ),
+            "the target must run: {events:?}"
+        );
+        let asked = backend.asked.lock().expect("lock").clone();
+        assert!(!asked.is_empty(), "the build asks the remote");
+        let format = format!("{KEY_FORMAT_NAME}-");
+        for key in &asked {
+            // `pkg/t/<revision>`, and the object in it.
+            let of_today = key
+                .split('/')
+                .nth(2)
+                .is_some_and(|r| r.starts_with(&format));
+            assert!(of_today, "the build asks for {key}: {asked:?}");
+        }
         Ok(())
     }
 
@@ -13747,7 +13923,7 @@ pub(super) mod tests {
             .args
             .get("_origin")
             .expect("query input must be annotated with _origin");
-        assert_eq!(*origin, addr_a.frozen_hash_str());
+        assert_eq!(*origin, addr_a.hash_str());
         Ok(())
     }
 
@@ -21566,6 +21742,8 @@ pub(super) mod tests {
     /// Label on a leaf whose `run` succeeds declaring a host path that does
     /// not exist, refused before the entry is written: a failure past the run.
     const BADOUT_LABEL: &str = "terminal-test:badout";
+    /// Label on a leaf whose `run` leaves its artifact's hash out.
+    const NOHASH_LABEL: &str = "terminal-test:nohash";
 
     #[async_trait]
     impl RawDriver for TerminalDriver {
@@ -21623,6 +21801,7 @@ pub(super) mod tests {
                 (flag("fail"), FAIL_LABEL),
                 (flag("dup"), DUP_LABEL),
                 (flag("badout"), BADOUT_LABEL),
+                (flag("nohash"), NOHASH_LABEL),
                 (flag("wait"), WAIT_LABEL),
                 (flag("fail_late"), FAIL_LATE_LABEL),
             ]
@@ -21711,7 +21890,10 @@ pub(super) mod tests {
                     path: "out".to_string(),
                     x: false,
                 }),
-                hashout: "feedface".to_string(),
+                hashout: match labelled(NOHASH_LABEL) {
+                    true => String::new(),
+                    false => "feedface".to_string(),
+                },
             };
             let artifacts = if labelled(DUP_LABEL) {
                 vec![out.clone(), out]
@@ -23438,6 +23620,39 @@ pub(super) mod tests {
             let detail = crate::engine::event::ErrorDetail::from_error(&err);
             assert_eq!(detail.streamed, streamed, "{msg}");
             assert!(!detail.kept, "no slot on a store failure: {msg}");
+        }
+        Ok(())
+    }
+
+    /// A dependent's key holds nothing but the hashout of what it reads, so
+    /// one that an in-process driver leaves out is computed before anything
+    /// is stored or keyed.
+    #[tokio::test]
+    async fn a_hash_the_driver_leaves_out_is_that_of_the_content() -> anyhow::Result<()> {
+        let want = hdriver_support::driver_managed::content_hashout(
+            &outputartifact::Content::Raw(outputartifact::ContentRaw {
+                data: b"hi".to_vec(),
+                path: "out".to_string(),
+                x: false,
+            }),
+        )?;
+        for (nohash, want) in [(true, want.as_str()), (false, "feedface")] {
+            let mut spec = leaf_spec("//pkg:t", false)?;
+            spec.config
+                .insert("nohash".to_string(), hcore::htvalue::Value::Bool(nohash));
+            let h = terminal_harness(vec![spec])?;
+            let addr = hmodel::htaddr::parse_addr("//pkg:t")?;
+            let rs = h.engine.new_state();
+            let opts = ResultOptions::default();
+            let result = Arc::clone(&h.engine)
+                .result_addr(rs, &addr, OutputMatcher::All, &opts)
+                .await?;
+            let hashouts: Vec<String> = result
+                .artifacts
+                .iter()
+                .map(|a| a.hashout())
+                .collect::<anyhow::Result<_>>()?;
+            assert_eq!(hashouts, [want]);
         }
         Ok(())
     }

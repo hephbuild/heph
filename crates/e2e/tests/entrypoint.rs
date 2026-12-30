@@ -13,7 +13,7 @@
 //! instead. What only a real process can show — a tty, exit codes, signal
 //! deaths, stdin — is in `crates/bin-e2e/tests/entrypoint.rs`. A plugin
 //! driver's side (`cdylib_entrypoint_runs`, the seam rows of
-//! `entrypoint_survives_apply_transitive`) crosses the stable-ABI seam
+//! `entrypoint_survives_apply_transitive`) crosses the plugin interface
 //! in-process, as `plugin_fn_declarations.rs` does; the same driver as a real
 //! cdylib, through `dlopen`, is `crates/bin-e2e/tests/cdylib_entrypoint.rs`.
 
@@ -1123,42 +1123,16 @@ impl heph::engine::driver_managed::ManagedDriver for TransitiveTamper {
     }
 }
 
-/// Tell this process's SDK the host's capabilities the way a cdylib learns
-/// them: the `CreateConfig` bytes `heph_plugin_create` is handed, decoded by
-/// the SDK. In-process the SDK's static is the test binary's, shared by every
-/// test here, and every caller records the same thing — this host's bits.
-fn create_seam_plugin(root: &Path, name: &str) -> anyhow::Result<()> {
-    use buffa::Message as _;
-    let cfg = hplugin_abi::convert_stabby::CreateConfig::new(
-        root,
-        root.join(".heph"),
-        name,
-        Default::default(),
-    );
-    let bytes = hplugin_abi::convert_stabby::create_config_to_pb(&cfg).encode_to_vec();
-    let decoded = hplugin_sdk::stabby::create_config_from_bytes(&bytes)?;
-    anyhow::ensure!(
-        hplugin_sdk::stabby::host_capabilities().entrypoints,
-        "the SDK recorded the entrypoint bit ({decoded:?})"
-    );
-    Ok(())
-}
-
-/// `driver` exported by the SDK and decoded by the host loader — the same
-/// `named_managed_driver` → `decode_drivers` pair a cdylib's components go
-/// through — as the parts of plugin `name`.
+/// `driver` over the plugin interface that a library's crosses, as the parts
+/// of a plugin that has nothing else. The driver has the plugin's name, so it
+/// is reached as the plugin.
 fn behind_the_seam(
-    root: &Path,
-    name: &str,
+    init: &heph::engine::PluginInit,
     driver: impl heph::engine::driver_managed::ManagedDriver + 'static,
 ) -> anyhow::Result<PluginParts> {
-    create_seam_plugin(root, name)?;
-    let exported = hplugin_sdk::stabby::named_managed_driver(name, driver)?;
-    let mut parts = PluginParts::default();
-    for (_local, host) in hplugin_stabby::load_stable::decode_drivers([exported])? {
-        parts = parts.with_managed_driver(Box::new(host));
-    }
-    Ok(parts)
+    plugin_testkit::parts(&init.name, &init.root, &init.home, |_| {
+        Ok(plugin_testkit::Plugin::new().driver(Arc::new(driver)))
+    })
 }
 
 /// The entrypoint attribute is the parse's: a driver whose `apply_transitive`
@@ -1166,8 +1140,8 @@ fn behind_the_seam(
 /// changes it — or makes a plain target an entrypoint — is refused (R13).
 ///
 /// Every row runs twice: the driver in-process, and the same driver behind the
-/// stable-ABI seam (SDK guest ↔ host proxy, the def encoded both ways), which
-/// is where a third-party cdylib's `apply_transitive` reaches the engine from.
+/// plugin interface (SDK ↔ heph's proxy, the def encoded both ways), which is
+/// where a third-party cdylib's `apply_transitive` reaches the engine from.
 /// Not through `dlopen`: the def rides the `ApplyTransitive` payload, so a
 /// loaded library would have nothing new to reject.
 #[tokio::test]
@@ -1220,7 +1194,7 @@ async fn entrypoint_survives_apply_transitive() -> anyhow::Result<()> {
                     passthrough: via == "seam",
                 };
                 if via == "seam" {
-                    behind_the_seam(&init.root, "tamper", driver)
+                    behind_the_seam(init, driver)
                 } else {
                     Ok(PluginParts::default().with_managed_driver(Box::new(driver)))
                 }
@@ -1255,6 +1229,76 @@ target(name = "plain", driver = "tamper", deps = [":carrier"], run = ["true"], o
             }
             (got, want) => panic!("{row}: got {:?}, want {want:?}", got.map(|_| ())),
         }
+    }
+    Ok(())
+}
+
+/// Answers every approval with `approve`, counting the questions.
+struct Answers {
+    approve: bool,
+    asked: AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl heph::engine::approval::ApprovalHandler for Answers {
+    async fn request_approval(
+        &self,
+        _req: heph::engine::approval::ApprovalRequest,
+        _ctoken: &hcore::hasync::StdCancellationToken,
+    ) -> anyhow::Result<bool> {
+        self.asked.fetch_add(1, Ordering::SeqCst);
+        Ok(self.approve)
+    }
+}
+
+/// `approval` on the entrypoint of a loaded plugin's driver asks as on a
+/// builtin's (`approval_gate`): a "no" never reaches the driver's run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn approval_on_a_loaded_plugins_entrypoint_asks() -> anyhow::Result<()> {
+    let ws = WorkspaceBuilder::new()?
+        .with_provider(|init| {
+            Box::new(pluginbuildfile::Provider::new(
+                init.root.to_path_buf(),
+                init.runtime.clone(),
+                Arc::clone(&init.functions),
+            ))
+        })
+        .with_plugin("fgtool", |init| behind_the_seam(init, ForegroundTool))
+        .build()?;
+    ws.write_build_file(
+        "app",
+        r#"target(name = "tool", driver = "fgtool", approval = True)"#,
+    );
+    let caller = tempfile::tempdir()?;
+    for approve in [false, true] {
+        let out = caller.path().join(format!("out-{approve}"));
+        let answers = Arc::new(Answers {
+            approve,
+            asked: AtomicUsize::new(0),
+        });
+        let rs = ws.engine.new_state_full(
+            true,
+            None,
+            hcore::pending::Pending::new_counter(),
+            Engine::DEFAULT_LOG_TAIL_LINES,
+            Some(Arc::clone(&answers) as Arc<dyn heph::engine::approval::ApprovalHandler>),
+        );
+        let req = request("//app:tool", caller.path(), &[], &out)?;
+        let outcome = Arc::clone(&ws.engine).invoke(rs, req).await;
+        assert_eq!(answers.asked.load(Ordering::SeqCst), 1, "{approve}: asked");
+        assert_eq!(out.exists(), approve, "{approve}: the tool ran");
+        if approve {
+            assert_eq!(exited(outcome), Exit::Code(42));
+            continue;
+        }
+        let Ok(InvokeOutcome::Failed(e)) = outcome else {
+            panic!("a no ends the run: {outcome:?}");
+        };
+        assert!(
+            e.downcast_ref::<heph::engine::error::ApprovalDeniedError>()
+                .is_some(),
+            "{e:#}"
+        );
     }
     Ok(())
 }
@@ -2159,23 +2203,21 @@ impl heph::engine::driver_managed::ManagedDriver for ForegroundTool {
     }
 }
 
-/// `cdylib_entrypoint_runs`, across the stable-ABI seam in-process: a guest
-/// driver behind the SDK (host capability bit set by `CreateConfig`, as the
-/// loader does) declares an entrypoint and spawns its tool through
+/// `cdylib_entrypoint_runs`, over the plugin interface in-process: a plugin's
+/// driver behind the SDK declares an entrypoint and spawns its tool through
 /// `hplugin_sdk::foreground`, and the real `Engine::invoke` drives it. The tool
 /// runs in the caller's cwd with the caller's env plus `HEPH_ROOT` and the args
 /// byte for byte; its exit code is the outcome; and a SIGTERM pushed into the
-/// request's signal channel crosses the `RunInFrame.signal` relay, reaches the
-/// tool's trap, and its chosen exit code comes back (E19, R5, N8).
+/// request's signal channel is relayed to the plugin, reaches the tool's trap,
+/// and its chosen exit code comes back.
 ///
 /// The same rows through a real `dlopen` are `crates/bin-e2e`'s
 /// `cdylib_entrypoint_runs` (`tests/cdylib_entrypoint.rs`, against the
 /// test-only `crates/plugin-entrypoint-test-cdylib`, this driver's twin),
-/// which adds what this one cannot: the symbol and stabby type-report checks
-/// (`heph_plugin_abi_semver`, `get_stabbied`), the plugin's own copies of the
-/// SDK's statics and of `tracing`/the supervisor sink (here they are the test
-/// binary's, shared with the host), the cdylib runtime being a separate
-/// library instance, and a tty (in-process the tool inherits the test
+/// which adds what this one cannot: the library's entry, the plugin's own
+/// copies of the SDK's statics and of `tracing`/the supervisor sink (here they
+/// are the test binary's, shared with the host), the plugin's runtime being a
+/// separate library instance, and a tty (in-process the tool inherits the test
 /// runner's fds). This one stays for its cheaper rows: the sandbox being gone
 /// and the run in seconds.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2188,9 +2230,7 @@ async fn cdylib_entrypoint_runs() -> anyhow::Result<()> {
                 Arc::clone(&init.functions),
             ))
         })
-        .with_plugin("fgtool", |init| {
-            behind_the_seam(&init.root, "fgtool", ForegroundTool)
-        })
+        .with_plugin("fgtool", |init| behind_the_seam(init, ForegroundTool))
         .build()?;
     ws.write_build_file("app", r#"target(name = "tool", driver = "fgtool")"#);
     // `HEPH_ROOT` is the engine's root as configured, not canonicalized.
@@ -2256,7 +2296,7 @@ fn lowered_nofile() -> u64 {
 
 /// R8/D5: the caller's open-file soft limit and signal mask reach the tool —
 /// heph's raised limit and std's cleared mask do not — for a builtin driver
-/// and for a plugin driver across the stable-ABI seam alike (both travel on
+/// and for a plugin driver over the plugin interface alike (both travel on
 /// the run's `Foreground`). The blocked SIGUSR1 the tool sends itself stays
 /// pending, so it lives on to say so.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2290,9 +2330,7 @@ target(name = "ep", driver = "bash", entrypoint = True,
                 Arc::clone(&init.functions),
             ))
         })
-        .with_plugin("fgtool", |init| {
-            behind_the_seam(&init.root, "fgtool", ForegroundTool)
-        })
+        .with_plugin("fgtool", |init| behind_the_seam(init, ForegroundTool))
         .build()?;
     ws.write_build_file("app", r#"target(name = "tool", driver = "fgtool")"#);
     let caller = tempfile::tempdir()?;

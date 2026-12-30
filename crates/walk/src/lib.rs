@@ -11,7 +11,8 @@
 //!
 //! Every ignore set also prunes a directory named with
 //! [`HEPH_DIR_PREFIX`](hconfig::HEPH_DIR_PREFIX) (`.heph`, `.heph3`,
-//! `.heph-gocache`, …): heph-owned, never source.
+//! `.heph-gocache`, …): heph-owned, never source. A plugin's walk has the
+//! prefixes that heph sent it instead ([`Ignore::with_dir_prefixes`]).
 //!
 //! Two ignore sources, both workspace-root-relative:
 //!  - `dirs`: absolute directories pruned by exact path (heph home + literal
@@ -58,6 +59,8 @@ pub use cached_walker::{
 pub struct Ignore {
     /// Absolute directories pruned by exact path.
     dirs: Vec<PathBuf>,
+    /// A directory whose own name starts with one of these is pruned.
+    dir_prefixes: Vec<String>,
     /// The raw ignore globs, kept so callers can chain them with a target's own
     /// excludes when compiling a per-target matcher.
     globs: Vec<String>,
@@ -92,13 +95,6 @@ pub const GIT_SKIP_GLOB: &str = "**/.git/**";
 
 pub use hconfig::HEPH_DIR_PREFIX;
 
-/// Whether the last component of `path` names a heph-owned directory.
-fn is_heph_dir_name(path: &Path) -> bool {
-    path.file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(|n| n.starts_with(HEPH_DIR_PREFIX))
-}
-
 impl Ignore {
     /// An ignore set for a walker with no user skip configuration: prunes
     /// [`GIT_SKIP_GLOB`] (and, like every set, `.heph*` dirs).
@@ -117,11 +113,28 @@ impl Ignore {
     /// here; the matchers themselves are compiled on first use (see the type
     /// docs).
     pub fn new(dirs: &[PathBuf], globs: &[String]) -> anyhow::Result<Self> {
+        Self::with_dir_prefixes(dirs, &[HEPH_DIR_PREFIX.to_owned()], globs)
+    }
+
+    /// Prunes nothing, heph's own directories neither.
+    pub fn nothing() -> Self {
+        Self::with_dir_prefixes(&[], &[], &[]).expect("empty ignore set is valid")
+    }
+
+    /// [`Self::new`] with the caller's `dir_prefixes` in place of
+    /// [`HEPH_DIR_PREFIX`]: for a plugin, which heph tells what its own
+    /// directories are called.
+    pub fn with_dir_prefixes(
+        dirs: &[PathBuf],
+        dir_prefixes: &[String],
+        globs: &[String],
+    ) -> anyhow::Result<Self> {
         for g in globs.iter().map(String::as_str).chain(dir_globs(globs)) {
             check_pattern(g).with_context(|| format!("invalid ignore pattern '{g}'"))?;
         }
         Ok(Self {
             dirs: dirs.to_vec(),
+            dir_prefixes: dir_prefixes.to_vec(),
             globs: globs.to_vec(),
             compiled: std::sync::OnceLock::new(),
         })
@@ -172,7 +185,8 @@ impl Ignore {
     /// named with [`HEPH_DIR_PREFIX`], or a directory whose path matches a glob /
     /// a recursive glob's prefix.
     ///
-    /// The `.heph*` rule holds for every ignore set, `Ignore::default()` too: a
+    /// The `.heph*` rule holds for every ignore set of heph's own, `Ignore::default()` too
+    /// ([`Self::with_dir_prefixes`] has what its caller passes instead): a
     /// heph-owned directory is never source. The exact-path rule only catches the
     /// *current* home; this one also catches a leftover home from an older
     /// default (`.heph3`), whose staged `BUILD` files and failed sandboxes would
@@ -192,7 +206,9 @@ impl Ignore {
         if rel.as_os_str().is_empty() {
             return false;
         }
-        is_heph_dir_name(abs) || self.compiled().is_ok_and(|c| c.dir_any.is_match(rel))
+        let name = abs.file_name().and_then(|n| n.to_str());
+        let named = |n: &str| self.dir_prefixes.iter().any(|p| n.starts_with(p.as_str()));
+        name.is_some_and(named) || self.compiled().is_ok_and(|c| c.dir_any.is_match(rel))
     }
 
     /// True if the file at workspace-relative `rel` is excluded by an ignore glob.
@@ -385,6 +401,16 @@ mod tests {
         let ig = Ignore::new(&[], &["some/*.go".to_string()]).unwrap();
         assert!(ig.exclude_file(p("some/a.go")));
         assert!(!ig.prune_dir(p("/ws/some"), p("some")));
+    }
+
+    #[test]
+    fn a_callers_prefixes_take_the_place_of_hephs() {
+        let ig = Ignore::with_dir_prefixes(&[], &[".other".to_string()], &[]).unwrap();
+        assert!(ig.prune_dir(p("/ws/a/.other3"), p("a/.other3")));
+        assert!(ig.prunes_package(p("/ws"), p(".other/stage/x")));
+        assert!(!ig.prune_dir(p("/ws/.heph3"), p(".heph3")));
+        assert!(!ig.prune_dir(p("/ws/.other/x"), p("")));
+        assert!(!Ignore::nothing().prune_dir(p("/ws/.heph3"), p(".heph3")));
     }
 
     #[test]

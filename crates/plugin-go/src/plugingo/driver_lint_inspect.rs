@@ -176,8 +176,8 @@ impl ManagedDriver for GoLintInspectDriver {
                 },
                 // One shared binary, listed per file so it can be exec'd.
                 GOVET_TOOL_GROUP => DepShape::staged(&[
-                    hdriver_support::stage::READ_ONLY_ANNOTATION,
-                    hdriver_support::stage::STAGE_PER_FILE_ANNOTATION,
+                    hplugin::driver::input_facts::READ_ONLY_ANNOTATION,
+                    hplugin::driver::input_facts::STAGE_PER_FILE_ANNOTATION,
                 ]),
                 _ => DepShape::staged(&[]),
             })?;

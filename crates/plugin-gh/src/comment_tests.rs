@@ -859,6 +859,25 @@ fn two_matrix_legs_do_not_share_a_comment() {
     );
 }
 
+/// The comment that the hook leaves of one failed build, called as it is and as
+/// a loaded plugin's: the final one, which is there as soon as heph has waited
+/// for the hook.
+#[tokio::test(flavor = "multi_thread")]
+async fn heph_waits_for_the_final_comment() {
+    let mut left = Vec::new();
+    for over in crate::linked_tests::SEAMS {
+        let gh = FakeGitHub::start(create_flow());
+        let hook = hook_commenting_to(CommentClient::new(config(&gh.url, "sec", "1-1")));
+        over.tell(hook, &crate::linked_tests::failed_build(None))
+            .await;
+        left.push(gh.last_written_body().expect("a comment"));
+    }
+    let [direct, loaded] = left.try_into().expect("two ways");
+    assert_eq!(loaded, direct);
+    assert!(loaded.contains("//a:broken"), "{loaded}");
+    assert!(!loaded.contains("still running"), "{loaded}");
+}
+
 /// A hook whose comment goes to `c`, with no summary, JSON or annotations.
 fn hook_commenting_to(c: CommentClient) -> GhaHook {
     GhaHook {

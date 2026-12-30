@@ -16,8 +16,8 @@
 //! # The launch starts from nothing
 //!
 //! The launch command runs under `env_clear` plus the config's `launch_env`,
-//! in the config's `cwd` (or `/`), never with heph's own environment or
-//! working directory. A launch like `devenv shell --` passes what it
+//! in the config's `cwd` (or `/`; a relative one is taken from the workspace
+//! root), never with heph's own environment or working directory. A launch like `devenv shell --` passes what it
 //! was started with through to the agent, and the agent's environment is every
 //! target's base — so an inherited launch handed each target whatever the user
 //! had exported in the shell that ran heph, and none of it was in any key: two
@@ -79,6 +79,9 @@ pub struct SessionConfig {
     /// their own sandbox cwd from the request. `devenv shell` resolves its
     /// environment relative to where it runs, so a runner target that is not in
     /// the devenv root has to say where the root is.
+    ///
+    /// Absolute, or relative to the workspace root, which it may not leave: a
+    /// `runner.json` with a relative one names no machine's path.
     ///
     /// Unset means `/`, never the directory heph was invoked from: that would
     /// make the environment the launch enters depend on where the user stood,
@@ -147,6 +150,8 @@ struct Live {
 }
 
 pub struct SessionRunner {
+    /// Where a relative [`SessionConfig::cwd`] is taken from.
+    workspace_root: PathBuf,
     /// The directory under which this user's private socket directory is
     /// made: [`SOCKET_ROOT`] outside tests. See [`socket_path`].
     socket_root: PathBuf,
@@ -162,22 +167,18 @@ pub struct SessionRunner {
     live: Mutex<Vec<Live>>,
 }
 
-impl Default for SessionRunner {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl SessionRunner {
+    /// The runner of the workspace at `workspace_root`, which is absolute.
     /// Sockets go under [`SOCKET_ROOT`].
-    pub fn new() -> Self {
-        Self::with_socket_root(PathBuf::from(SOCKET_ROOT))
+    pub fn new(workspace_root: PathBuf) -> Self {
+        Self::with_socket_root(workspace_root, PathBuf::from(SOCKET_ROOT))
     }
 
     /// Sockets go under `socket_root` instead, so a test does not share the
     /// real per-user directory with every other heph on the machine.
-    pub fn with_socket_root(socket_root: PathBuf) -> Self {
+    pub fn with_socket_root(workspace_root: PathBuf, socket_root: PathBuf) -> Self {
         Self {
+            workspace_root,
             socket_root,
             slots: Mutex::new(HashMap::new()),
             live: Mutex::new(Vec::new()),
@@ -219,6 +220,8 @@ impl SessionRunner {
                 ctx.addr
             );
         }
+        let cwd = launch_dir(&self.workspace_root, cfg.cwd.as_deref())
+            .with_context(|| format!("runner {}", ctx.addr))?;
 
         let exe = std::env::current_exe()
             .map_err(|e| anyhow::anyhow!("runner {}: locate the heph binary: {e}", ctx.addr))?;
@@ -245,7 +248,7 @@ impl SessionRunner {
         //
         // `has_exited` is non-blocking and needs no thread at all, which
         // removes the dependency entirely.
-        let mut cmd = launch_command(cfg, &program, &args, &socket);
+        let mut cmd = launch_command(cfg, &cwd, &program, &args, &socket);
         cmd
             // Piped, emphatically not inherited. An inherited descriptor makes
             // the agent a co-owner of heph's own stdout and stderr, and the
@@ -416,21 +419,50 @@ fn build_launch_argv(
     Ok((PathBuf::from(head), args))
 }
 
+/// Where the launch runs: `cwd` if it is absolute, inside `workspace_root` if
+/// it is relative, and `/` without one.
+///
+/// A relative `cwd` that climbs out of the workspace is refused: what lies
+/// there is another thing on every machine. `..` is taken out of the text, so
+/// that a link on the way cannot lead it out either.
+fn launch_dir(workspace_root: &Path, cwd: Option<&str>) -> anyhow::Result<PathBuf> {
+    use std::path::Component;
+
+    let cwd = Path::new(cwd.unwrap_or("/"));
+    if cwd.is_absolute() {
+        return Ok(cwd.to_path_buf());
+    }
+    let mut inside = PathBuf::new();
+    for part in cwd.components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => anyhow::ensure!(
+                inside.pop(),
+                "the session's `cwd` {cwd:?} leaves the workspace. A relative `cwd` is taken \
+                 from the workspace root: give a directory inside it, or an absolute path"
+            ),
+            part => inside.push(part),
+        }
+    }
+    Ok(workspace_root.join(inside))
+}
+
 /// The launch `Command`'s argv, cwd and environment.
 ///
 /// `env_clear`, then the config's `launch_env`, then [`SOCK_ENV`] last so a
-/// config cannot point the agent at another socket; the config's `cwd`, or `/`.
+/// config cannot point the agent at another socket; `cwd` is [`launch_dir`]'s.
 /// Nothing of heph's own environment or working directory gets through: see the
 /// module docs for why that would be a cache leak.
 fn launch_command(
     cfg: &SessionConfig,
+    cwd: &Path,
     program: &Path,
     args: &[OsString],
     socket: &Path,
 ) -> std::process::Command {
     let mut cmd = std::process::Command::new(program);
     cmd.args(args)
-        .current_dir(cfg.cwd.as_deref().unwrap_or("/"))
+        .current_dir(cwd)
         .env_clear()
         .envs(&cfg.launch_env)
         .env(SOCK_ENV, socket);
@@ -806,13 +838,14 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let cfg = SessionConfig {
             launch: vec!["/usr/bin/env".to_string()],
-            cwd: Some(dir.path().to_string_lossy().into_owned()),
+            cwd: None,
             launch_env: BTreeMap::from([
                 ("XR_DECLARED".to_string(), "yes".to_string()),
                 (SOCK_ENV.to_string(), "/not/this.sock".to_string()),
             ]),
         };
-        let out = launch_command(&cfg, Path::new("/usr/bin/env"), &[], Path::new("/s.sock"))
+        let (env, sock) = (Path::new("/usr/bin/env"), Path::new("/s.sock"));
+        let out = launch_command(&cfg, dir.path(), env, &[], sock)
             .output()
             .expect("run env");
         assert!(out.status.success(), "{out:?}");
@@ -907,7 +940,8 @@ mod tests {
             } else {
                 pid_file.clone()
             });
-            let runner = SessionRunner::with_socket_root(dir.path().to_path_buf());
+            let root = dir.path().to_path_buf();
+            let runner = SessionRunner::with_socket_root(root.clone(), root);
             let ctx = RunnerCtx {
                 addr: "//:env",
                 fingerprint: "f",
@@ -955,7 +989,8 @@ mod tests {
             launch_env: BTreeMap::from([("UP".to_string(), up.display().to_string())]),
             ..SessionConfig::default()
         };
-        let runner = SessionRunner::with_socket_root(root.path().to_path_buf());
+        let runner =
+            SessionRunner::with_socket_root(root.path().to_path_buf(), root.path().to_path_buf());
         let ctx = RunnerCtx {
             addr: "//r:r",
             fingerprint: "fp",
@@ -988,10 +1023,34 @@ mod tests {
             launch: vec!["/bin/pwd".to_string()],
             ..SessionConfig::default()
         };
-        let out = launch_command(&cfg, Path::new("/bin/pwd"), &[], Path::new("/s.sock"))
+        let cwd = launch_dir(Path::new("/ws"), cfg.cwd.as_deref()).expect("no cwd");
+        let (pwd, sock) = (Path::new("/bin/pwd"), Path::new("/s.sock"));
+        let out = launch_command(&cfg, &cwd, pwd, &[], sock)
             .output()
             .expect("run pwd");
         assert!(out.status.success(), "{out:?}");
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "/");
+    }
+
+    /// An absolute `cwd` is as written, whatever it is. A relative one is in the
+    /// workspace, by its text alone, and refused where that leaves it.
+    #[test]
+    fn a_relative_cwd_is_inside_the_workspace() {
+        let dir = |cwd| launch_dir(Path::new("/ws"), Some(cwd));
+        for (cwd, want) in [
+            ("/repo/../p", "/repo/../p"),
+            ("p", "/ws/p"),
+            ("./p//q/", "/ws/p/q"),
+            ("p/../q", "/ws/q"),
+            ("...", "/ws/..."),
+            (".", "/ws"),
+            ("", "/ws"),
+        ] {
+            assert_eq!(dir(cwd).expect(cwd), Path::new(want), "{cwd:?}");
+        }
+        for cwd in ["..", "../ws", "p/../..", "p/../../ws/p"] {
+            let e = dir(cwd).expect_err(cwd).to_string();
+            assert!(e.contains(&format!("{cwd:?} leaves the workspace")), "{e}");
+        }
     }
 }

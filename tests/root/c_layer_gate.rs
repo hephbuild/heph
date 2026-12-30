@@ -17,13 +17,10 @@ const ROOT: &str = env!("CARGO_MANIFEST_DIR");
 
 /// What of `plugin-abi` may change without the job: what only describes or
 /// converts messages, which shares no state between threads.
-const NOT_LISTED: [&str; 16] = [
+const NOT_LISTED: [&str; 14] = [
     "protocol/",
     "src/ability",
     "src/chain.rs",
-    // The old interface's.
-    "src/convert_stabby.rs",
-    "src/states_prefix.rs",
     "src/convert/",
     "src/feature.rs",
     "src/ledger.rs",

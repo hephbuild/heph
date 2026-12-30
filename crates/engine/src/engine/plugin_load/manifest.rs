@@ -25,9 +25,29 @@
 //! pack`, which the plugin's author runs, refuses them
 //! ([`Manifest::check_known_keys`]).
 //!
+//! A manifest from before heph's plugin protocol is refused as that, and with
+//! the plugin's name and version ([`ManifestError::built_before`]): one in the
+//! form without a format version, and one whose `core.native` `requires` is a
+//! version string.
+//!
 //! A url, as written or resolved, reaches no hash: nothing here is keyed by
 //! one, and a parsed [`Manifest`] holds no base, so resolving against another
 //! base gives other urls from the same bytes (I24).
+//!
+//! # What is frozen
+//!
+//! Every heph reads the manifests that every other wrote, earlier and later:
+//! - A format, once read, is read forever: format 1 has the fields of
+//!   [`RawManifest`], [`HostRef`], [`OwnHostEntry`] and [`RawVariant`], and
+//!   none of them gets another meaning (`format_1_is_read_forever`).
+//! - A key that this heph does not know is passed over in `entries`
+//!   (`unknown_entry_kind_is_skipped`) and in the `requires` of [`CORE_NATIVE`]
+//!   (`skips_unknown_requires_key`), so either may gain one. What every heph
+//!   understands in that `requires` is `protocol` and `needs`
+//!   (`hplugin_abi::protocol::Requires`).
+//! - A new field anywhere else is a new format, which an earlier heph answers
+//!   with "upgrade heph" (`manifest_version_read_first`). Passed over, it could
+//!   have the wrong files used without a word.
 
 pub mod path;
 pub mod url;
@@ -36,6 +56,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io::Read;
 
+use hplugin_abi::agree::{Entry as Pinned, PluginId};
 pub use hplugin_runtime::parts::ComponentKind as EntryKind;
 pub use path::{AssetKind, PathKindError, PluginPath, PluginPathError, is_asset_name};
 use serde::Deserialize;
@@ -65,6 +86,9 @@ pub enum ManifestOrigin {
     Url,
     /// Read from disk by `path:`.
     Path,
+    /// Read from disk by `pack`, which fills in the `requires` of
+    /// [`CORE_NATIVE`] where it is left out.
+    Pack,
 }
 
 /// A manifest refused, with the message to show.
@@ -72,6 +96,35 @@ pub enum ManifestOrigin {
 #[error("{message}")]
 pub struct ManifestError {
     message: String,
+    /// The plugin of a manifest from before the protocol.
+    built_before: Option<Box<PluginId>>,
+}
+
+impl ManifestError {
+    fn new(message: String) -> Self {
+        Self {
+            message,
+            built_before: None,
+        }
+    }
+
+    /// The manifest is from before heph's plugin protocol. No config file is
+    /// known here; who read it from one says more ([`Self::built_before`]).
+    fn before_protocol(id: PluginId, origin: ManifestOrigin) -> Self {
+        let entry = match origin {
+            ManifestOrigin::Url => Pinned::Given,
+            ManifestOrigin::Path | ManifestOrigin::Pack => Pinned::Path,
+        };
+        Self {
+            message: id.built_before_protocol(entry).message,
+            built_before: Some(Box::new(id)),
+        }
+    }
+
+    /// The plugin, if its manifest is from before heph's plugin protocol.
+    pub fn built_before(&self) -> Option<&PluginId> {
+        self.built_before.as_deref()
+    }
 }
 
 /// A host an entry runs on: its name and what the plugin needs from it, in
@@ -79,6 +132,9 @@ pub struct ManifestError {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct HostRef {
     pub name: String,
+    /// `null` where it is left out, which only [`ManifestOrigin::Pack`] lets
+    /// pass.
+    #[serde(default)]
     pub requires: Json,
 }
 
@@ -507,9 +563,7 @@ pub fn parse_manifest(
     reader
         .take(MAX_MANIFEST_BYTES as u64 + 1)
         .read_to_end(&mut bytes)
-        .map_err(|e| ManifestError {
-            message: format!("reading plugin manifest {src}: {e}"),
-        })?;
+        .map_err(|e| ManifestError::new(format!("reading plugin manifest {src}: {e}")))?;
     parse_manifest_bytes(&bytes, src, origin)
 }
 
@@ -520,9 +574,13 @@ pub fn parse_manifest_bytes(
     origin: ManifestOrigin,
 ) -> Result<Manifest, ManifestError> {
     let mut skipped_keys = Vec::new();
-    let raw = read_manifest(bytes, &mut skipped_keys).map_err(|detail| ManifestError {
-        message: format!("plugin manifest {src}: {detail}"),
-    })?;
+    let raw =
+        read_manifest(bytes, &mut skipped_keys).map_err(
+            |detail| match released_before_protocol(bytes, src) {
+                Some(id) => ManifestError::before_protocol(id, origin),
+                None => ManifestError::new(format!("plugin manifest {src}: {detail}")),
+            },
+        )?;
     let mut manifest = Manifest {
         src: src.to_owned(),
         name: raw.name,
@@ -538,13 +596,41 @@ pub fn parse_manifest_bytes(
         raw.entries,
         manifest.host.as_ref(),
         &manifest.assets,
+        origin,
         &mut skipped_keys,
     )
     .map_err(|e| manifest.err(e))?;
     manifest.entries = entries;
     manifest.skipped_entries = skipped;
     manifest.skipped_keys = skipped_keys;
+    // Heph's plugin interface once had a version instead of the protocol.
+    // `pack` reads what to write from the library, and says so itself.
+    let is_before = |e: &Entry| e.host.name == CORE_NATIVE && e.host.requires.is_string();
+    if origin != ManifestOrigin::Pack && manifest.entries.iter().any(is_before) {
+        return Err(ManifestError::before_protocol(manifest.id(), origin));
+    }
     Ok(manifest)
+}
+
+/// The plugin of a manifest in the form that heph released before the one with
+/// a format version. Releases with it stay pinned for good, so it is told by
+/// its name and its `artifacts` alone, and nothing else in it is an error.
+fn released_before_protocol(bytes: &[u8], src: &str) -> Option<PluginId> {
+    #[derive(Deserialize)]
+    struct Released {
+        manifest: Option<Json>,
+        name: String,
+        version: Option<Json>,
+        #[serde(rename = "artifacts")]
+        _artifacts: Json,
+    }
+    let released: Released = serde_json::from_slice(bytes).ok()?;
+    released.manifest.is_none().then(|| PluginId {
+        name: released.name,
+        version: released.version.and_then(|v| v.as_str().map(str::to_owned)),
+        manifest: Some(src.to_owned()),
+        library: None,
+    })
 }
 
 fn read_manifest(bytes: &[u8], skipped_keys: &mut Vec<String>) -> Result<RawManifest, String> {
@@ -557,11 +643,9 @@ fn read_manifest(bytes: &[u8], skipped_keys: &mut Vec<String>) -> Result<RawMani
     match read_json::<Format>(bytes, &mut Vec::new())?.manifest {
         Some(FORMAT_VERSION) => {}
         None => {
-            return Err(
-                "no format version: it was published for an older heph; use a release of the \
-                 plugin made for this one"
-                    .to_owned(),
-            );
+            return Err(format!(
+                "no format version; a manifest states \"manifest\": {FORMAT_VERSION}"
+            ));
         }
         Some(v) => {
             return Err(format!(
@@ -680,16 +764,35 @@ fn check_assets(assets: &BTreeMap<String, Asset>, origin: ManifestOrigin) -> Res
 const LOCAL_IN_URL_MANIFEST: &str = "a local asset, but the manifest was fetched from a URL; local \
                                      assets are for path: manifests only";
 
+/// Every host states what the plugin needs from it, but for the one that
+/// `pack` asks the library about.
+fn check_requires(host: &HostRef, origin: ManifestOrigin) -> Result<(), String> {
+    let native = host.name == CORE_NATIVE;
+    if !host.requires.is_null() || native && origin == ManifestOrigin::Pack {
+        return Ok(());
+    }
+    let hint = if native {
+        "; heph tool probe-native <library> prints the requires of a built library"
+    } else {
+        ""
+    };
+    Err(format!("host {} has no requires{hint}", host.name))
+}
+
 /// The entries of the kinds this heph knows, in kind order, and the keys of
 /// the others.
 fn check_entries(
     raw: BTreeMap<String, Json>,
     default: Option<&HostRef>,
     assets: &BTreeMap<String, Asset>,
+    origin: ManifestOrigin,
     skipped_keys: &mut Vec<String>,
 ) -> Result<(Vec<Entry>, Vec<String>), String> {
     if raw.is_empty() {
         return Err("entries is empty; a plugin provides at least one kind".to_owned());
+    }
+    if let Some(default) = default {
+        check_requires(default, origin)?;
     }
     let mut entries: Vec<Entry> = Vec::with_capacity(raw.len());
     let mut skipped = Vec::new();
@@ -712,6 +815,7 @@ fn check_entries(
             let at = format!("entries.{kind}");
             let own: OwnHostEntry =
                 read_value(value, &at, skipped_keys).map_err(|e| format!("{at}: {e}"))?;
+            check_requires(&own.host, origin).map_err(|e| format!("{at}: {e}"))?;
             if default.is_some_and(|default| default.name == own.host.name) {
                 return Err(format!(
                     "entries.{kind} names host {}, the manifest's default; write it as the plain \
@@ -780,12 +884,20 @@ fn check_entries(
 impl Manifest {
     /// `detail` as an error, after the plugin and its manifest.
     fn err(&self, detail: impl fmt::Display) -> ManifestError {
-        ManifestError {
-            message: format!(
-                "plugin {} (manifest {}): {detail}",
-                quoted(&self.name),
-                self.src
-            ),
+        ManifestError::new(format!(
+            "plugin {} (manifest {}): {detail}",
+            quoted(&self.name),
+            self.src
+        ))
+    }
+
+    /// The plugin as a refusal names it.
+    pub(crate) fn id(&self) -> PluginId {
+        PluginId {
+            name: self.name.clone(),
+            version: Some(self.version.clone()),
+            manifest: Some(self.src.clone()),
+            library: None,
         }
     }
 
@@ -825,13 +937,13 @@ impl Manifest {
                 .assets
                 .get(name)
                 .and_then(|asset| asset.select(platform))
-                .ok_or_else(|| ManifestError {
-                    message: format!(
+                .ok_or_else(|| {
+                    ManifestError::new(format!(
                         "plugin {} {} (manifest {}) has no asset {name} for {platform}",
                         quoted(&self.name),
                         self.version,
                         self.src
-                    ),
+                    ))
                 })?;
             picked.push((name, variant));
         }
@@ -853,11 +965,11 @@ impl Manifest {
             .assets
             .get_key_value(name)
             .ok_or_else(|| self.err(format!("no asset {} in it", quoted(name))))?;
-        let variant = asset.select(platform).ok_or_else(|| ManifestError {
-            message: format!(
+        let variant = asset.select(platform).ok_or_else(|| {
+            ManifestError::new(format!(
                 "plugin {} has no asset {name} for {platform}",
                 quoted(&self.name)
-            ),
+            ))
         })?;
         self.check_selected(name, variant, base)
     }

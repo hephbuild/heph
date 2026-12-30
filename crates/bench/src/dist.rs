@@ -78,19 +78,21 @@ fn host_arch() -> &'static str {
     }
 }
 
-/// What `heph tool probe-native` prints: the `core.native` ABI the library
-/// requires and the component kinds its `create` returns.
+/// What `heph tool probe-native` prints: what the library requires of
+/// `core.native`, and the component kinds its `create` returns. Each of the two
+/// builds has a heph of its own, so either form comes: a heph from before
+/// `requires` prints `abi` for every library.
 #[derive(serde::Deserialize)]
 struct NativeProbe {
-    abi: String,
+    #[serde(alias = "abi")]
+    requires: serde_json::Value,
     kinds: Vec<String>,
 }
 
 /// Write the go plugin's `manifest: 1` beside its cdylib in the dist root
 /// (a `local` asset must sit beside its manifest) and return its path.
 /// `requires` and `entries` come from the dist's own `heph` probing the
-/// library, the same answer `tools/pluginmanifest` publishes, so each side
-/// of a comparison describes its own library.
+/// library, so each side of a comparison describes its own library.
 fn write_go_manifest(dist: &Dist) -> Result<PathBuf> {
     let file = format!("heph-go-plugin.{DYLIB_EXT}");
     let dylib = dist.plugin("go");
@@ -135,7 +137,7 @@ fn write_go_manifest(dist: &Dist) -> Result<PathBuf> {
         "manifest": 1,
         "name": "go",
         "version": "bench",
-        "host": {"name": "core.native", "requires": probe.abi},
+        "host": {"name": "core.native", "requires": probe.requires},
         "entries": entries,
         "assets": {"lib": [{"os": host_os(), "arch": host_arch(), "local": file}]},
     });
@@ -501,6 +503,37 @@ pub fn measure_once(
 #[cfg(test)]
 mod tests {
     use super::matched_targets;
+
+    /// Of a heph from before `requires`, and of one that has it.
+    #[test]
+    fn either_probe_is_what_the_manifest_requires() {
+        use std::os::unix::fs::PermissionsExt as _;
+        for (probe, requires) in [
+            (
+                r#"{"abi":"0.28.1","kinds":["drivers"]}"#,
+                serde_json::json!("0.28.1"),
+            ),
+            (
+                r#"{"requires":{"protocol":[1,1]},"kinds":["drivers"]}"#,
+                serde_json::json!({"protocol": [1, 1]}),
+            ),
+        ] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let root = dir.path().to_path_buf();
+            let go_manifest = std::sync::OnceLock::new();
+            let dist = super::Dist { root, go_manifest };
+            std::fs::write(dist.plugin("go"), "").expect("write library");
+            std::fs::write(dist.heph(), format!("#!/bin/sh\necho '{probe}'\n"))
+                .expect("write heph");
+            std::fs::set_permissions(dist.heph(), std::fs::Permissions::from_mode(0o755))
+                .expect("chmod");
+            let written = super::write_go_manifest(&dist).expect("a manifest");
+            let written = std::fs::read(written).expect("read manifest");
+            let doc: serde_json::Value = serde_json::from_slice(&written).expect("JSON");
+            assert_eq!(doc["host"]["requires"], requires);
+            assert_eq!(doc["entries"], serde_json::json!({"drivers": "lib"}));
+        }
+    }
 
     /// Two binaries get two homes, each pruned from every walk by its
     /// `.heph` prefix, and the written config resolves `cache_dir` to the

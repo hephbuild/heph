@@ -1,15 +1,12 @@
-//! One component of each kind, for `protocol_library`. The library `todays_entry.rs` has today's entry
-//! for them (`entry.rs`), `both_entries.rs` has the new one too, and a test has them without a library.
-//!
-//! The plugin's one function says which entry it came through, by the name of its argument. Its other
-//! components are the same through both.
+//! One component of each kind, for `protocol_library`: in the library `every_kind.rs`, and linked into
+//! a test.
 //!
 //! Options, each optional:
 //! - `ran`: the file in which each run is noted, by its target's name;
-//! - `process`: as in `process.rs`. Through the new entry, the plugin then has nothing but its function;
+//! - `process`: as in `process.rs`. The library's plugin then has nothing but its function;
 //! - `only`: the one kind of component that the plugin has, as a manifest has it. `credentials`: it has
 //!   no component;
-//! - `twice`: it has a second provider. For the new entry: today's has room for one.
+//! - `twice`: it has a second provider.
 
 use anyhow::Context as _;
 use futures::FutureExt as _;
@@ -65,7 +62,7 @@ pub(crate) const NOTE: &str = "note";
 /// Not in the order of their names.
 pub(crate) const DRIVERS: [&str; 3] = ["makes", "also_makes", "tells"];
 
-/// What both entries hand to heph, each in its own way.
+/// What the library hands to heph.
 pub(crate) struct Every {
     pub(crate) credentials: PluginCredentialDecl,
     pub(crate) function: PluginFnDef,
@@ -87,12 +84,7 @@ pub(crate) struct It {
     pub(crate) ran: Option<String>,
 }
 
-pub(crate) fn every(
-    plugin: &str,
-    entry: &'static str,
-    options: &Options,
-    note: &PluginTree,
-) -> anyhow::Result<Every> {
+pub(crate) fn every(plugin: &str, options: &Options, note: &PluginTree) -> anyhow::Result<Every> {
     if let Some(socket) = process::socket(options, "process")? {
         process::start_cat(socket)?;
     }
@@ -110,7 +102,7 @@ pub(crate) fn every(
         function: PluginFnDef {
             name: "says".to_owned(),
             signature: FnSignature {
-                positional: vec![Param::required(entry, ParamType::String)],
+                positional: vec![Param::required("what", ParamType::String)],
                 named: Vec::new(),
                 variadic: None,
                 returns: ParamType::String,

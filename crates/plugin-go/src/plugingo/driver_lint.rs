@@ -483,6 +483,12 @@ impl ManagedDriver for GoLintDriver {
                 &spec.gotool,
                 self.host,
             )?);
+            crate::plugingo::toolchain_probe::check_own_probe(
+                spec.toolchain_probe.as_ref(),
+                &spec.gotool,
+                runner.as_ref(),
+                &pkg,
+            )?;
             Some(LintToolchain {
                 gotool: spec.gotool,
                 toolchain_probe: spec.toolchain_probe,
@@ -777,10 +783,10 @@ pub(super) struct UnitImports {
 pub(super) fn unit_dep_shape(group: &str) -> DepShape {
     match group {
         GOVET_TOOL_GROUP => DepShape::staged(&[
-            hdriver_support::stage::READ_ONLY_ANNOTATION,
-            hdriver_support::stage::STAGE_PER_FILE_ANNOTATION,
+            hplugin::driver::input_facts::READ_ONLY_ANNOTATION,
+            hplugin::driver::input_facts::STAGE_PER_FILE_ANNOTATION,
         ]),
-        STD_FACTS_GROUP => DepShape::staged(&[hdriver_support::stage::READ_ONLY_ANNOTATION]),
+        STD_FACTS_GROUP => DepShape::staged(&[hplugin::driver::input_facts::READ_ONLY_ANNOTATION]),
         _ => DepShape::staged(&[]),
     }
 }
@@ -3512,6 +3518,35 @@ mod tests {
             .err()
             .expect("gotool without go.mod is refused");
         assert!(err.to_string().contains(GO_MOD_GROUP), "{err}");
+    }
+
+    /// A lint that stages its toolchain, with `more` in its config.
+    async fn parse_with(more: Vec<(String, Value)>) -> anyhow::Result<TargetDef> {
+        let mut s = spec(&[], &[]);
+        let go_mod = Value::List(vec![Value::String("//:go_mod".to_string())]);
+        match s.config.get_mut("deps") {
+            Some(Value::Map(deps)) => deps.insert(GO_MOD_GROUP.to_string(), go_mod),
+            deps => panic!("a lint has dep groups: {deps:?}"),
+        };
+        s.config.extend(more);
+        let req = ParseRequest {
+            request_id: "t".to_string(),
+            target_spec: Arc::new(s),
+        };
+        let ct = hcore::hasync::StdCancellationToken::new();
+        Ok(GoLintDriver::new().parse(req, &ct).await?.target_def)
+    }
+
+    #[tokio::test]
+    async fn lint_hashes_whether_it_reads_a_probe_not_the_reference() {
+        use crate::plugingo::toolchain_probe::tests::assert_hashes_whether_it_reads_a_probe;
+        assert_hashes_whether_it_reads_a_probe("gotool", parse_with).await;
+    }
+
+    #[tokio::test]
+    async fn lint_refuses_the_probe_of_another_toolchain_or_runner() {
+        use crate::plugingo::toolchain_probe::tests::assert_refuses_another_probe;
+        assert_refuses_another_probe("gotool", parse_with).await;
     }
 
     /// heph-govet gets the def's coordinates and the sandbox root as its

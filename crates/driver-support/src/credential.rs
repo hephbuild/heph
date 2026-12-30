@@ -31,7 +31,7 @@
 /// `credentials` attribute); read by the engine, which resolves the referenced
 /// declaration, walks its source chain and presents the material. An input
 /// without it is an ordinary dependency.
-pub const CREDENTIAL_ANNOTATION: &str = "credential";
+pub use hplugin::driver::input_facts::CREDENTIAL_ANNOTATION;
 
 /// `origin_id` prefix for credential inputs, followed by `|` and the
 /// reference's position. A credential is unhashed, so its position reaches no

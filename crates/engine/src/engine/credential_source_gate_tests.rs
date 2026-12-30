@@ -403,6 +403,10 @@ async fn a_command_stopped_by_a_cancel_is_a_cancel() {
 /// any other: the run's own token says whether it was cancelled.
 #[tokio::test]
 async fn a_sign_ins_command_ended_by_ctrl_c_is_a_cancel() {
+    // Where the tests are a shell's background job, SIGINT is ignored, and a command inherits that.
+    // heph listens for Ctrl-C, which gives its commands the default again, so the test does too.
+    let _ctrl_c = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
+        .expect("listen for SIGINT");
     let h = Harness::new(At::Merge, false);
     let live = hcore::hasync::StdCancellationToken::new();
     for script in ["kill -INT $$", "exit 130"] {

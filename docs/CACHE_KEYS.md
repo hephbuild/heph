@@ -1,19 +1,37 @@
 # Cache keys
 
 A target's cache key (its `hashin`) is what decides a cache hit: same key,
-same outputs, and the run is skipped. This page says what the key holds about
-a target's **deps**, the rules that hold for it, and where it deliberately
-holds more, or less, than a target reads.
+same outputs, and the run is skipped. This page says what the key holds, above
+all about a target's **deps**, the rules that hold for it, and where it
+deliberately holds more, or less, than a target reads.
 
 To see why a key moved, run `heph inspect hashin --inputs //p:t` on both
-sides and `diff` them: it lists each hashed input's record, every entry the
-key reads and every output group it skips, with the reason for each
-([JSON_OUTPUT.md](JSON_OUTPUT.md#heph-inspect-hashin) has the fields).
+sides and `diff` them: it shows every part of the key. That is the driver, the
+def hash, the kinds of references, the outputs and the support files, then each
+hashed input's record: every entry the key reads and every output group it
+skips, with the reason for each and the address of the input it belongs to
+([JSON_OUTPUT.md](JSON_OUTPUT.md#heph-inspect-hashin) has the fields). When
+only `def_hash` differs, an option of the target or its driver changed: `diff`
+`heph inspect def //p:t`.
 
 ## What the key holds
 
-The key is the driver's name, the target's def hash, then one **record** per
-hashed input, sorted. A record holds:
+The key is a hash of, in this order:
+
+- the driver's name, and the target's def hash;
+- which **references** its options hold (`${read://…}` and the others), by
+  their word, without the address;
+- the **outputs** the target declares: each group's name and its paths, sorted.
+  For a path, that is whether it is a file, a directory or a pattern, its text,
+  and whether heph collects it from the sandbox. Its codegen mode is not in
+  there: it says what heph does with the file afterwards;
+- its **support files**, the same way as its outputs;
+- one **record** per hashed input, sorted.
+
+The outputs are in there because an entry holds only what was declared when it
+was made. A driver that forgets an output in its def hash would otherwise be
+served an entry that lacks it. [The bytes](#the-bytes) are below. A record
+holds:
 
 - the input's **`origin_id`**: the driver's own id for where the run reads the
   input (`exec`'s is `dep|one` for a dep under `one`). heph binds its bytes and
@@ -21,10 +39,13 @@ hashed input, sorted. A record holds:
   the group. Inputs that share an id are keyed in no order;
 - the producer's address, for an input the driver annotates `source_map=true`,
   and for no other;
-- whether it is staged, its mode (`standard`, `link` or `tool`), and the
-  driver's annotations on it, but the hint shown when a tool is missing;
-- for a tool, its producer's package, which is part of where it is staged:
+- whether it is staged, and its mode (`standard`, `link` or `tool`). For a
+  tool, its producer's package too, which is part of where it is staged:
   `$TOOL_<G>_ROOT` is that package's directory;
+- how it is staged (`copied`, `read_only` or `read_only_per_file`; an input
+  that says nothing is `copied`), and the directory it is unpacked in, if any;
+- its role: `dep`, `runner`, `src` or `driver`. The others are never hashed;
+- the driver's own annotations on it;
 - the output group the reference selects (`//p:a|lib`), or "all";
 - the reference's filters (`//p:a[*.txt]`), sorted;
 - the dep's **keyed entries**, sorted: every support file of the dep, plus the
@@ -41,7 +62,8 @@ consumer even when the bytes it produces overall are the same.
 consumer gives the dep, never the address of the target that made them.**
 Rename a dep, or put another target that makes the same files in its place, and
 its consumers stay cached. A dep that moves to another package moves their keys
-only when a path they get moves with it.
+only when a path they get moves with it, or when it has
+[`"key_on": "inputs"`](#what-an-inputs-dep-contributes).
 
 That is the default for every driver. Two exceptions, where the run sees more
 of the producer than its files, so the record binds that: a tool's package,
@@ -62,7 +84,7 @@ These still hold an address:
 
 | What | Why |
 |---|---|
-| `${read://…}`, `${src://…}` and `${runtime_read://…}` in a driver option | The def hash covers the option as written, and the address is part of its text. The run gets only the value or the path, so renaming the producer reruns the consumer for nothing. |
+| `${runtime_read://…}` in a driver option | The def hash covers the reference as written: what it reads is in no key, so nothing else would tell two of them apart. Of a `${read://…}` or a `${src://…}` it covers the word alone. |
 | `go.golist` | Its run writes the address of each file's target to its output, and the address of the module download. Its `deps` are source-mapped. |
 | `oci.load` without a `tag` | The repository it loads into the daemon is named after the image's address. Set `tag` to choose the name. |
 
@@ -139,15 +161,18 @@ machine keeps `"output"`.
 
 ### What an `"inputs"` dep contributes
 
-Its keyed entries are one per output group, plus one for its support files.
-Each is derived from its `hashin`, the group, the paths it declares for them,
-and the OS and architecture heph runs on, so a macOS and a Linux machine never
-share a dependent built with one. The entries are the same whether or not the
+Its keyed entries are one per output group, plus one for its support files,
+which is there even if it declares none. Each is derived from its `hashin`, the
+group, the target's package, and the OS and architecture heph runs on, so a
+macOS and a Linux machine never share a dependent built with one. The paths it
+declares are in its `hashin`. The entries are the same whether or not the
 target ran here.
 
-They hold no address either, but a `hashin` holds the target's own when its
-driver hashes it. The `nix` driver does, so renaming a `nix` target reruns its
-dependents.
+The package is there because a run sees it, in `$PWD`, and the `hashin` does
+not hold it: `echo $PWD > $OUT` in two packages can have one `hashin`. So moving
+the target to another package reruns its dependents once. Its name is not
+there, but a `hashin` holds the target's address when its driver hashes it. The
+`nix` driver does, so renaming a `nix` target reruns its dependents.
 
 A dependent's driver is not told the hash of such a dep's content. The key
 does not hold it, so an output made from it, such as a tag, could differ under
@@ -259,20 +284,46 @@ What the builtin drivers do:
 
 | Inputs | Id |
 |---|---|
-| `exec`/`bash` `deps`, `hash_deps`, `runtime_deps`, `tools` | the option and the dep's name. Deps under one name are a set, listed by path |
+| `exec`/`bash` `deps`, `runtime_deps`, `tools` | the option and the dep's name. Deps under one name are a set, listed by path |
+| their `hash_deps` | the option alone. A run is shown neither the files nor the name, so all are one set, and renaming a group moves no key |
 | the same, merged from a `transitive` | ids of their own, never shared with the target's own inputs, nor between hashed and unhashed ones. They still join the variables of the target's deps of that name (`$SRC_<name>`) |
 | `oci.image`'s `layers`, `oci.index`'s `images` | the position: a layer goes over the ones before it |
 | `oci.layer`'s `srcs`, `oci.docker_build`'s context groups | a set |
 | the sources of a Go compile or lint, and the reports a Go lint gate reads | the position: they are read in that order |
 | the other deps of a Go target | the dep's name |
 | `go.golist`'s deps | the dep's name, with `source_map=true`: the listing holds the addresses |
-| `${read://…}` and `${src://…}` in an option | the option's path and which of its producers it is, so two references in one option are two places. A target named by two options is one input, under the first |
+| `${read://…}` and `${src://…}` in an option | the option's path and which of its producers it is, so two references in one option are two places. A target named by two options is two inputs, one for each place |
 | `${read://…}` in a credential's declaration | the same, after the credential's position among those the target names that read something |
+
+### What stays with the driver
+
+heph writes none of these into a key. A driver whose output depends on one
+hashes it into its def hash:
+
+- **The machine**: the operating system and the architecture. In every key they
+  would end the sharing between Linux and macOS.
+- **The target's own name**, which a run can read in its def.
+- **The plugin's own options** in `.hephconfig`.
+- **The order** of the outputs, of a group's paths, of the support files and of
+  an input's filters. The key sorts them, and a run gets them as the def has
+  them.
+- **What a `${runtime_read://…}` names.** The key holds that there is one, and
+  not which target it reads.
+- **That an unhashed input exists**, with its `origin_id`, `unpack_root`,
+  filters and annotations. An unhashed input is the driver's word that the
+  output does not depend on it, and that covers these too.
+- **That a dep on a transparent target without members exists.** It has no
+  record, and a run still finds the input in its def. `exec` hashes the names
+  of its groups for this, since `$SRC_<GROUP>` is set for an empty one.
+- **`staging` not said, against `COPIED`.** The key holds the two as one, and a
+  run can tell them apart in its def.
 
 ## The key format (K6)
 
-The key starts with a format record, `k3`. Every key moves once on the upgrade
-that introduces a format:
+A key is the name of its format, `-` and 16 hex digits (`k4-05e1…`), and the
+hashed bytes start with that name too. Every store files a result under this
+text, so a result of another format is never found. Nothing may parse a key or
+cut it. Every key moves once on the upgrade that introduces a format:
 
 - every workspace rebuilds cold once;
 - a remote cache holds every generation until it is garbage-collected, and an
@@ -282,6 +333,106 @@ that introduces a format:
 
 `heph inspect hashin` values change with it. A format's name is never reused
 for a different one.
+
+### The bytes
+
+A key is the XXH3-64 hash (seed 0) of these bytes, with nothing between them.
+`crates/engine/src/engine/meta/key_bytes.rs` writes them, and `key_golden_k4`
+holds one key's bytes written out by hand.
+
+`num(n)` is `n` as 8 bytes, the lowest first. `bytes(x)` is `num` of the length
+of `x` in bytes, then `x`. `list(…)` is `num` of the number of items, then the
+items. `one(b)` is a single byte. `opt(x)` is `one(0)` where the field is
+absent, and `one(1)` `bytes(x)` where it is there, an empty text included.
+"Sorted" compares byte by byte, a text by its own bytes without its length.
+What is in a list twice is written twice, and counted twice, but for part 4.
+
+| | Part | Bytes |
+|---|---|---|
+| 1 | the format's name | its text and a zero byte, without a length |
+| 2 | the driver's name | `bytes(name)` |
+| 3 | the def hash | `bytes(def_hash)` |
+| 4 | the references in the target's options | `list` of `bytes(word)` `bytes(text)`, sorted by word, then text, each pair once |
+| 5 | the outputs | `list` of groups, sorted by name: `bytes(name)`, then a `list` of paths. Several outputs of one group are one list |
+| 6 | the support files | `list` of paths |
+| 7 | the hashed inputs | `list` of records, sorted by their whole bytes |
+| 8 | later parts | nothing today |
+
+A builtin driver makes its **def hash** with Rust's own `Hash`, whose bytes Rust
+does not promise to keep from one release to the next. A test in
+`crates/core/src/debug_hash.rs` pins the ones heph relies on: if a toolchain
+changes them, heph writes that encoding itself, and no key moves.
+
+A **reference** is a `${word://…}` or `${word:…}` that heph resolves, by the
+word its author wrote. For `read`, `runtime_read` and `src` the text is empty:
+it holds an address, and what a `read` or a `src` brings is in the record of
+its input. heph makes one input for each place one stands in, so the same
+target in two options is two records. What a `runtime_read` names is in no key
+unless the driver hashes it. For `resource` and `endpoint` the text is the
+whole reference as written, such as `${resource:cpu}`, and never its value. A
+`${word://…}` that heph takes for text is not in the list, so a heph that knows
+a word and one that does not never share a key.
+
+A **path** is `one(kind)` `bytes(path)` `one(collect)`: 0 for a file, 1 for a
+directory, 2 for a pattern. Paths are sorted by kind, path, then `collect`.
+
+A **record** is, in this order:
+
+| | Field | Bytes |
+|---|---|---|
+| a | the input's `origin_id` | `bytes(origin_id)` |
+| b | the producer's address, for the source map | `one(0)`, or `one(1)` `bytes(package)` `bytes(name)` and a `list` of `bytes(key)` `bytes(value)`, sorted by key |
+| c | is it staged | `one(0)` or `one(1)` |
+| d | the mode | `one(0)` standard, `one(1)` link, or for a tool `one(2)` `bytes(package)` |
+| e | the staging | `one(1)` copied, `one(2)` read-only, `one(3)` read-only per file |
+| f | the directory it is unpacked in | `opt(unpack_root)` |
+| g | the role | `one(1)` dep, `one(4)` runner, `one(6)` src, `one(7)` driver |
+| h | the driver's own annotations | `list` of `bytes(name)` `bytes(value)`, sorted by name |
+| i | the group it selects | `opt(group)`: absent is every group, empty the unnamed one |
+| j | the filters | `list` of `bytes(filter)`, sorted |
+| k | the keyed entries | `list` of `one(kind)` `bytes(group)` `bytes(hashout)`, sorted by `hashout`, group, then kind: 0 for an output, 1 for a support file |
+
+The `hashout` of an entry of an `"inputs"` dep is the text `hashin:` and the 16
+hex digits of the XXH3-64 of `bytes("heph dependents key v2")` `bytes(hashin)`
+`bytes(package)` `bytes(os)` `bytes(arch)` `bytes(group)` `one(kind)`, with the
+dep's own package.
+
+**A new fact** that an older heph would not know of becomes a later part,
+`bytes(name)` `bytes(content)` behind the last record, under a name that no
+part had before. Several are sorted by name. Only a target that uses the fact
+has the part, so every other key stays. A change to what the parts above mean
+is a new format, and moves every key.
+
+Either way it is shown by `heph inspect hashin --inputs`: the key is written
+from `KeyParts` and `InputParts`, and the report takes both apart field by
+field, so a new field does not compile until the report has it.
+
+### A recorded key never changes
+
+Tests hold def hashes, keys and hashouts as recorded: `key_golden_k4`, the
+constants beside the drivers' and the engine's tests, and
+`crates/e2e/tests/e2e/recorded_hashes/`. Each stands for the caches of every
+user, so **no key moves unless what a build produces does**, and a red one says
+that the code is wrong, not the recording. Never copy the new value over it to
+get the test green.
+
+When one goes red:
+
+1. Find what moved it. `HEPH_DEBUG_HASH` on both sides shows the first part that
+   differs.
+2. Does the target still build the same from the same inputs? Then no key may
+   move: undo that part of the change. No refactoring, new order, renamed field,
+   dependency or toolchain is a reason. A new option or fact is hashed only
+   where it is used, so that every target without it keeps its key.
+3. Does the driver now build something else, or did two builds that differ share
+   a key? Then the driver's own format version goes up (`COREUTILS_VERSION` for
+   the utilities), and the values of the targets it affects, and no others, are
+   recorded again. The commit says which moved and why.
+4. `key_golden_k4` and the bytes above never change. What they can't hold is a
+   later part, or a new format with a name and a golden of its own.
+
+A new target adds a value and changes none. A test that says two keys are equal,
+or differ, holds whatever their values are.
 
 ## Where the key holds more than the target reads
 
@@ -298,11 +449,13 @@ never the other way round.
   named deps, the `transitive` of every member, whatever its name, reaches a
   consumer of one name: an edit to the transitive of a dep under `data` reruns
   a `|lib` consumer. `--inputs` reports those inputs with
-  `via.reason: transitive_all_names`. A
-  later release scopes it to the selected name, which moves those consumers'
-  keys once.
-- **The text of a reference** holds the producer's address (see
-  [above](#bytes-and-names-never-addresses)).
+  `via.reason: transitive_all_names`. The key holds what the consumer gets, so
+  narrowing this to the selected name later would need no new format: only the
+  consumers that then get fewer files, tools or variables would move.
+- **A `${runtime_read://…}` in a builtin driver's option** reruns the target
+  when its producer is renamed: the def hash holds the address there. What heph
+  itself writes of a reference that names a target is its word, with no address
+  (see [above](#bytes-and-names-never-addresses)).
 - **Some drivers hold the order of a dep list.** `exec` and `bash` do not:
   `$SRC` and `$LIST_*` are sorted by path, so reordering a list or a group's
   members keeps them cached, and a target that needs an order uses named deps
@@ -325,6 +478,12 @@ its **build** sandbox, under the same `SRC_*`/`LIST_*` variables as `deps`.
 A build step that reads one is not keyed, so **a change to a runtime dep does
 not rebuild the target**. If the build reads it, declare it in `deps` (or
 `hash_deps`) instead.
+
+**The version of the machine's `bash` is unkeyed.** A `bash` target runs in the
+host's `bash`, so machines with different versions (macOS ships 3.2) share each
+other's results. Nor is the system or architecture that it reports (`$OSTYPE`,
+`$HOSTTYPE`). This is an accepted gap; a `bash` provided by heph would close
+it. See [COREUTILS.md](COREUTILS.md).
 
 **The path a read-only input resolves to is unkeyed.** A dep under
 `read_only_deps` and a tool's support files can be links into a shared stage

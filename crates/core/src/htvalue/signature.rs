@@ -270,7 +270,10 @@ impl ParamType {
             (ParamType::String, Value::String(_) | Value::Template(_)) => true,
             (ParamType::Literal(l), Value::String(s)) => l == s,
             (ParamType::Bool, Value::Bool(_)) => true,
-            (ParamType::Int, Value::Int(_)) => true,
+            // Which variant holds a whole number is its size's doing: a BUILD
+            // file's is a `Uint` only above `i64::MAX`.
+            (ParamType::Int, Value::Int(_) | Value::Uint(_)) => true,
+            (ParamType::Uint, Value::Int(i)) => *i >= 0,
             (ParamType::Uint, Value::Uint(_)) => true,
             (ParamType::Float, Value::Float(_)) => true,
             (ParamType::Null, Value::Null()) => true,
@@ -409,8 +412,7 @@ fn value_kind(v: &Value) -> &'static str {
     match v {
         Value::String(_) | Value::Template(_) => "string",
         Value::Bool(_) => "bool",
-        Value::Int(_) => "int",
-        Value::Uint(_) => "uint",
+        Value::Int(_) | Value::Uint(_) => "int",
         Value::Float(_) => "float",
         Value::Null() => "null",
         Value::Map(_) => "map",
@@ -703,6 +705,26 @@ mod tests {
         assert!(!ty.matches(&Value::Int(3)));
     }
 
+    /// Which of the two holds a whole number is its size's doing, not its
+    /// author's: `int` takes both, `uint` whatever is not negative.
+    #[test]
+    fn a_whole_number_matches_whichever_variant_holds_it() {
+        for (ty, v, want) in [
+            (ParamType::Int, Value::Int(-1), true),
+            (ParamType::Int, Value::Uint(u64::MAX), true),
+            (ParamType::Uint, Value::Uint(u64::MAX), true),
+            (ParamType::Uint, Value::Int(5), true),
+            (ParamType::Uint, Value::Int(-1), false),
+            (ParamType::Int, Value::Float(3.0), false),
+        ] {
+            assert_eq!(ty.matches(&v), want, "{ty:?} {v:?}");
+        }
+        assert_eq!(
+            ParamType::String.describe_mismatch(&Value::Uint(u64::MAX)),
+            "int"
+        );
+    }
+
     #[test]
     fn a_union_of_literals_renders_quoted_and_matches_only_its_literals() {
         let ty = ParamType::one_of(["caller", "tree_root"]);
@@ -879,6 +901,31 @@ mod tests {
         );
         assert!(open.matches(&map(&[("kind", s("three")), ("any", s("x"))])));
         assert!(open.matches(&map(&[("any", s("x"))])));
+    }
+
+    /// `any` takes every value that the other members of its union refuse, but
+    /// for a dict that names one of them by its tag: that member alone judges
+    /// it, so a typo in it is still an error.
+    #[test]
+    fn any_in_a_union_takes_all_but_a_mistake_in_a_tagged_member() {
+        let ty = ParamType::union(vec![
+            ParamType::strukt(vec![
+                ("kind", ParamType::literal("one")),
+                ("host", ParamType::String),
+            ]),
+            ParamType::Any,
+        ]);
+        for v in [
+            Value::Null(),
+            Value::Bool(true),
+            s("x"),
+            Value::List(vec![s("x"), Value::Bool(false)]),
+            map(&[("kind", s("two"))]),
+            map(&[("kind", s("one")), ("host", s("h"))]),
+        ] {
+            assert!(ty.matches(&v), "{v:?}");
+        }
+        assert!(!ty.matches(&map(&[("kind", s("one")), ("hots", s("h"))])));
     }
 
     /// A named type stands for its fallback until it is resolved, and is

@@ -203,8 +203,10 @@ async fn plugin_list_json_hosts() {
     assert_eq!(
         node["runs_on"],
         json!([
-            {"name": "buildfile.starlark", "requires": 1, "kinds": ["functions"]},
-            {"name": "dev.d", "requires": {"level": 1}, "kinds": ["drivers"]},
+            {"name": "buildfile.starlark", "requires": 1, "kinds": ["functions"],
+             "protocol": null, "features": null},
+            {"name": "dev.d", "requires": {"level": 1}, "kinds": ["drivers"],
+             "protocol": null, "features": null},
         ])
     );
     assert_eq!(node["hosts"], json!([]));
@@ -230,6 +232,7 @@ async fn plugin_list_json_hosts() {
                 "assets",
                 "cache_backends",
                 "drivers",
+                "error",
                 "functions",
                 "hooks",
                 "hosts",
@@ -238,11 +241,13 @@ async fn plugin_list_json_hosts() {
                 "name",
                 "presenters",
                 "provider",
+                "refused",
                 "runners",
                 "runs_on",
                 "skipped_entries",
                 "source",
                 "sources",
+                "status",
                 "version"
             ],
             "no top-level host or kinds"
@@ -801,14 +806,16 @@ fn files_holding(dir: &Path, want: &[u8]) -> Vec<(PathBuf, u32)> {
 async fn plugin_pack_native_lib() {
     use std::os::unix::fs::PermissionsExt as _;
     let ws = Ws::new(&[]);
-    let lib = b"not really a shared library".to_vec();
+    // The header of a library for Linux on RISC-V: `pack` takes what the
+    // manifest says of one that this machine cannot open.
+    let lib = b"\x7fELF\x02\x01\x01\0\0\0\0\0\0\0\0\0\x03\0\xf3\0".to_vec();
     let lib_path = ws.root.join("native/libnative.so");
     std::fs::create_dir_all(lib_path.parent().expect("parent")).expect("mkdir");
     std::fs::write(&lib_path, &lib).expect("write lib");
     std::fs::set_permissions(&lib_path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
     let dev = json!({
         "manifest": 1, "name": "native", "version": "2.0.0",
-        "host": {"name": "core.native", "requires": hplugin_abi::ABI_SEMVER},
+        "host": {"name": "core.native", "requires": {"protocol": [1, 1]}},
         "entries": {"drivers": "lib", "functions": "lib"},
         "assets": {"lib": [{"local": "libnative.so"}]},
     });

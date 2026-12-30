@@ -215,6 +215,10 @@ pub struct RunEntry {
     /// presented through: which credential, endpoint and runner, and the
     /// runner's reason. Null elsewhere.
     pub client_unreachable: Option<ClientUnreachable>,
+    /// On a failed culprit that needs a feature its plugin and this heph do
+    /// not have between them: which plugin, and which feature. Null
+    /// elsewhere.
+    pub plugin_feature_absent: Option<PluginFeatureAbsent>,
     /// On a failed culprit that is a family requested without a value for
     /// each of its required params: which ones, and where its values come
     /// from. Null elsewhere.
@@ -537,6 +541,41 @@ impl ClientUnreachable {
     }
 }
 
+/// A target that needs a feature its plugin and this heph do not have
+/// between them: `run --json`'s and `inspect failure --json`'s
+/// `plugin_feature_absent`. The failure's `error` says who lacks it and what
+/// to do.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, output::Shape)]
+pub struct PluginFeatureAbsent {
+    /// The plugin's name in the config.
+    pub plugin: String,
+    /// Its version; null when no manifest gave one.
+    pub version: Option<String>,
+    /// The feature's name, an open set: a newer heph or plugin has more.
+    pub feature: String,
+    /// The reason's code, `plugin_lacks_feature`; an open set.
+    pub reason: String,
+    /// The side whose upgrade helps, `heph` or `plugin`; null when neither
+    /// does.
+    pub upgrade: Option<String>,
+}
+
+impl PluginFeatureAbsent {
+    /// `data`, each word through `line` (one line, scrubbed as `error`).
+    pub fn of(
+        data: &hcore::failure::PluginFeatureAbsentData,
+        line: impl Fn(&str) -> String,
+    ) -> Self {
+        Self {
+            plugin: line(&data.plugin),
+            version: data.version.as_deref().map(&line),
+            feature: line(&data.feature),
+            reason: line(&data.reason),
+            upgrade: data.upgrade.as_deref().map(&line),
+        }
+    }
+}
+
 fn opt_paths<S: serde::Serializer>(ps: &Option<Vec<PathBuf>>, s: S) -> Result<S::Ok, S::Error> {
     match ps {
         Some(ps) => output::ser::paths(ps, s),
@@ -663,6 +702,7 @@ fn blank(addr: Option<Addr>, outcome: Outcome) -> RunEntry {
         boundary: None,
         credential_walk: None,
         client_unreachable: None,
+        plugin_feature_absent: None,
         family_unbound: None,
         credential_refresh: Vec::new(),
         outputs: None,
@@ -729,6 +769,10 @@ impl Fold {
             .client_unreachable
             .as_ref()
             .map(|c| ClientUnreachable::of(c, |s| self.line(s)));
+        entry.plugin_feature_absent = rec
+            .plugin_feature_absent
+            .as_ref()
+            .map(|a| PluginFeatureAbsent::of(a, |s| self.line(s)));
         entry.family_unbound = rec.family_unbound.as_ref().map(|f| FamilyUnboundJson {
             missing: f.missing.clone(),
             attach: f.attach.iter().map(|a| self.line(a)).collect(),
@@ -1915,6 +1959,13 @@ mod tests {
                 endpoint: "127.0.0.1:1".to_string(),
                 runner: "//r:r".to_string(),
                 reason: "elsewhere".to_string(),
+            }),
+            plugin_feature_absent: Some(PluginFeatureAbsent {
+                plugin: "acme".to_string(),
+                version: Some("1.4.0".to_string()),
+                feature: "driver.x".to_string(),
+                reason: "plugin_lacks_feature".to_string(),
+                upgrade: Some("plugin".to_string()),
             }),
             family_unbound: Some(FamilyUnboundJson {
                 missing: vec!["test".to_string()],

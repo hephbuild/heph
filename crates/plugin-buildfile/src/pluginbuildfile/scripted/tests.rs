@@ -95,6 +95,27 @@ fn exports_from_parse() {
 /// An unannotated or `heph.types.*` parameter maps to `Any`, which the ABI
 /// refuses; the annotated ones map back to the types `param_type_to_ty`
 /// renders; the docstring is the doc.
+/// A whole number is a literal default up to 64 bits. A larger one, which no
+/// value holds, is the def's to evaluate, as a computed one is.
+#[test]
+fn large_whole_defaults_are_literal() {
+    let p = parse(&[(
+        "src/functions.star",
+        "def app(a = 9007199254740993, b = 18446744073709551615, c = 18446744073709551616):\n    \
+         return a\n",
+    )])
+    .unwrap();
+    let defaults = p.exports()[0].signature.positional.iter();
+    assert_eq!(
+        defaults.map(|p| p.default.clone()).collect::<Vec<_>>(),
+        vec![
+            Some(Value::Int(9_007_199_254_740_993)),
+            Some(Value::Uint(u64::MAX)),
+            Some(Value::Null()),
+        ]
+    );
+}
+
 #[test]
 fn signature_from_annotations() {
     let p = parse(&[(

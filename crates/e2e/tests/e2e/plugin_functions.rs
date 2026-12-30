@@ -136,16 +136,14 @@ async fn def_hash_unchanged_for_glob_and_build_addr() -> anyhow::Result<()> {
         .get_def(ws.engine.new_state(), &addr)
         .await?;
     let hash = String::from_utf8(def.target_def.hash.clone())?;
-    assert_eq!(hash, DEF_HASH_AT_EXEC_FORMAT_2, "the def hash moved");
+    assert_eq!(hash, RECORDED_DEF_HASH, "the def hash moved");
     Ok(())
 }
 
-/// Computed when `EXEC_DEF_FORMAT_VERSION` became 2, which moved every exec and
-/// bash def hash. The command it holds was the same before and after, so it
-/// still is the one of 407d3050 (provider functions, the go *provider*
-/// registered for `heph.go.*`). Update it only with another such bump, and only
-/// while the test's command assertion holds.
-const DEF_HASH_AT_EXEC_FORMAT_2: &str = "d8742ab5334e6c00";
+/// Recorded with the key format `k4`. Update it only with a bump of
+/// `EXEC_DEF_FORMAT_VERSION`, and only while the test's command assertion
+/// holds.
+const RECORDED_DEF_HASH: &str = "b4a9d58e2203cccc";
 
 /// I1's engine-lifetime limit: a tree-reading function's value is replayed
 /// within one engine at most. A file added between two engines shows up in the

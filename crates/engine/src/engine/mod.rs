@@ -9,8 +9,9 @@ pub use engine::EngineFuse;
 pub use engine::LocalCacheWriteHold;
 pub use engine::{
     CacheBackendInfo, HttpsHostInfo, PluginDriver, PluginFactory, PluginInfo, PluginInit,
-    PluginParts,
+    PluginParts, validate_plugin_name,
 };
+pub use hplugin_runtime::connection::{FeatureOff, NotImplemented, PluginConnection};
 pub mod config;
 pub use config::Config;
 pub use config::ConfigYamlExt;
@@ -31,8 +32,12 @@ pub use hplugin_store::Removal as PluginStoreRemoval;
 pub use plugin_load::manifest as plugin_manifest;
 pub use plugin_load::pack as plugin_pack;
 pub use plugin_load::remote as plugin_remote;
-pub use plugin_load::{PluginLoad, remove_legacy_plugin_cache};
+pub use plugin_load::{
+    FailedPlugin, FoundOrRefused, FoundPlugin, PluginLoad, RefusedPlugin,
+    remove_legacy_plugin_cache,
+};
 pub mod approval;
+mod artifact_hash;
 mod build_cycle;
 pub mod diag;
 pub mod execrunner_host;

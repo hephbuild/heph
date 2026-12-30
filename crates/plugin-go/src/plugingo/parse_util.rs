@@ -19,13 +19,16 @@ pub(crate) fn pkg_path(pkg: &str, path: &str) -> String {
 }
 
 /// A target's `out`, each package-relative path a collected file output under
-/// `pkg`, written back as `codegen` says.
+/// `pkg`, written back as `codegen` says. Sorted by group: a target's artifacts
+/// come in the order of its outputs, and a map's differs from run to run.
 pub(crate) fn pkg_outputs(
     pkg: &str,
     out: &HashMap<String, Vec<String>>,
     codegen: &CodegenMode,
 ) -> Vec<Output> {
-    out.iter()
+    let mut out: Vec<_> = out.iter().collect();
+    out.sort_unstable_by_key(|(group, _)| *group);
+    out.into_iter()
         .map(|(group, paths)| Output {
             group: group.clone(),
             paths: paths
@@ -46,4 +49,30 @@ pub(crate) fn def_hash(driver: &str, addr: &Addr, def: &impl Hash) -> Vec<u8> {
     let mut h = DebugHasher::new(Xxh3Default::new(), || format!("{driver}_{}", addr.format()));
     def.hash(&mut h);
     format!("{:x}", h.finish()).into_bytes()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn outputs_are_sorted_by_group() {
+        let groups = ["", "addrs", "embed", "hdr", "lib", "pkg", "test", "xtest"];
+        let out = groups
+            .iter()
+            .rev()
+            .map(|g| (g.to_string(), vec![format!("{g}.b"), format!("{g}.a")]))
+            .collect();
+        let outputs = pkg_outputs("p", &out, &CodegenMode::None);
+        let got: Vec<&str> = outputs.iter().map(|o| o.group.as_str()).collect();
+        assert_eq!(got, groups);
+        let paths: Vec<_> = outputs.iter().flat_map(|o| &o.paths).take(2).collect();
+        assert!(
+            matches!(&*paths, [
+                Path { content: Content::FilePath(b), .. },
+                Path { content: Content::FilePath(a), .. },
+            ] if b == "p/.b" && a == "p/.a"),
+            "a group's paths stay in their order: {paths:?}"
+        );
+    }
 }

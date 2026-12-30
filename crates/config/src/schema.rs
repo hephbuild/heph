@@ -861,8 +861,7 @@ mod tests {
     fn configs_the_parser_rejects_the_schema_rejects() {
         let validator = validator();
         for (yaml, why) in REJECTED {
-            let loads = serde_yaml::from_str::<ConfigYaml>(yaml)
-                .map_err(anyhow::Error::from)
+            let loads = crate::config_yaml::parse_strict(yaml.as_bytes())
                 .and_then(|c| c.resources.resolve().map(|_| c));
             assert!(loads.is_err(), "{why}: {yaml:?} loads");
             assert!(

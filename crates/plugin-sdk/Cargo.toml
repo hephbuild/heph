@@ -7,11 +7,6 @@ edition = "2024"
 workspace = true
 
 [dependencies]
-# The old interface, until it goes.
-hplugin-stabby = { package = "plugin-stabby", path = "../plugin-stabby", default-features = false }
-stabby = { version = "72.1.16" }
-serde = { version = "1" }
-tokio-util = { version = "0.7" }
 # Author-facing contract — transport-agnostic. A plugin author writes against
 # these `hplugin` traits regardless of which transport carries the plugin.
 hplugin = { package = "plugin", path = "../plugin" }
@@ -63,7 +58,3 @@ futures = "0.3.34"
 tempfile = "3"
 # Builds a `log::Record` to check a bridged record keeps its target.
 log = "0.4"
-
-[features]
-plugin-protocol = []
-stabby = []

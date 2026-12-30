@@ -263,8 +263,11 @@ impl LoginContext for Fake {
     }
 }
 
-fn source() -> SsoAccountSource {
-    SsoAccountSource::new("aws")
+/// The source as heph has it, over the plugin interface: what a test sees
+/// of the host's state, of a token and of an error has crossed it.
+fn source() -> Arc<dyn CredentialSource> {
+    let mut sources = crate::linked_tests::linked().sources;
+    sources.pop().expect("the plugin's one source")
 }
 
 async fn login(
@@ -272,7 +275,9 @@ async fn login(
     config: &serde_json::Value,
     reauth: bool,
 ) -> anyhow::Result<SignInReport> {
-    source()
+    let source = source();
+    let sign_in = source.sign_in().expect("a sign-in");
+    sign_in
         .login(
             fake,
             config,
@@ -729,7 +734,9 @@ async fn sso_account_relogin_clears_cli_role_cache() -> anyhow::Result<()> {
 #[tokio::test]
 async fn sso_account_status_reports_the_token_not_a_session_end() -> anyhow::Result<()> {
     async fn status(fake: &Fake, config: &serde_json::Value) -> anyhow::Result<SignInStatus> {
-        source().status(fake, config).await
+        let source = source();
+        let sign_in = source.sign_in().expect("a sign-in");
+        sign_in.status(fake, config).await
     }
     let c = config(json!({}));
     // An access token past its expiry, with a refresh token and a client

@@ -672,6 +672,7 @@ fn a_session_whose_launch_dies_fails_fast() {
     let mut reg = RunnerRegistry::default();
     reg.register(Arc::new(SessionRunner::with_socket_root(
         dir.path().to_path_buf(),
+        dir.path().to_path_buf(),
     )))
     .expect("register");
 

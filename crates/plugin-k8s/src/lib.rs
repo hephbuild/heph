@@ -282,4 +282,6 @@ impl CredentialPresenter for Kubernetes {
 }
 
 #[cfg(test)]
+mod linked_tests;
+#[cfg(test)]
 mod tests;

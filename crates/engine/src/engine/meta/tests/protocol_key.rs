@@ -23,9 +23,10 @@ use hdriver_support::driver_managed::content_hashout;
 use hmodel::htaddr::parse_addr;
 use hmodel::htpkg::PkgBuf;
 use hplugin::driver::sandbox::{Dep, Env, EnvValue, Mode, Sandbox, Tool};
-use hplugin::driver::targetdef::path::CodegenMode;
+use hplugin::driver::targetdef::path::{CodegenMode, Content, Path};
 use hplugin::driver::targetdef::{
-    CacheConfig, Entrypoint, FailureOutput, InputOrigin, Output, SOURCE_MAP_ANNOTATION, Workdir,
+    CacheConfig, Entrypoint, FailureOutput, InputMode, InputOrigin, Output, SOURCE_MAP_ANNOTATION,
+    TOOL_HINT_ANNOTATION, Workdir,
 };
 use hplugin::driver::{ApplyTransitiveRequest, MaxAgeLocal, ParseRequest, Resources, Timeout};
 use hplugin::function::{
@@ -36,7 +37,6 @@ use hplugin::provider::{
     TargetMeta, TargetSpec,
 };
 use hplugin_abi::convert::{def, function, input, run, spec, value};
-use hplugin_abi::convert_stabby;
 use hplugin_abi::feature::Features;
 use hplugin_abi::protocol::{features, pb};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -94,17 +94,6 @@ const IN_NO_KEY: &[Exception] = &[
               (`hash_outputs_sans_codegen`).",
     },
     Exception {
-        field: "Path.collect",
-        only: None,
-        why: "Harmless only through `TargetDef.def_hash`. It decides which files become the \
-              artifact (`collect_outputs_from` in `driver_managed.rs`), so an entry made with \
-              it off lacks what one made with it on has. heph leaves that to the driver, whose \
-              hash has to cover all that can change its output: `exec` hashes it, and the \
-              other drivers set one fixed value for each kind of path, which only a new version \
-              of the driver changes. A driver that took it from an option and left it out of \
-              its hash would be served the wrong entry.",
-    },
-    Exception {
         field: "TargetDef.entrypoint",
         only: None,
         why: "Harmless. An entrypoint has no entry to be wrong: heph turns its cache off, \
@@ -130,19 +119,6 @@ const IN_NO_KEY: &[Exception] = &[
               notice shows an input by it, before the run. A run finds it in its def, so a driver \
               whose run differs by a name has to have it in `origin_id` or in `TargetDef.def_hash`, \
               as it has to for `TargetDef.raw_def`.",
-    },
-    Exception {
-        field: "Input.role",
-        only: Some(&["ROLE_DRIVER", "ROLE_RUNNER"]),
-        why: "Harmless today, through other parts of the key. heph knows these two by \
-              `InputOrigin`, which is in no record. DRIVER only lifts a refusal, that of an \
-              unhashed input in a target whose dependents are keyed on its `hashin` \
-              (`hashin_mode.rs`), and no byte of a run depends on it. RUNNER decides that the \
-              commands are started in the environment of this input; its content is in the \
-              record as any hashed input's, and its `origin_id` is one that the driver gives to \
-              no other input. A driver that used one id for a runner and for a plain dependency \
-              would get one key for two runs. Format `k4` writes the role into the record, and \
-              then this row has to go.",
     },
     Exception {
         field: "Tool.id",
@@ -242,6 +218,7 @@ impl Keys {
             applied_transitive: None,
             driver: driver.to_owned(),
             merged_transitives: Default::default(),
+            references: Vec::new(),
         };
         self.0.hashin(&def, deps).expect("hashin")
     }
@@ -543,8 +520,9 @@ fn rich_sandbox() -> Sandbox {
             "LITERAL".to_owned(),
             env(EnvValue::Literal("l".to_owned()), true),
         ),
-        // Set wherever a test runs, so its value is in the def hash.
-        ("PATH".to_owned(), env(EnvValue::Pass, true)),
+        // Cargo sets it for every test it runs, to `engine` on any machine, so its
+        // value is in the def hash.
+        ("CARGO_PKG_NAME".to_owned(), env(EnvValue::Pass, true)),
     ]);
     sandbox
 }
@@ -1363,7 +1341,45 @@ fn keyed_fields_move_the_key() {
     assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
 }
 
-/// `keys` of a def as it is, over this protocol, and over today's interface.
+/// Enough of a text of [`Keys`] to tell it from another.
+fn shortened(key: &str) -> String {
+    use sha2::Digest as _;
+    let digest = sha2::Sha256::digest(key);
+    hex::encode(digest.first_chunk::<8>().expect("it is longer"))
+}
+
+/// The keys in [`a_def_that_crosses_keeps_its_keys`], in the order of its defs.
+/// They are of the key format `k4`. One that differs is a miss in every cache.
+const DEF_KEYS: [&str; 22] = [
+    "53a157b3e02c99e6", // The empty def.
+    "880d3146bcd8673c",
+    "eb75251c2d3a27d5",
+    "0651bd476a2826e7",
+    "f0039bb6d7b75fd3", // From here on one input each. This one says no more than its address.
+    "eca827d0544bc474",
+    "53a157b3e02c99e6", // Not hashed, so as the empty def.
+    "621bb02bd0550edc", // Of `hash_deps`.
+    "621bb02bd0550edc", // Of a `read`, which has the role of `hash_deps`.
+    "550d5382a2848c8c",
+    "f0039bb6d7b75fd3", // Staged as a copy, as an input is that does not say how.
+    "0028f7b130659215",
+    "07931c6050222c03",
+    "909b47d36c6e983f",
+    "53a157b3e02c99e6", // Not hashed.
+    "53a157b3e02c99e6", // Not hashed.
+    "6501366993eb08d4",
+    "53a157b3e02c99e6", // Not hashed.
+    "c5a4875828f717b7", // The runner: a role of its own, not that of `hash_deps`.
+    "acc2a35ba72a8091", // The driver's own: a role too, not that of an input that names none.
+    "818a349e8d529a83",
+    "3c0d315a6a7b2326",
+];
+
+/// The same of [`a_spec_that_crosses_keeps_its_def_hash`]. The def hash is the
+/// `exec` driver's, so a change to that (or to `COREUTILS_VERSION`) moves them.
+const SPEC_KEYS: [&str; 3] = ["a0452cead237b00a", "3fe2712d6277d76d", "52bd6addbafd2ab3"];
+
+/// The keys of a def as it is and over this protocol, and as they are written down.
 #[test]
 fn a_def_that_crosses_keeps_its_keys() {
     let keys = Keys::new();
@@ -1384,7 +1400,7 @@ fn a_def_that_crosses_keeps_its_keys() {
         inputs: every_input(),
         ..full_def()
     };
-    let mut distinct = BTreeSet::new();
+    let (mut distinct, mut short) = (BTreeSet::new(), Vec::new());
     for def in [empty.clone(), full_def(), hashout, together]
         .into_iter()
         .chain(alone)
@@ -1397,21 +1413,21 @@ fn a_def_that_crosses_keeps_its_keys() {
         assert_eq!(keys.of_def("exec", &new), key, "{:?}", notes());
         let names = |def: &TargetDef| Vec::from_iter(def.inputs.iter().map(|i| i.dep_name.clone()));
         assert_eq!(names(&new), names(&def));
-        // Today's interface has no name of an input, and no key has one.
+        // No key has the name of an input.
         let mut unnamed = def.clone();
         for input in &mut unnamed.inputs {
             input.dep_name.clear();
         }
-        let today = convert_stabby::target_def_to_pb(&unnamed).expect("today's goes out");
-        let today = convert_stabby::target_def_from_pb(today).expect("today's comes back");
-        assert_eq!(keys.of_def("exec", &today), key, "{:?}", notes());
+        assert_eq!(keys.of_def("exec", &unnamed), key, "{:?}", notes());
+        short.push(shortened(&key));
         distinct.insert(key);
     }
-    // The keys do tell these defs apart: the first 4, and 11 of those with one
+    // The keys do tell these defs apart: the first 4, and 12 of those with one
     // input. The others are alike on purpose: an input that is not hashed adds
-    // nothing to the empty def, and without annotations only `runtime` tells
-    // two of the hashed ones apart.
-    assert_eq!(distinct.len(), 15, "{distinct:#?}");
+    // nothing to the empty def, a `hash_deps` and a `read` are one role, and a
+    // staging that is not said is COPIED. [`DEF_KEYS`] says which is which.
+    assert_eq!(distinct.len(), 16, "{distinct:#?}");
+    assert_eq!(short, DEF_KEYS, "{distinct:#?}");
 }
 
 /// The `exec` driver hashes a spec that crossed as it does one that did not,
@@ -1436,20 +1452,24 @@ fn a_spec_that_crosses_keeps_its_def_hash() {
         transitive: rich_sandbox(),
         ..full.clone()
     };
-    for spec in [full, passes_on, exec_spec("//:t", &[])] {
+    let specs = [full, passes_on, exec_spec("//:t", &[])];
+    let (mut short, mut whole_keys) = (Vec::new(), Vec::new());
+    for spec in specs {
         let sent = spec::target_spec_to_pb_without_source(&spec).expect("goes out");
         let sent = pb::TargetSpec::decode_from_slice(&sent.encode_to_vec()).expect("decodes");
         let new = spec::target_spec_from_pb_without_source(sent).expect("comes back");
-        let today = convert_stabby::target_spec_to_pb_without_source(&spec);
-        let today = convert_stabby::target_spec_from_pb(today).expect("today's comes back");
         let key = |spec: &TargetSpec| {
             let def = exec(spec).expect("parses");
             let own = keys.of_def("exec", &def);
-            (def.hash, own, keys.of_spec(spec).expect("a key"))
+            let whole = keys.of_spec(spec).expect("a key");
+            format!("{} {own} {whole}", hex::encode(def.hash))
         };
-        assert_eq!(key(&new), key(&spec));
-        assert_eq!(key(&today), key(&spec));
+        let as_it_is = key(&spec);
+        assert_eq!(key(&new), as_it_is);
+        short.push(shortened(&as_it_is));
+        whole_keys.push(as_it_is);
     }
+    assert_eq!(short, SPEC_KEYS, "{whole_keys:#?}");
 }
 
 /// `convert` has copies of the names of heph's annotations. Each is the one

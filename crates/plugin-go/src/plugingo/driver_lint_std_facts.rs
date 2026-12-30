@@ -229,8 +229,8 @@ impl ManagedDriver for GoLintStdFactsDriver {
         // heph-govet, per-file read-only as `go.lint` stages it.
         let (mut inputs, deps) = dep_inputs(&spec.deps, &pkg, &[], |_, _| {
             DepShape::staged(&[
-                hdriver_support::stage::READ_ONLY_ANNOTATION,
-                hdriver_support::stage::STAGE_PER_FILE_ANNOTATION,
+                hplugin::driver::input_facts::READ_ONLY_ANNOTATION,
+                hplugin::driver::input_facts::STAGE_PER_FILE_ANNOTATION,
             ])
         })?;
         inputs.push(crate::plugingo::toolchain::action_toolchain_input(
@@ -243,6 +243,12 @@ impl ManagedDriver for GoLintStdFactsDriver {
             &pkg,
         )?;
         inputs.extend(runner_input);
+        crate::plugingo::toolchain_probe::check_own_probe(
+            spec.toolchain_probe.as_ref(),
+            &spec.go_version,
+            runner.as_ref(),
+            &pkg,
+        )?;
 
         let def = GoLintStdFactsDef {
             goos: spec.goos,
@@ -554,11 +560,6 @@ mod tests {
                 Value::List(vec![Value::String("jsonv2".into())]),
             ),
             ("toolchain", "go_version", Value::String("1.26.5".into())),
-            (
-                "probe",
-                "toolchain_probe",
-                Value::String("${runtime_read://@heph/go/probe:p}".into()),
-            ),
         ] {
             assert_ne!(hash(&[(k, v)]).await, base, "{what} must move the def hash");
         }
@@ -568,6 +569,24 @@ mod tests {
             Value::Map([("cpu".to_string(), Value::Int(4))].into_iter().collect()),
         );
         assert_eq!(parse(res).await.expect("parse").hash, base);
+    }
+
+    fn parse_with(more: Vec<(String, Value)>) -> impl Future<Output = anyhow::Result<TargetDef>> {
+        let mut s = spec(&[]);
+        s.config.extend(more);
+        parse(s)
+    }
+
+    #[tokio::test]
+    async fn std_facts_hash_whether_they_read_a_probe_not_the_reference() {
+        use crate::plugingo::toolchain_probe::tests::assert_hashes_whether_it_reads_a_probe;
+        assert_hashes_whether_it_reads_a_probe("go_version", parse_with).await;
+    }
+
+    #[tokio::test]
+    async fn std_facts_refuse_the_probe_of_another_toolchain_or_runner() {
+        use crate::plugingo::toolchain_probe::tests::assert_refuses_another_probe;
+        assert_refuses_another_probe("go_version", parse_with).await;
     }
 
     /// Nothing of a consumer can reach the spec: it has no field for a

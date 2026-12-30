@@ -14,6 +14,7 @@ use enclose::enclose;
 use futures::stream::{FuturesOrdered, Stream, StreamExt as _};
 use hcore::hmemoizer::{nest, unwrap_arc_err};
 use hmodel::htaddr::Addr;
+use hplugin::driver::input_facts::merge_annotations;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -168,17 +169,9 @@ impl ParentOverride {
         }
     }
 
-    /// The parent's annotations as the base, with `child`'s own overriding
-    /// them on a key both set.
+    /// See [`merge_annotations`].
     fn child_annotations(&self, child: &Input) -> BTreeMap<String, String> {
-        let mut merged = self.annotations.clone();
-        merged.extend(
-            child
-                .annotations
-                .iter()
-                .map(|(k, v)| (k.clone(), v.clone())),
-        );
-        merged
+        merge_annotations(&self.annotations, &child.annotations)
     }
 
     /// The routing a nested group's members inherit: this one, with the
@@ -1294,7 +1287,7 @@ mod edge_future_size_tests {
 }
 
 /// The id the transitive declarations of a consumer's `i`th dep merge into its
-/// sandbox under, where `hash` is that dep's `addr.frozen_hash_str()`.
+/// sandbox under, where `hash` is that dep's `addr.hash_str()`.
 /// `merge_sandbox` appends `_<kind>_<member id>` to it, nested once per group
 /// the entry came through.
 ///
@@ -1678,6 +1671,7 @@ mod tests {
             applied_transitive: None,
             driver: String::new(),
             merged_transitives: MergedTransitives::default(),
+            references: Vec::new(),
         }
     }
 
@@ -1722,17 +1716,26 @@ mod tests {
     #[test]
     fn typed_fields_through_groups() {
         use crate::engine::driver::targetdef::{SOURCE_MAP_ANNOTATION, TOOL_HINT_ANNOTATION};
-        use hdriver_support::stage::{READ_ONLY_ANNOTATION, STAGE_PER_FILE_ANNOTATION};
-        const UNPACK_ROOT: &str = "unpack_root";
+        use hplugin::driver::input_facts::{
+            DEFERRED_SRC_ANNOTATION, InputFacts, READ_ONLY_ANNOTATION, STAGE_PER_FILE_ANNOTATION,
+            UNPACK_ROOT_ANNOTATION as UNPACK_ROOT,
+        };
         const PER_FILE: (&str, &str) = (STAGE_PER_FILE_ANNOTATION, "true");
         const READ_ONLY: (&str, &str) = (READ_ONLY_ANNOTATION, "true");
         const MAPPED: (&str, &str) = (SOURCE_MAP_ANNOTATION, "true");
+        const COPIED: (&str, &str) = (READ_ONLY_ANNOTATION, "false");
         type Annotations = [(&'static str, &'static str)];
-        let rows: [(&Annotations, &Annotations, &Annotations); 9] = [
-            // One staging has both.
-            (&[PER_FILE], &[READ_ONLY], &[PER_FILE, READ_ONLY]),
+        let rows: [(&Annotations, &Annotations, &Annotations); 14] = [
+            // The two that say the staging are one value, and the consumer's wins.
             (&[READ_ONLY], &[], &[READ_ONLY]),
             (&[], &[READ_ONLY], &[READ_ONLY]),
+            (&[], &[PER_FILE, READ_ONLY], &[PER_FILE, READ_ONLY]),
+            (&[PER_FILE, READ_ONLY], &[READ_ONLY], &[PER_FILE, READ_ONLY]),
+            (&[PER_FILE, READ_ONLY], &[COPIED], &[PER_FILE, READ_ONLY]),
+            (&[COPIED], &[PER_FILE, READ_ONLY], &[COPIED]),
+            (&[READ_ONLY], &[PER_FILE, READ_ONLY], &[READ_ONLY]),
+            // What marks a role is the consumer's alone.
+            (&[], &[(DEFERRED_SRC_ANNOTATION, "")], &[]),
             // Either puts it in the source map.
             (&[MAPPED], &[], &[MAPPED]),
             (&[], &[MAPPED], &[MAPPED]),
@@ -1748,19 +1751,20 @@ mod tests {
                 &[(UNPACK_ROOT, "consumer")],
             ),
             (&[], &[(UNPACK_ROOT, "member")], &[(UNPACK_ROOT, "member")]),
-            // Today's answer, and not the one to keep: PR 4 of the plugin protocol merges typed
-            // fields, and there the consumer's root wins. Turn this row round with it.
+            // The consumer's driver looks where it asked for the input.
             (
                 &[(UNPACK_ROOT, "consumer")],
                 &[(UNPACK_ROOT, "member")],
-                &[(UNPACK_ROOT, "member")],
+                &[(UNPACK_ROOT, "consumer")],
             ),
         ];
         for (consumer, member, expected) in rows {
             let routing = ParentOverride::of(&input("//p:G", "x", consumer));
             let member = input("//p:a", "group:0", member);
             let expected = input("//p:a", "x", expected).annotations;
-            assert_eq!(routing.apply(&member).annotations, expected);
+            let placed = routing.apply(&member);
+            assert_eq!(placed.annotations, expected);
+            InputFacts::of(&placed).expect("two that heph can read merge into one it can");
             // A group in the group says as much as the member itself.
             let inner = routing.nested(&member);
             let plain = input("//p:b", "group:0", &[]);
@@ -2464,7 +2468,7 @@ mod tests {
             id: "dep||0".to_owned(),
             ..Default::default()
         });
-        let id = transitive_id(&decoy.frozen_hash_str(), 0);
+        let id = transitive_id(&decoy.hash_str(), 0);
         let mut merged = MergedTransitives::default();
         merged.merge(&mut Sandbox::default(), inbound, &id, &real, None);
         merged.note_inputs(

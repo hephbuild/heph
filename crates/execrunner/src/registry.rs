@@ -779,7 +779,8 @@ mod tests {
             tty: false,
         };
         let reg = RunnerRegistry::with_builtins();
-        let session: Arc<dyn ExecRunner> = Arc::new(crate::session::SessionRunner::new());
+        let session: Arc<dyn ExecRunner> =
+            Arc::new(crate::session::SessionRunner::new("/ws".into()));
         for runner in reg.by_name.values().chain([&session]) {
             for endpoint in &endpoints {
                 assert_eq!(
@@ -842,7 +843,7 @@ mod tests {
             }
         }
         let mut reg = RunnerRegistry::with_builtins();
-        let session = crate::session::SessionRunner::new();
+        let session = crate::session::SessionRunner::new("/ws".into());
         reg.register(Arc::new(session)).expect("register session");
         reg.register(Arc::new(Silent)).expect("register silent");
         let pins: Vec<(&str, bool)> = reg

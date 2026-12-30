@@ -1,4 +1,4 @@
-//! The devenv plugin as a loadable cdylib behind the stable ABI.
+//! The devenv plugin as a loadable library.
 //!
 //! One driver, `devenv_runner`, and nothing else: no provider (devenv targets
 //! are declared in BUILD files like anything else) and no exec runner.
@@ -11,36 +11,47 @@
 //! is.
 
 use hplugin_devenv::plugindevenv;
-use plugin_sdk::stabby::abi::{DynFunctionRegistry, PluginComponents};
-use plugin_sdk::stabby::{CreateConfig, create_entry, named_boxed_managed_driver};
+use plugin_sdk::{CreateCx, Plugin, PluginDef};
 
-/// Stable ABI create entry. `cfg` is the encoded create config; the `bin:`
-/// option is read out of it so a workspace can pin which `devenv` it
-/// resolves against rather than taking whatever is on `PATH`. The plugin has no
-/// functions, so the engine's function registry goes unused.
-#[stabby::export]
-pub extern "C" fn heph_plugin_create(
-    cfg: stabby::vec::Vec<u8>,
-    _functions: DynFunctionRegistry,
-) -> PluginComponents {
-    // A bad `bin:` option fails the plugin's load, naming the option.
-    create_entry(&cfg, build)
+plugin_sdk::export!(PluginDef::new(build));
+
+/// A bad `bin:` option fails the plugin's load, naming the option.
+fn build(cx: CreateCx) -> anyhow::Result<Plugin> {
+    let mut plugin = Plugin::new();
+    for driver in plugindevenv::managed_drivers(&cx.options, &cx.state_dir)? {
+        plugin = plugin.driver(driver.into());
+    }
+    Ok(plugin)
 }
 
-// The supervisor entry matters here: the `devenv shell` this plugin spawns to
-// capture an environment would otherwise be orphaned on a hard kill of the
-// host, and a stray nix evaluation is exactly the child that must not survive.
-plugin_sdk::export_host_entries!();
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use plugin_testkit::{Loaded, load, loaded_with};
 
-fn build(cfg: CreateConfig) -> anyhow::Result<PluginComponents> {
-    let mut drivers = stabby::vec::Vec::new();
-    // `home` is where the driver roots the store paths a runner names.
-    for driver in plugindevenv::managed_drivers(&cfg.options, &cfg.home)? {
-        drivers.push(named_boxed_managed_driver(&cfg.name, driver)?);
+    fn loaded(option: &str, value: &str) -> anyhow::Result<Loaded> {
+        let home = tempfile::tempdir()?;
+        let mut load = load("devenv", home.path(), home.path());
+        load.options.insert(option.to_owned(), value.into());
+        loaded_with(load, build)
     }
 
-    Ok(PluginComponents {
-        drivers,
-        ..PluginComponents::empty()
-    })
+    #[tokio::test]
+    async fn its_release_manifest_is_true() {
+        plugin_testkit::release_manifest::<HephPlugin>(env!("CARGO_MANIFEST_DIR"), &[])
+            .expect("true");
+    }
+
+    /// The one driver is there under its name, and an option that the plugin
+    /// does not know fails the load by name.
+    #[tokio::test]
+    async fn the_driver_is_there_and_an_unknown_option_is_refused() {
+        let good = loaded("bin", "/opt/devenv").expect("load");
+        assert!(good.off.is_empty(), "{good:?}");
+        let drivers: Vec<_> = good.drivers.iter().map(|(name, _)| &**name).collect();
+        assert_eq!(drivers, ["runner"]);
+
+        let bad = loaded("bni", "/opt/devenv").expect_err("no such option");
+        assert!(format!("{bad:#}").contains("bni"), "{bad:#}");
+    }
 }

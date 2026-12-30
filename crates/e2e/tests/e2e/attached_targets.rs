@@ -500,17 +500,13 @@ target(name = "h", driver = "http_fetch", url = "http://127.0.0.1:1/tool_${param
 /// schema flag and the metadata reach no def hash: a change to any of those
 /// must leave every row as it is.
 ///
-/// `h`'s is the one origin/master 5c8ec15ea gave it, before attached targets,
-/// with its url then written `…/tool_{goos}.sh` (the `{arg}` form `http_fetch`
-/// rendered from the address) and no `params`. `b`, `e` and `d` held theirs
-/// from there until `EXEC_DEF_FORMAT_VERSION` 2 moved every exec and bash def
-/// hash, and were computed again then. Update a row only with a format bump of
+/// Recorded with the key format `k4`. Update a row only with a format bump of
 /// its driver.
 const FIXTURE_HASHES: [(&str, &str); 4] = [
-    ("//p:b", "a7ce33790c4d07e3"),
-    ("//p:e", "277a6e4ca11c3c41"),
-    ("//p:d", "14dcfd5afa4bd8f4"),
-    ("//p:h@goos=linux", "dbc02a719aae3fde"),
+    ("//p:b", "82f731d19fa8c27f"),
+    ("//p:e", "ca313d2b24bf7ccb"),
+    ("//p:d", "c7efe73038da2e1c"),
+    ("//p:h@goos=linux", "533e542af280d1d1"),
 ];
 
 #[tokio::test]
@@ -541,10 +537,9 @@ target(name = "hp", driver = "http_fetch", url = "http://127.0.0.1:1/tool_${para
     params = {"goos": heph.core.param()})
 "#;
 
-/// An `http_fetch` that took its platform as `{goos}` (pinned at 5c8ec15ea)
-/// keeps its def hash on `${param:goos}`: the host substitutes the bound value
-/// into the same url the driver once rendered, and the def hashes that
-/// string. What changes is what the address may carry.
+/// An `http_fetch` whose url holds `${param:goos}` has the def hash of its
+/// recorded row whatever its name: the host substitutes the bound value, and
+/// the def hashes the url that this gives.
 #[tokio::test]
 async fn http_fetch_param_form_keeps_the_def_hash() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -598,13 +593,12 @@ fn govet_workspace() -> anyhow::Result<htestkit::Workspace> {
 /// addresses it for a linux/amd64 host.
 const GOVET: &str = "//@heph/go/govet/v0.1.234:heph-govet@goarch=amd64,goos=linux";
 
-/// Its def hash, computed on 18e606f36 (where `http_fetch` rendered the url's
-/// `{goos}`/`{goarch}` from the address) with the same address and drivers.
-const GOVET_DEF_HASH_AT_18E606F36: &str = "3b67a61113355be";
+/// Its def hash, recorded with the key format `k4`.
+const GOVET_DEF_HASH: &str = "e174824afd97bde9";
 
 /// plugin-go's heph-govet download declares `goos` and `goarch` as params,
 /// and its url takes them through `${param:…}`: the driver no longer reads the
-/// address. The def is the one it had, an extra arg is refused, and the bare
+/// address. The def hash is the recorded one, an extra arg is refused, and the bare
 /// address is a family naming both.
 #[tokio::test]
 async fn govet_download_takes_its_platform_as_params() -> anyhow::Result<()> {
@@ -612,7 +606,7 @@ async fn govet_download_takes_its_platform_as_params() -> anyhow::Result<()> {
     let e = &ws.engine;
     let addr = parse_addr(GOVET)?;
 
-    assert_eq!(def_hash(e, &addr).await?, GOVET_DEF_HASH_AT_18E606F36);
+    assert_eq!(def_hash(e, &addr).await?, GOVET_DEF_HASH);
     assert_eq!(
         config_of(e, &addr, "url").await?,
         Some(s(

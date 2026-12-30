@@ -31,7 +31,7 @@ async fn native_requires_checked_before_download() {
     let platform = Platform::host();
     let manifest = serde_json::json!({
         "manifest": 1, "name": "future", "version": "1.0.0",
-        "host": {"name": "core.native", "requires": "99.0.0"},
+        "host": {"name": "core.native", "requires": {"protocol": [900, 900]}},
         "entries": {"drivers": "lib"},
         "assets": {"lib": [{
             "os": platform.os, "arch": platform.arch,
@@ -52,10 +52,10 @@ async fn native_requires_checked_before_download() {
     let load = PluginLoad::new(&dir.path().join("store"), platform);
     let err = engine
         .register_plugins_with(&[spec], &load)
-        .expect_err("ABI 99 is not this heph's");
+        .expect_err("protocol 900 is not this heph's");
     let msg = format!("{err:#}");
     assert!(
-        msg.contains("requires plugin ABI 99.0.0; this heph provides"),
+        msg.contains("needs protocol 900 or newer; this heph speaks up to "),
         "{msg}"
     );
     assert_eq!(hits.load(Ordering::SeqCst), 0, "the library was requested");

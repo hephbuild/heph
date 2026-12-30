@@ -22,6 +22,8 @@ use heph::engine::{
     PluginParts, ResultOptions,
 };
 use heph::pluginexec;
+use hplugin_sdk::Assets;
+use plugin_testkit::{Load, Plugin};
 use serde_json::{Value, json};
 
 use crate::common::{artifact_string, buildfile_provider, drain};
@@ -1093,13 +1095,12 @@ target(name = "u", driver = "bash", out = "u.txt", cache = False, credentials = 
     assert_eq!(fx.server.hits("/login"), 1);
 }
 
-/// A host running `drivers` entries that keeps the plugin's `ctx`: a
-/// [`PluginCtx`](hplugin_sdk::stabby::PluginCtx) over the registry handle a
-/// native plugin's `heph_plugin_create` receives, answering `ctx.asset` from
-/// the plugin's files as a loaded cdylib's does.
+/// A host running `drivers` entries that keeps what the plugin reads its own
+/// assets through, [`CreateCx::assets`](plugin_testkit::CreateCx): they are
+/// asked for and answered over the plugin interface, as a loaded library's are.
 #[derive(Default)]
 struct CtxHost {
-    ctx: std::sync::Mutex<Option<hplugin_sdk::stabby::PluginCtx>>,
+    ctx: Arc<std::sync::Mutex<Option<Assets>>>,
 }
 
 impl PluginHost for CtxHost {
@@ -1113,28 +1114,23 @@ impl PluginHost for CtxHost {
         "anything".to_owned()
     }
     fn instantiate(&self, init: &PluginInit, source: HostedSource) -> anyhow::Result<PluginParts> {
-        let reg = hplugin_stabby::host::HostFunctionRegistry::wrap_with_assets(
-            Arc::clone(&init.functions),
-            init.runtime.clone(),
-            Some(source.assets),
-        );
-        *self
-            .ctx
-            .lock()
-            .map_err(|err| anyhow::anyhow!("ctx lock poisoned: {err}"))? =
-            Some(hplugin_sdk::stabby::PluginCtx::new(reg));
-        Ok(PluginParts {
-            drivers: vec![PluginDriver::Managed(Box::new(
-                pluginexec::Driver::new_bash(),
-            ))],
-            ..Default::default()
+        let load = Load {
+            functions: Arc::clone(&init.functions),
+            assets: Some(source.assets),
+            ..plugin_testkit::load(&init.name, &init.root, &init.home)
+        };
+        let ctx = Arc::clone(&self.ctx);
+        plugin_testkit::parts_with(load, move |cx| {
+            *ctx.lock()
+                .map_err(|err| anyhow::anyhow!("ctx lock poisoned: {err}"))? = Some(cx.assets);
+            Ok(Plugin::new().driver(Arc::new(pluginexec::Driver::new_bash())))
         })
     }
 }
 
 /// An engine loading plugin `p` through [`CtxHost`] (host `ctx.c`), its
 /// store at `store`: the engine and the plugin's `ctx`.
-fn ctx_engine(fx: &Fx, store: &Path) -> (Arc<Engine>, hplugin_sdk::stabby::PluginCtx) {
+fn ctx_engine(fx: &Fx, store: &Path) -> (Arc<Engine>, Assets) {
     let mut m = manifest(&fx.server.url("/"));
     m.as_object_mut()
         .expect("manifest object")

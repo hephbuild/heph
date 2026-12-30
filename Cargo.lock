@@ -1830,7 +1830,6 @@ dependencies = [
  "async-trait",
  "attach",
  "base64 0.22.1",
- "buffa",
  "builtins",
  "core",
  "engine",
@@ -1854,9 +1853,9 @@ dependencies = [
  "plugin-k8s",
  "plugin-oci",
  "plugin-sdk",
- "plugin-stabby",
  "plugin-store",
  "plugin-test-fixture",
+ "plugin-testkit",
  "proc",
  "serde_json",
  "serde_yaml",
@@ -1984,7 +1983,6 @@ dependencies = [
  "plugin-query",
  "plugin-runtime",
  "plugin-sdk",
- "plugin-stabby",
  "plugin-store",
  "proc",
  "protogen",
@@ -1997,7 +1995,6 @@ dependencies = [
  "rustc-hash",
  "rustix",
  "sandboxfuse",
- "semver",
  "serde",
  "serde_ignored",
  "serde_json",
@@ -2007,7 +2004,6 @@ dependencies = [
  "similar",
  "smallvec",
  "sqlite",
- "stabby",
  "stacker",
  "strsim 0.11.1",
  "tar",
@@ -2773,6 +2769,7 @@ dependencies = [
  "core",
  "coreutils",
  "crossterm",
+ "driver-support",
  "enclose",
  "engine",
  "execrunner",
@@ -2788,6 +2785,7 @@ dependencies = [
  "object_store",
  "output",
  "plugin",
+ "plugin-abi",
  "plugin-archive",
  "plugin-buildfile",
  "plugin-exec",
@@ -2795,6 +2793,7 @@ dependencies = [
  "plugin-nix",
  "plugin-query",
  "plugin-runtime",
+ "plugin-sdk",
  "pprof",
  "proc",
  "proc-macro2",
@@ -5183,10 +5182,8 @@ dependencies = [
  "core",
  "execrunner",
  "hex",
- "libc",
  "model",
  "plugin",
- "proto-gen",
  "protogen",
  "serde",
  "serde_json",
@@ -5230,8 +5227,7 @@ dependencies = [
  "object_store",
  "parking_lot 0.13.0",
  "plugin",
- "plugin-sdk",
- "plugin-stabby",
+ "plugin-testkit",
  "serde",
  "serde_json",
  "sha1",
@@ -5248,7 +5244,8 @@ dependencies = [
  "anyhow",
  "plugin-aws",
  "plugin-sdk",
- "stabby",
+ "plugin-testkit",
+ "tokio",
 ]
 
 [[package]]
@@ -5261,8 +5258,7 @@ dependencies = [
  "core",
  "object_store",
  "plugin",
- "plugin-sdk",
- "plugin-stabby",
+ "plugin-testkit",
  "serde_json",
  "tempfile",
  "tokio",
@@ -5276,7 +5272,8 @@ dependencies = [
  "anyhow",
  "plugin-azure",
  "plugin-sdk",
- "stabby",
+ "plugin-testkit",
+ "tokio",
 ]
 
 [[package]]
@@ -5329,6 +5326,7 @@ dependencies = [
  "driver-support",
  "model",
  "plugin",
+ "plugin-testkit",
  "proc",
  "serde",
  "serde_json",
@@ -5344,10 +5342,12 @@ name = "plugin-devenv-cdylib"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "plugin",
  "plugin-devenv",
  "plugin-sdk",
- "stabby",
- "tracing",
+ "plugin-testkit",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]
@@ -5361,8 +5361,9 @@ dependencies = [
  "execrunner",
  "plugin",
  "plugin-sdk",
+ "plugin-testkit",
  "proc",
- "stabby",
+ "tempfile",
  "tokio",
  "tracing",
 ]
@@ -5413,6 +5414,7 @@ dependencies = [
  "core",
  "object_store",
  "plugin",
+ "plugin-testkit",
  "serde",
  "serde_json",
  "tempfile",
@@ -5427,7 +5429,8 @@ dependencies = [
  "anyhow",
  "plugin-gcp",
  "plugin-sdk",
- "stabby",
+ "plugin-testkit",
+ "tokio",
 ]
 
 [[package]]
@@ -5445,6 +5448,7 @@ dependencies = [
  "model",
  "percent-encoding",
  "plugin",
+ "plugin-testkit",
  "reqwest",
  "rustc-hash",
  "rustls-pki-types",
@@ -5467,8 +5471,10 @@ dependencies = [
  "plugin",
  "plugin-gh",
  "plugin-sdk",
- "stabby",
- "tracing",
+ "plugin-testkit",
+ "serde_yaml",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]
@@ -5492,8 +5498,10 @@ dependencies = [
  "model",
  "parking_lot 0.13.0",
  "plugin",
+ "plugin-abi",
  "plugin-exec",
  "plugin-query",
+ "plugin-sdk",
  "proc",
  "regex",
  "serde",
@@ -5515,11 +5523,13 @@ name = "plugin-go-cdylib"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "driver-support",
+ "core",
  "plugin",
  "plugin-go",
  "plugin-sdk",
- "stabby",
+ "plugin-testkit",
+ "tempfile",
+ "tokio",
  "tracing",
  "walk",
 ]
@@ -5552,8 +5562,10 @@ dependencies = [
  "async-trait",
  "core",
  "plugin",
+ "plugin-testkit",
  "serde_json",
  "serde_yaml",
+ "tokio",
 ]
 
 [[package]]
@@ -5563,7 +5575,8 @@ dependencies = [
  "anyhow",
  "plugin-k8s",
  "plugin-sdk",
- "stabby",
+ "plugin-testkit",
+ "tokio",
 ]
 
 [[package]]
@@ -5621,6 +5634,7 @@ dependencies = [
  "model",
  "oci-client",
  "plugin",
+ "plugin-testkit",
  "proc",
  "rustix",
  "serde",
@@ -5642,8 +5656,9 @@ dependencies = [
  "plugin",
  "plugin-oci",
  "plugin-sdk",
- "stabby",
- "tracing",
+ "plugin-testkit",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]
@@ -5719,45 +5734,14 @@ dependencies = [
  "pin-project-lite",
  "plugin",
  "plugin-abi",
- "plugin-stabby",
  "proc",
- "serde",
  "serde_json",
  "sha2 0.11.1",
- "stabby",
  "tempfile",
  "tokio",
- "tokio-util",
  "tracing",
  "tracing-core",
  "tracing-log",
- "tracing-subscriber",
-]
-
-[[package]]
-name = "plugin-stabby"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "async-trait",
- "buffa",
- "core",
- "driver-support",
- "execrunner",
- "futures",
- "libloading",
- "model",
- "plugin",
- "plugin-abi",
- "plugin-runtime",
- "proc",
- "semver",
- "serde",
- "serde_json",
- "stabby",
- "tempfile",
- "tokio",
- "tracing",
  "tracing-subscriber",
 ]
 
@@ -5830,12 +5814,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "plugin-testkit"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "core",
+ "engine",
+ "plugin",
+ "plugin-example",
+ "plugin-runtime",
+ "plugin-sdk",
+ "proc",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "plugingo-e2e"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
- "buffa",
  "core",
  "execrunner",
  "futures",
@@ -5843,11 +5844,9 @@ dependencies = [
  "model",
  "object 0.41.0",
  "plugin",
- "plugin-abi",
  "plugin-devenv",
  "plugin-go",
- "plugin-sdk",
- "plugin-stabby",
+ "plugin-testkit",
  "serde_json",
  "tempfile",
  "testkit",
@@ -6104,13 +6103,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9091c90b0a32608e984ff2fa4091273cbdd755d54935c51d520887f4a1dbd5b0"
 dependencies = [
  "prost",
-]
-
-[[package]]
-name = "proto-gen"
-version = "0.1.0"
-dependencies = [
- "buffa",
 ]
 
 [[package]]
@@ -7037,12 +7029,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "sha2-const-stable"
-version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5f179d4e11094a893b82fff208f74d448a7512f99f5a0acbd5c679b705f83ed9"
-
-[[package]]
 name = "sha3"
 version = "0.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7264,41 +7250,6 @@ checksum = "a6cd504cecbfe7eef649988840f9a6cb768d11085efec138f8e99f160632d867"
 dependencies = [
  "cc",
  "rsqlite-vfs",
-]
-
-[[package]]
-name = "stabby"
-version = "72.1.16"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3d53d2428934c46277fafd2d41e39357595aa1e47954c75db2b14ed90632f3cc"
-dependencies = [
- "libloading",
- "rustversion",
- "stabby-abi",
-]
-
-[[package]]
-name = "stabby-abi"
-version = "72.1.16"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f375eae680bb54203ee5e47d4cd2ae7b79c0a79ed90919279f38f500ad53f190"
-dependencies = [
- "rustc_version",
- "rustversion",
- "sha2-const-stable",
- "stabby-macros",
-]
-
-[[package]]
-name = "stabby-macros"
-version = "72.1.16"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ea664671a576c5f7e32fee291ac123d82af5e92b0689beb3555347c00c76eef1"
-dependencies = [
- "proc-macro-crate",
- "proc-macro2",
- "quote",
- "syn 2.0.119",
 ]
 
 [[package]]

@@ -47,6 +47,7 @@ use super::docker_cli::{DeadlineExceeded, docker_output, docker_output_within, h
 use anyhow::Context as _;
 use futures::future::Either;
 use hcore::hasync::Cancellable;
+use hcore::paths::lexical;
 use hexecrunner::SpecRewrite;
 use hexecrunner::client::{ClientEndpoint, ClientRoute};
 use hexecrunner::registry::{ExecRunner, HostRoute, RunnerCtx};
@@ -54,7 +55,7 @@ use hplugin::error::CancelledError;
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 /// The name a `runner.json` selects this by.
@@ -67,7 +68,8 @@ pub struct OciConfig {
     /// The image, **by digest**: the container that runs the build must be the
     /// one the fingerprint describes even if the tag moves mid-build.
     pub image: String,
-    /// Host paths bind-mounted at the same path inside. See the module note.
+    /// Host paths bind-mounted at the same path inside, next to those that
+    /// heph names for the run ([`mounted`]). See the module note.
     #[serde(default)]
     pub mounts: Vec<String>,
     /// Extra `docker run` arguments from the runner target (`--network`, extra
@@ -130,7 +132,16 @@ fn resolve_docker(bin: &str) -> anyhow::Result<std::path::PathBuf> {
         .ok_or_else(|| anyhow::anyhow!("oci runner: {bin:?} not found on this host's PATH"))
 }
 
-/// A container held open for one `(runner address, fingerprint)`.
+/// What a container is held for: the runner's address, its fingerprint and
+/// [`RunnerCtx::visible_dirs`].
+///
+/// The first two are what the builtin session pool is keyed on, and for the
+/// same reason: a rebuilt image moves the fingerprint, so the next exec gets a
+/// new container rather than the stale one. The directories are a container's
+/// mounts, and a target can only enter one that has its own.
+type Key = (String, String, Vec<PathBuf>);
+
+/// A container held open for one [`Key`].
 struct Live {
     id: String,
     docker: String,
@@ -144,13 +155,9 @@ struct Live {
 }
 
 pub struct OciRunner {
-    /// Keyed on `(addr, fingerprint)` — the same key the builtin session pool
-    /// uses, and for the same reason: a rebuilt image moves the fingerprint, so
-    /// the next exec gets a new container rather than the stale one.
-    ///
     /// Held only for a lookup or an insert, never across a `docker` call:
     /// [`shutdown`](ExecRunner::shutdown) takes it synchronously.
-    live: Mutex<HashMap<(String, String), Live>>,
+    live: Mutex<HashMap<Key, Live>>,
     /// Held across a container start, so two targets that need the same
     /// environment at once start one container, not two. An async lock: a
     /// waiter that is cancelled just stops waiting, and nothing blocks a
@@ -335,7 +342,7 @@ impl OciRunner {
         }
     }
 
-    fn live(&self, key: &(String, String)) -> anyhow::Result<Option<(String, Option<OsString>)>> {
+    fn live(&self, key: &Key) -> anyhow::Result<Option<(String, Option<OsString>)>> {
         let live = self
             .live
             .lock()
@@ -404,7 +411,11 @@ impl OciRunner {
         ctx: &RunnerCtx<'_>,
         cfg: &OciConfig,
     ) -> anyhow::Result<(String, Option<OsString>)> {
-        let key = (ctx.addr.to_string(), ctx.fingerprint.to_string());
+        let key = (
+            ctx.addr.to_string(),
+            ctx.fingerprint.to_string(),
+            ctx.visible_dirs.to_vec(),
+        );
         if let Some(hit) = self.live(&key)? {
             return Ok(hit);
         }
@@ -427,13 +438,16 @@ impl OciRunner {
             return Ok(hit);
         }
 
-        let mut args: Vec<String> = vec!["run".into(), "-d".into(), "--rm".into()];
-        for m in &cfg.mounts {
+        let mut args: Vec<OsString> = vec!["run".into(), "-d".into(), "--rm".into()];
+        for dir in mounted(ctx.visible_dirs, &cfg.mounts) {
             args.push("-v".into());
-            args.push(format!("{m}:{m}"));
+            let mut volume = dir.to_owned();
+            volume.push(":");
+            volume.push(dir);
+            args.push(volume);
         }
-        args.extend(cfg.run_args.iter().cloned());
-        args.push(cfg.image.clone());
+        args.extend(cfg.run_args.iter().map(OsString::from));
+        args.push(cfg.image.clone().into());
         // `sh -c 'while :; do sleep 3600; done'` rather than `sleep infinity`:
         // busybox and coreutils disagree about `infinity`, and a `FROM scratch`
         // image has neither — but an image with no shell cannot host a build
@@ -487,6 +501,27 @@ impl OciRunner {
         started.recorded();
         Ok((id, path))
     }
+}
+
+/// The host directories that a container has at the same paths inside: those
+/// that heph names for this run, then the `mounts` of the `runner.json` that
+/// are none of them. With no `visible_dirs` that is the `mounts` as
+/// they are.
+///
+/// The `mounts` hold the same directories, of the workspace that built the
+/// `runner.json`, and may spell one differently (`/ws/`, `/x/../ws`): only one
+/// of the two may be mounted there.
+fn mounted<'a>(
+    visible_dirs: &'a [PathBuf],
+    mounts: &'a [String],
+) -> impl Iterator<Item = &'a OsStr> {
+    let others = mounts
+        .iter()
+        .filter(|m| !visible_dirs.contains(&lexical(Path::new(m))));
+    visible_dirs
+        .iter()
+        .map(|dir| dir.as_os_str())
+        .chain(others.map(OsStr::new))
 }
 
 /// A container `docker run` started that the live table does not hold yet.
@@ -750,6 +785,7 @@ impl HostRoute for OciRunner {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
 
     fn ctx_config(json: serde_json::Value) -> OciConfig {
         serde_json::from_value(json).expect("parse")
@@ -1030,12 +1066,52 @@ mod tests {
         assert!(format!("{err}").contains("runargs"), "{err}");
     }
 
+    /// How a test reaches its runner. The plugin has to be kept with it.
+    type Way = fn(Arc<OciRunner>) -> (Arc<dyn ExecRunner>, Option<plugin_testkit::Loaded>);
+
+    /// Each of these tests twice: with the runner as it is, and as heph has it
+    /// over the plugin interface.
+    macro_rules! each_way {
+        ($($test:ident)*) => {
+            mod direct {
+                $(#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+                async fn $test() {
+                    super::$test(|runner| (runner, None)).await;
+                })*
+            }
+            mod linked {
+                $(#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+                async fn $test() {
+                    super::$test(|runner| {
+                        let plugin = plugin_testkit::Plugin::new().runner(runner);
+                        let mut plugin = crate::linked_tests::linked(plugin);
+                        (plugin.runners.remove(0), Some(plugin))
+                    })
+                    .await;
+                })*
+            }
+        };
+    }
+
+    each_way! {
+        a_container_is_started_once_and_entered_with_the_images_path
+        reads_mounts
+        pool_key_has_visible_dirs
+        visible_dir_wins
+        a_hung_docker_call_stops_on_cancellation
+        a_start_cancelled_once_the_container_is_up_removes_it
+        a_hung_docker_call_dies_with_its_dropped_future
+        a_silent_daemon_is_no_route_once_the_deadline_passes
+        a_cancel_stops_the_daemon_question
+    }
+
     /// A fake `docker` client: a script that logs each call's arguments to
     /// `calls` and answers by subcommand. `hang` is the shell pattern of the
     /// subcommands that never answer, as a stuck Docker Desktop VM or a
     /// `DOCKER_HOST=ssh://` to a dead host does: such a call records its pid
     /// and then *becomes* the sleep, so the pid it records is the process a
-    /// kill must reach.
+    /// kill must reach. Containers are `cid1`, `cid2`… in the order of their
+    /// starts.
     struct FakeDocker {
         dir: tempfile::TempDir,
     }
@@ -1053,7 +1129,7 @@ mod tests {
                      echo \"$*\" >> '{calls}'\n\
                      case \"$1\" in\n\
                      {hang}) echo $$ > '{pid}.tmp'; mv '{pid}.tmp' '{pid}'; exec sleep 60 ;;\n\
-                     run) echo cid ;;\n\
+                     run) echo cid$(grep -c '^run ' '{calls}') ;;\n\
                      inspect) echo HOME=/root; echo PATH=/image/bin ;;\n\
                      esac\n",
                     calls = calls.display(),
@@ -1131,19 +1207,31 @@ mod tests {
         }
     }
 
-    /// `prepare` on a task of its own, under `ctoken`.
+    /// `prepare` on a task of its own, under `ctoken`, where heph names no
+    /// directory.
     fn spawn_prepare(
-        runner: &std::sync::Arc<OciRunner>,
+        runner: &std::sync::Arc<dyn ExecRunner>,
+        config: serde_json::Value,
+        ctoken: &std::sync::Arc<hcore::hasync::StdCancellationToken>,
+    ) -> tokio::task::JoinHandle<anyhow::Result<SpecRewrite>> {
+        spawn_prepare_seeing(&[], runner, config, ctoken)
+    }
+
+    /// [`spawn_prepare`] of a target that has to see `dirs`.
+    fn spawn_prepare_seeing(
+        dirs: &[&str],
+        runner: &std::sync::Arc<dyn ExecRunner>,
         config: serde_json::Value,
         ctoken: &std::sync::Arc<hcore::hasync::StdCancellationToken>,
     ) -> tokio::task::JoinHandle<anyhow::Result<SpecRewrite>> {
         let (runner, ctoken) = (runner.clone(), ctoken.clone());
+        let dirs: Vec<PathBuf> = dirs.iter().map(PathBuf::from).collect();
         tokio::spawn(async move {
             let ctx = RunnerCtx {
                 addr: "//tools:oci",
                 fingerprint: "f",
                 config: &config,
-                visible_dirs: &[],
+                visible_dirs: &dirs,
                 request_id: None,
                 ctoken: ctoken.as_ref(),
                 tty: false,
@@ -1171,11 +1259,11 @@ mod tests {
 
     /// The start path end to end, against a client rather than a daemon: one
     /// `docker run` and one `inspect` for the environment however many targets
-    /// enter it, and each enters with the image's `PATH` behind its own.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_container_is_started_once_and_entered_with_the_images_path() {
+    /// enter it, each enters with the image's `PATH` behind its own, and the
+    /// container is gone once heph is done with the runner.
+    async fn a_container_is_started_once_and_entered_with_the_images_path(way: Way) {
         let docker = FakeDocker::new("__never__");
-        let runner = std::sync::Arc::new(OciRunner::new());
+        let (runner, _plugin) = way(OciRunner::new().into());
         let ctoken = std::sync::Arc::new(hcore::hasync::StdCancellationToken::new());
         for _ in 0..2 {
             let rewrite = spawn_prepare(&runner, docker.config(), &ctoken)
@@ -1191,7 +1279,7 @@ mod tests {
                 rewrite.args
             );
             assert!(
-                rewrite.args.contains(&OsString::from("cid")),
+                rewrite.args.contains(&OsString::from("cid1")),
                 "{:?}",
                 rewrite.args
             );
@@ -1207,15 +1295,84 @@ mod tests {
             1,
             "{calls:?}"
         );
+
+        let ended = tokio::task::spawn_blocking(move || runner.shutdown());
+        ended.await.expect("shutdown panicked");
+        assert_eq!(docker.calls().last().expect("calls"), "rm -f cid1");
+    }
+
+    /// Enter a container with the `mounts` of a `runner.json` for each of
+    /// `seeing` in turn, and return what `docker run` was called with and the
+    /// container that each one entered.
+    async fn entered(way: Way, mounts: &[&str], seeing: &[&[&str]]) -> (Vec<String>, Vec<String>) {
+        let docker = FakeDocker::new("__never__");
+        let (runner, _plugin) = way(OciRunner::new().into());
+        let ctoken = std::sync::Arc::new(hcore::hasync::StdCancellationToken::new());
+        let mut config = docker.config();
+        config["mounts"] = serde_json::json!(mounts);
+        config["run_args"] = serde_json::json!(["--user", "1"]);
+        let mut containers = Vec::new();
+        for dirs in seeing {
+            let rewrite = spawn_prepare_seeing(dirs, &runner, config.clone(), &ctoken)
+                .await
+                .expect("prepare panicked")
+                .expect("prepare");
+            let args = rewrite.args.iter().map(|a| a.to_string_lossy());
+            containers.extend(args.filter(|a| a.starts_with("cid")).map(String::from));
+        }
+        let mut runs = docker.calls();
+        runs.retain(|c| c.starts_with("run "));
+        (runs, containers)
+    }
+
+    /// The `docker run` of a container with `mounts`, as [`FakeDocker`] logs it.
+    fn run_with(mounts: &[&str]) -> String {
+        let mounts: String = mounts.iter().map(|m| format!("-v {m}:{m} ")).collect();
+        format!("run -d --rm {mounts}--user 1 x@sha256:abc sh -c while :; do sleep 3600; done")
+    }
+
+    /// Where heph names no directory, the `mounts` are the only ones there
+    /// are, each as it is written.
+    async fn reads_mounts(way: Way) {
+        let mounts = ["/ws", "/ws/.heph", "/x/../y"];
+        let (runs, containers) = entered(way, &mounts, &[&[]]).await;
+        assert_eq!(runs, [run_with(&mounts)]);
+        assert_eq!(containers, ["cid1"]);
+    }
+
+    /// One `runner.json` can be read by two workspaces, a cached one by two
+    /// checkouts: each set of directories has its own container.
+    async fn pool_key_has_visible_dirs(way: Way) {
+        let (a, b): (&[&str], &[&str]) = (&["/a", "/a/.heph"], &["/b", "/b/.heph"]);
+        let (runs, containers) = entered(way, &[], &[a, b, a, b]).await;
+        assert_eq!(runs, [run_with(a), run_with(b)]);
+        assert_eq!(containers, ["cid1", "cid2", "cid1", "cid2"]);
+    }
+
+    /// A directory that heph names is mounted once, however the `mounts`
+    /// spell it, and what only they name is still mounted, after it.
+    async fn visible_dir_wins(way: Way) {
+        let mounts = [
+            "/ws/",
+            "/other/",
+            "/x/../ws",
+            "/ws/./.heph",
+            "/ws/sub",
+            "/ws",
+        ];
+        let (runs, _) = entered(way, &mounts, &[&["/ws", "/ws/.heph"]]).await;
+        assert_eq!(
+            runs,
+            [run_with(&["/ws", "/ws/.heph", "/other/", "/ws/sub"])]
+        );
     }
 
     /// Ctrl-C reaches a hung `docker run`: `prepare` returns a cancellation
     /// promptly, and the client it started is killed and reaped rather than
     /// left behind.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_hung_docker_call_stops_on_cancellation() {
+    async fn a_hung_docker_call_stops_on_cancellation(way: Way) {
         let docker = FakeDocker::new("run");
-        let runner = std::sync::Arc::new(OciRunner::new());
+        let (runner, _plugin) = way(OciRunner::new().into());
         let ctoken = std::sync::Arc::new(hcore::hasync::StdCancellationToken::new());
         let run = spawn_prepare(&runner, docker.config(), &ctoken);
         let (pid, err) = cancel_the_hung_call(&docker, run, &ctoken).await;
@@ -1226,17 +1383,16 @@ mod tests {
     /// A cancel after `docker run` started the container, while its `PATH` is
     /// read, removes the container: it is not in the live table yet, so
     /// `shutdown` would never reach it and it would run forever.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_start_cancelled_once_the_container_is_up_removes_it() {
+    async fn a_start_cancelled_once_the_container_is_up_removes_it(way: Way) {
         let docker = FakeDocker::new("inspect");
-        let runner = std::sync::Arc::new(OciRunner::new());
+        let (runner, _plugin) = way(OciRunner::new().into());
         let ctoken = std::sync::Arc::new(hcore::hasync::StdCancellationToken::new());
         let run = spawn_prepare(&runner, docker.config(), &ctoken);
         let (pid, err) = cancel_the_hung_call(&docker, run, &ctoken).await;
         assert!(hplugin::error::is_cancelled(&err), "{err:#}");
         gone(&pid).await;
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            while !docker.calls().iter().any(|c| c == "rm -f cid") {
+            while !docker.calls().iter().any(|c| c == "rm -f cid1") {
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
         })
@@ -1244,13 +1400,10 @@ mod tests {
         .unwrap_or_else(|_elapsed| panic!("the container was left running: {:?}", docker.calls()));
     }
 
-    /// The same, when the cancellation arrives as the future being dropped —
-    /// how it reaches a runner in a plugin cdylib, whose own token is never
-    /// cancelled.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_hung_docker_call_dies_with_its_dropped_future() {
+    /// The same, when the cancellation arrives as the future being dropped.
+    async fn a_hung_docker_call_dies_with_its_dropped_future(way: Way) {
         let docker = FakeDocker::new("run");
-        let runner = std::sync::Arc::new(OciRunner::new());
+        let (runner, _plugin) = way(OciRunner::new().into());
         // Never cancelled: only the drop reaches the call.
         let ctoken = std::sync::Arc::new(hcore::hasync::StdCancellationToken::new());
         let run = spawn_prepare(&runner, docker.config(), &ctoken);
@@ -1272,7 +1425,7 @@ mod tests {
     /// `route_to_client` on a task of its own, for a loopback listener and a
     /// host-network container, so the daemon is asked.
     fn spawn_route(
-        runner: &std::sync::Arc<OciRunner>,
+        runner: &std::sync::Arc<dyn ExecRunner>,
         docker: &FakeDocker,
         ctoken: &std::sync::Arc<hcore::hasync::StdCancellationToken>,
     ) -> tokio::task::JoinHandle<ClientRoute> {
@@ -1302,14 +1455,14 @@ mod tests {
     /// On a busy machine the deadline can kill the client before it recorded
     /// its pid, which leaves no process to check. The refusal is checked all
     /// the same, and a fresh client is asked again with twice the time.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_silent_daemon_is_no_route_once_the_deadline_passes() {
+    async fn a_silent_daemon_is_no_route_once_the_deadline_passes(way: Way) {
         for deadline_ms in [300, 600, 1_200, 2_400, 4_800, 9_600] {
             let deadline = std::time::Duration::from_millis(deadline_ms);
             let docker = FakeDocker::new("info");
             let runner = std::sync::Arc::new(OciRunner::with_info_deadline(deadline));
             let ctoken = std::sync::Arc::new(hcore::hasync::StdCancellationToken::new());
-            let asked = spawn_route(&runner, &docker, &ctoken);
+            let (reached, _plugin) = way(runner.clone());
+            let asked = spawn_route(&reached, &docker, &ctoken);
 
             let route = tokio::time::timeout(deadline + std::time::Duration::from_secs(10), asked)
                 .await
@@ -1335,10 +1488,9 @@ mod tests {
 
     /// The run's cancel stops a hung `docker info` at once, long before its
     /// deadline, and kills the client.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_cancel_stops_the_daemon_question() {
+    async fn a_cancel_stops_the_daemon_question(way: Way) {
         let docker = FakeDocker::new("info");
-        let runner = std::sync::Arc::new(OciRunner::new());
+        let (runner, _plugin) = way(OciRunner::new().into());
         let ctoken = std::sync::Arc::new(hcore::hasync::StdCancellationToken::new());
         let asked = spawn_route(&runner, &docker, &ctoken);
 

@@ -33,8 +33,8 @@ use hplugin::driver::TargetAddr;
 use hplugin::driver::targetdef::path::{CodegenMode, Content, Path as OutputPath};
 use hplugin::driver::targetdef::{CacheConfig, Output, TargetDef};
 use hplugin::driver::{
-    ApplyTransitiveRequest, ApplyTransitiveResponse, ConfigRequest, ConfigResponse, ParseRequest,
-    ParseResponse,
+    ApplyTransitiveRequest, ApplyTransitiveResponse, ConfigRequest, ConfigResponse, Deferred,
+    ParseRequest, ParseResponse,
 };
 use hplugin::htspec::Spec;
 use hplugin::provider::TargetSpec;
@@ -117,6 +117,66 @@ pub fn probe_addr(toolchain: &Addr, runner: Option<&Addr>) -> Addr {
                 runner.map_or_else(|| PROBE_LOCAL_RUNNER.to_string(), Addr::format),
             ),
         ]),
+    )
+}
+
+/// The probe of a consumer's own pair, its toolchain (`gotool`) and its
+/// `runner`. `None` for a pinned version: that SDK is a tree and has no probe.
+pub(crate) fn own_probe_addr(gotool: &str, runner: Option<&Addr>) -> anyhow::Result<Option<Addr>> {
+    if matches!(
+        toolchain::classify(gotool),
+        toolchain::Toolchain::Hermetic(_)
+    ) {
+        return Ok(None);
+    }
+    let tool = toolchain::toolchain_tool_addr(gotool)?;
+    Ok(Some(probe_addr(&tool, runner)))
+}
+
+/// Refuse a `toolchain_probe` other than `${runtime_read://<probe>}` of the
+/// consumer's own pair ([`own_probe_addr`]).
+///
+/// The run takes its GOROOT from the record, and no key holds the record or
+/// which one it is, only that one is read (D35). The toolchain and the runner
+/// are hashed inputs, so the probe that follows from them is safe to leave
+/// out. Any other gives two targets with different GOROOTs one key.
+pub(crate) fn check_own_probe(
+    probe: Option<&Deferred<String>>,
+    gotool: &str,
+    runner: Option<&TargetAddr>,
+    pkg: &PkgBuf,
+) -> anyhow::Result<()> {
+    use hcore::template::{Piece, RUNTIME_READ_KIND};
+    let Some(probe) = probe else {
+        return Ok(());
+    };
+    let raw = probe.raw();
+    let runner = runner.map(|r| &r.r#ref);
+    let Some(own) = own_probe_addr(gotool, runner)? else {
+        anyhow::bail!(
+            "`toolchain_probe` is {raw:?}, and the pinned Go version {gotool:?} has no probe: \
+             remove `toolchain_probe`"
+        );
+    };
+    if let [Piece::Ref(r)] = hcore::template::parse(raw)
+        .with_context(|| format!("parse `toolchain_probe` {raw:?}"))?
+        .as_slice()
+        && r.kind == Some(RUNTIME_READ_KIND)
+    {
+        let named = TargetAddr::parse(r.arg, pkg)
+            .with_context(|| format!("parse the address in `toolchain_probe` {raw:?}"))?;
+        if named.r#ref == own && named.output.is_none() && named.filters.is_empty() {
+            return Ok(());
+        }
+    }
+    anyhow::bail!(
+        "`toolchain_probe` is {raw:?}, which is not the probe of this target's own Go toolchain \
+         ({gotool}) and runner ({}). No cache key says which probe a target reads, so with \
+         another one it would share its cache entries with targets of another GOROOT. Set \
+         `toolchain_probe` to \"${{{RUNTIME_READ_KIND}:{}}}\", or name the toolchain and the \
+         runner that its probe is of",
+        runner.map_or_else(|| PROBE_LOCAL_RUNNER.to_string(), Addr::format),
+        own.format()
     )
 }
 
@@ -457,6 +517,88 @@ pub(crate) mod tests {
             .unwrap_or(0)
     }
 
+    /// `${<kind>://<the probe of the pair>}`.
+    fn probe_ref(kind: &str, tool: &str, runner: Option<&str>) -> String {
+        let addr = |a: &str| hmodel::htaddr::parse_addr(a).expect("an address");
+        let probe = probe_addr(&addr(tool), runner.map(addr).as_ref());
+        format!("${{{kind}:{}}}", probe.format())
+    }
+
+    /// A consumer's config for a toolchain in its option `gotool`, a `runner`
+    /// and a `toolchain_probe`.
+    fn pair(
+        gotool: &str,
+        tool: &str,
+        runner: Option<&str>,
+        probe: Option<String>,
+    ) -> Vec<(String, Value)> {
+        let text = |v: &str| Value::String(v.to_string());
+        let mut config = vec![(gotool.to_string(), text(tool))];
+        config.extend(runner.map(|r| ("runner".to_string(), text(r))));
+        config.extend(probe.map(|p| ("toolchain_probe".to_string(), text(&p))));
+        config
+    }
+
+    /// D35 for a driver whose `parse` takes some more config: whether it reads
+    /// a probe is in its def hash, and not which one.
+    pub(crate) async fn assert_hashes_whether_it_reads_a_probe<F>(
+        gotool: &str,
+        parse: impl Fn(Vec<(String, Value)>) -> F,
+    ) where
+        F: Future<Output = anyhow::Result<TargetDef>>,
+    {
+        let hash = async |runner, probe| {
+            let def = parse(pair(gotool, TC, runner, probe)).await;
+            def.expect("its own probe").hash
+        };
+        let own = |runner| Some(probe_ref("runtime_read", TC, runner));
+        let local = hash(None, own(None)).await;
+        for runner in ["//r:a", "//r:b"] {
+            let under = hash(Some(runner), own(Some(runner))).await;
+            assert_eq!(local, under, "{runner}");
+        }
+        assert_ne!(hash(None, None).await, local);
+    }
+
+    /// A driver whose `parse` takes some more config refuses every
+    /// `toolchain_probe` but its own pair's, and names that one.
+    pub(crate) async fn assert_refuses_another_probe<F>(
+        gotool: &str,
+        parse: impl Fn(Vec<(String, Value)>) -> F,
+    ) where
+        F: Future<Output = anyhow::Result<TargetDef>>,
+    {
+        let (a, b) = (Some("//r:a"), Some("//r:b"));
+        let read = |tool, runner| probe_ref("runtime_read", tool, runner);
+        let own = read(TC, a);
+        for (runner, given) in [
+            (a, read("//tc:other", a)),
+            (a, read(TC, b)),
+            (a, read(TC, None)),
+            (None, read(TC, a)),
+            (a, "${runtime_read://p:other}".to_string()),
+            (a, "/usr/local/go".to_string()),
+            (a, format!("{own} ")),
+            (a, format!("{own}{own}")),
+            (a, own.replace("}", "|g}")),
+            (a, probe_ref("read", TC, a)),
+            (a, probe_ref("src", TC, a)),
+        ] {
+            let refused = parse(pair(gotool, TC, runner, Some(given.clone()))).await;
+            let why = refused.err().unwrap_or_else(|| panic!("{given} is taken"));
+            let why = format!("{why:#}");
+            for part in [
+                format!("{given:?}"),
+                format!("Set `toolchain_probe` to \"{}\"", read(TC, runner)),
+            ] {
+                assert!(why.contains(&part), "no {part} in {why}");
+            }
+        }
+        let pinned = parse(pair(gotool, "1.27.4", a, Some(own))).await;
+        let why = format!("{:#}", pinned.err().expect("a pinned SDK has no probe"));
+        assert!(why.contains("remove `toolchain_probe`"), "{why}");
+    }
+
     /// The toolchain tool input staged as `files` (absolute) under `root`,
     /// with a `Support` input when `tree`.
     pub(crate) fn staged(root: &Path, files: &[PathBuf], tree: bool) -> Vec<ManagedRunInput> {
@@ -572,8 +714,8 @@ pub(crate) mod tests {
         assert_eq!(tool.r#ref.r#ref.format(), TC);
         assert!(tool.hashed && tool.runtime);
         for key in [
-            hdriver_support::stage::READ_ONLY_ANNOTATION,
-            hdriver_support::stage::STAGE_PER_FILE_ANNOTATION,
+            hplugin::driver::input_facts::READ_ONLY_ANNOTATION,
+            hplugin::driver::input_facts::STAGE_PER_FILE_ANNOTATION,
         ] {
             assert_eq!(tool.annotations.get(key).map(String::as_str), Some("true"));
         }

@@ -1340,6 +1340,7 @@ fn test_steps_record_no_backtrace_in_errors() {
 const CHECK_JOBS: [&str; 10] = [
     "c_layer",
     "c_layer_miri",
+    "protocol_frozen",
     "lint",
     "test",
     "go_e2e_build",
@@ -1347,7 +1348,6 @@ const CHECK_JOBS: [&str; 10] = [
     "go_e2e_count",
     "bin_e2e_warm",
     "bin_e2e",
-    "abi",
 ];
 
 /// The step of the gate that finds what changed.
@@ -1378,7 +1378,11 @@ pub(super) fn filters(wf: &Value) -> BTreeMap<String, Vec<String>> {
 
 /// The jobs that pass at once when nothing they check changed, and the gate's
 /// filter that says so.
-const FILTERED_JOBS: [(&str, &str); 2] = [("c_layer", "c_layer"), ("c_layer_miri", "c_layer")];
+const FILTERED_JOBS: [(&str, &str); 3] = [
+    ("c_layer", "c_layer"),
+    ("c_layer_miri", "c_layer"),
+    ("protocol_frozen", "protocol"),
+];
 
 /// A required check that is skipped, or whose steps are, is green: a wrong name
 /// or condition here would turn a check off without a word.
@@ -1423,6 +1427,21 @@ fn a_filtered_job_skips_its_steps_only_when_the_gate_says_so() {
         }
         assert!(j.get("continue-on-error").is_none(), "{id}");
     }
+}
+
+/// `Protocol frozen` compares with master, which the script does by itself: a
+/// PR's own base would hide the layers of a stack below.
+#[test]
+fn protocol_frozen_runs_the_comparison_and_its_tests() {
+    let wf = parsed();
+    let all = steps(job(&wf, "protocol_frozen").expect("protocol_frozen"));
+    let runs = all.iter().map(|s| field(s, "run"));
+    let scripts: Vec<&str> = runs.filter(|run| run.starts_with("scripts/")).collect();
+    let expected = [
+        "scripts/protocol-frozen.sh",
+        "scripts/protocol-frozen.test.sh",
+    ];
+    assert_eq!(scripts, expected);
 }
 
 /// The step publishes to, or authenticates against, the artifacts repo.
@@ -1522,6 +1541,7 @@ fn only_release_promotes_to_mainline() {
         "bin_e2e",
         "c_layer",
         "c_layer_miri",
+        "protocol_frozen",
     ] {
         assert!(
             needs.iter().any(|n| n == required),
@@ -1823,34 +1843,43 @@ fn heph_govet_race_skipped_tests_run_in_the_parity_step() {
     );
 }
 
-/// A plugin manifest's `requires` and `entries` are read from the built
-/// library, by a heph that can load it on the runner that writes the
-/// manifests: the `manifests` job runs on linux/amd64, downloads that
-/// platform's heph, and hands it to `tools/pluginmanifest` as `-heph`, for
-/// every plugin in `CDYLIB_PLUGINS`.
+/// `manifests` writes a manifest for every plugin in `CDYLIB_PLUGINS`, from
+/// what the plugin's crate declares.
 #[test]
-fn plugin_manifests_are_probed_from_the_built_library() {
+fn a_manifest_is_written_for_every_plugin() {
     let wf = parsed();
     let manifests = job(&wf, "manifests").expect("a `manifests` job");
-    assert_eq!(
-        field(manifests, "runs-on"),
-        "ubuntu-latest",
-        "the probe loads the linux/amd64 library, so the job must run there"
-    );
-    let downloads_heph = steps(manifests).into_iter().any(|s| {
-        field(s, "uses").starts_with("actions/download-artifact")
-            && s.get("with")
-                .map(|w| field(w, "name") == "heph_linux_amd64")
-                .unwrap_or(false)
-    });
-    assert!(downloads_heph, "`manifests` downloads heph_linux_amd64");
-    let run = field(
-        step_running(manifests, "go run . -heph").expect("a step running pluginmanifest -heph"),
-        "run",
-    );
+    let step = step_running(manifests, "cd tools/pluginmanifest");
+    let run = field(step.expect("a step running pluginmanifest"), "run");
+    for part in [
+        "for p in $CDYLIB_PLUGINS; do",
+        "-crate \"../../crates/plugin-$p-cdylib\"",
+        "-name \"$p\"",
+    ] {
+        assert!(run.contains(part), "no `{part}` in:\n{run}");
+    }
+}
+
+/// Nothing at release compares a manifest with its library: a test of the
+/// plugin's crate does, so every released plugin has to have that test. One
+/// without would ship components that no heph sees, or that every heph refuses.
+#[test]
+fn every_plugin_crate_tests_what_it_declares() {
+    let wf = parsed();
+    let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("crates");
+    let without: Vec<&str> = cdylib_plugins(&wf)
+        .into_iter()
+        .filter(|p| {
+            let lib = crates.join(format!("plugin-{p}-cdylib/src/lib.rs"));
+            let lib = std::fs::read_to_string(lib).expect("read the plugin's lib.rs");
+            let mut lines = lib.lines().map(str::trim);
+            !lines.any(|line| line.starts_with("plugin_testkit::release_manifest::<"))
+        })
+        .collect();
     assert!(
-        run.contains("for p in $CDYLIB_PLUGINS; do") && run.contains("-name \"$p\""),
-        "a manifest is generated for every plugin in CDYLIB_PLUGINS:\n{run}"
+        without.is_empty(),
+        "no test of {without:?} calls `plugin_testkit::release_manifest`, so nothing holds its \
+         heph-plugin.json true"
     );
 }
 
@@ -1945,9 +1974,8 @@ fn a_run_uses_three_macos_jobs() {
     );
 }
 
-/// What `gen` writes is in no commit: `gen/proto`, without which cargo can't
-/// even read the workspace, and the plugin protocol's code. So a job that
-/// builds either runs `gen` itself or takes the tree of the job that did.
+/// What `gen` writes, the plugin protocol's code, is in no commit. So a job
+/// that builds either runs `gen` itself or takes the tree of the job that did.
 #[test]
 fn every_job_that_builds_has_what_gen_writes() {
     let takes_repo = |step: &Value| {
@@ -1985,7 +2013,7 @@ fn every_job_that_builds_has_what_gen_writes() {
         }
     }
     runs_gen.sort_unstable();
-    assert_eq!(runs_gen, ["c_layer_miri", "gen"]);
+    assert_eq!(runs_gen, ["c_layer_miri", "gen", "protocol_frozen"]);
     for id in ["build", "lint", "test", "bin_e2e"] {
         assert!(takes.iter().any(|t| t == id), "`{id}` was looked at");
     }
