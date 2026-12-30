@@ -28,6 +28,7 @@ hello=proto/protocol/hello.proto
 transcript=crates/plugin-test-fixture/tests/transcripts/r1/slice.json
 pins=crates/bin-e2e/fixtures/plugins.lock
 recorded=crates/plugin-test-fixture/tests/conformance/recorded
+old_sources=crates/plugin-runtime/tests/old_sources
 ran=0
 
 commit() { git add -A && git commit -q --allow-empty -m "${1:-a change}"; }
@@ -112,8 +113,11 @@ git init -q -b master
 echo heph >README && commit "no protocol yet"
 merge
 git checkout -q -b first
-mkdir -p "$(dirname $transcript)" "$(dirname $pins)" $recorded
+mkdir -p "$(dirname $transcript)" "$(dirname $pins)" $recorded $old_sources
 cp -R "$tmp/files/." .
+echo 'mod number_1;' >$old_sources/mod.rs
+echo 'fn build() {}' >$old_sources/number_1.rs
+echo '{"plain": {}}' >$old_sources/number_1.json
 printf '{"sent": 1}\n' | tee $transcript >$recorded/hooks.json
 printf 'r1 https://example.com/r1.tar sha256=00\n' >$pins
 commit "every number there is"
@@ -284,6 +288,25 @@ echo '{"sent": 2}' | tee $recorded/$next/hooks.json >$recorded/new.json && commi
 passes "a later number's recording, and one of a new scenario"
 echo '{"sent": 3}' >$recorded/$next/hooks.json && commit
 passes "a recording of a number that is not merged changes"
+
+for file in $old_sources/number_1.rs $old_sources/number_1.json; do
+  branch old_source
+  echo '// more' >>$file && commit
+  fails "$file, also at its end" "$file:2:" "an old plugin's source, or a def it gives, never changes"
+  echo '2 break nothing really' >>$abi/protocol/exceptions.txt && commit
+  fails "$file and a decision about another number" "$file:2:"
+  branch no_old_source
+  git rm -q $file && commit
+  fails "$file is gone" "$file:1 (on master)"
+done
+branch old_source_decided
+echo '// more' | tee -a $old_sources/number_1.rs >>$old_sources/number_1.json
+echo '1 break a def says more, decided by the owner' >>$abi/protocol/exceptions.txt && commit
+passes "an old source of a number whose break the owner decided"
+branch new_source
+echo "mod number_$next;" >>$old_sources/mod.rs
+echo 'fn build() {}' | tee $old_sources/number_$next.rs >$old_sources/number_$next.json && commit
+passes "a later number's source, and the test that reads it"
 
 branch marks
 swap $abi/protocol/marks.txt '# ' '# Another remark: ' && commit

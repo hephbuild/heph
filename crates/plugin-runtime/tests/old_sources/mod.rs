@@ -1,7 +1,8 @@
 //! Plugins as their authors wrote them at an older protocol number: each `number_N.rs` compiles
 //! against today's SDK, which this module shows by having it, and gives the defs that it gave then.
 //!
-//! `number_N.json` was recorded with the SDK of number N, by `HEPH_OLD_SOURCES_UPDATE=1`.
+//! `number_N.json` was recorded with the SDK of number N, by `HEPH_OLD_SOURCES_UPDATE=1`. Once
+//! number N is merged, `scripts/protocol-frozen.sh` holds both files.
 
 // Once the SDK deprecates a name that one of these uses, `#[expect(deprecated)]` goes here.
 mod number_1;

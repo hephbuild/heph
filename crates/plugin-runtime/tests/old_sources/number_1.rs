@@ -1,5 +1,6 @@
 //! What an author wrote when heph spoke protocol number 1, and has not touched since. It is never
-//! edited: if a change in heph means editing it, it is that change that is wrong.
+//! edited: if a change in heph means editing it, it is that change that is wrong. Once number 1 is
+//! merged, `scripts/protocol-frozen.sh` refuses an edit.
 
 use plugin_sdk::driver::targetdef::path::{CodegenMode, Content, Path};
 use plugin_sdk::driver::targetdef::{

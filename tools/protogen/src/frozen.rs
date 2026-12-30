@@ -3,8 +3,8 @@
 //! number from one to an open number, for whoever edits the schema edits the ledger too.
 //!
 //! Held, once the other tree has a ledger:
-//! - every merged number: its line in the ledger, its elements, its golden, its vectors and its
-//!   recordings;
+//! - every merged number: its line in the ledger, its elements, its golden, its vectors, its
+//!   recordings, and the source of an old plugin with the defs it gives;
 //! - the first handshake and the C layer, the format of digests, and the exceptions;
 //! - the limits and heph's own hello, in the direction that breaks no plugin;
 //! - the transcripts and the pinned plugins, which only grow.
@@ -31,6 +31,8 @@ const HELLO: &str = "proto/protocol/hello.proto";
 const DIGEST_FORMS: &str = "tools/protogen/tests/toy/toy.lines";
 const PINS: &str = "crates/bin-e2e/fixtures/plugins.lock";
 const RECORDED: &str = "crates/plugin-test-fixture/tests/conformance/recorded";
+/// Has `number_N.rs` and `number_N.json`, and the test that reads them, which is not held.
+const OLD_SOURCES: &str = "crates/plugin-runtime/tests/old_sources";
 
 const NEXT_NUMBER: &str = "leave it as it is, and give what you add a feature with `since` the next number; \
      what has to change is retired with `until` and replaced at the next number, with a converter";
@@ -361,12 +363,12 @@ impl Gate<'_> {
         let revs = Path::new(REVS);
         let on_master = files(&self.master.join(revs), revs)?;
         for file in on_master.iter().filter(|file| is_vectors(file)) {
-            if !number_of(file).is_some_and(|number| self.decided.contains_key(&number)) {
+            if !number_of(file, "r").is_some_and(|number| self.decided.contains_key(&number)) {
                 self.whole(file, what, NEXT_NUMBER)?;
             }
         }
         for file in files(&self.here.join(revs), revs)? {
-            let old = number_of(&file).is_some_and(|number| number <= merged);
+            let old = number_of(&file, "r").is_some_and(|number| number <= merged);
             if is_vectors(&file) && old && !on_master.contains(&file) {
                 let rule = "a merged number gets no converter later".to_owned();
                 self.add(file, 1, rule, NEXT_NUMBER);
@@ -512,6 +514,13 @@ impl Gate<'_> {
                 self.whole(&file, what, anew)?;
             }
         }
+        for file in files(&self.master.join(OLD_SOURCES), Path::new(OLD_SOURCES))? {
+            if number_of(&file, "number_").is_some_and(|n| !self.decided.contains_key(&n)) {
+                let what = "an old plugin's source, or a def it gives,";
+                let heph = "restore it; it is the change in heph or in the SDK that is wrong";
+                self.whole(&file, what, heph)?;
+            }
+        }
         Ok(())
     }
 
@@ -633,10 +642,10 @@ fn is_vectors(file: &Path) -> bool {
     file.extension().is_some_and(|ext| ext == "vectors")
 }
 
-/// The number in `rNNNN.vectors`.
-fn number_of(file: &Path) -> Option<u32> {
+/// The number behind `before` in a file's name, such as `r` in `rNNNN.vectors`.
+fn number_of(file: &Path, before: &str) -> Option<u32> {
     let stem = file.file_stem()?.to_str()?;
-    stem.strip_prefix('r')?.parse().ok()
+    stem.strip_prefix(before)?.parse().ok()
 }
 
 /// A comment, an empty line, or a field without annotations.

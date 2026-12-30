@@ -129,6 +129,7 @@ If you change the converter or its examples before the merge, repeat 5 and 6.
 | change or remove anything merged: a field's type, name or number, an op, a feature, its fallback, a digest | `protogen seal` and `check`; `scripts/protocol-frozen.sh` compares with `origin/master` |
 | revert a merged number | the same. Stop using what it added, or reshape it back with the next number |
 | change what a merged converter does | the test `protocol::converters_tests`; if its vectors are edited too, `protogen check` and `scripts/protocol-frozen.sh` |
+| edit the source of an old plugin, or the defs it gives: `number_N.rs` and `number_N.json` in `crates/plugin-runtime/tests/old_sources` | `scripts/protocol-frozen.sh`, once number N is merged. If the source no longer compiles or gives another def, the change in heph or in the SDK is wrong |
 | add a converter without vectors or without its two tests, or vectors without a converter | `protogen check` |
 | add without a feature, or two features with one number | `protogen check` |
 | change `hello.proto`, or anything in the C layer but the end of a table | `scripts/protocol-frozen.sh`, `tests/root/hello_gate.rs`, `tools/c-layer/run.sh` |
