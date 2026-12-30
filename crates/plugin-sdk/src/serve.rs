@@ -1015,7 +1015,13 @@ fn provider_state_schema(label: &SeamLabel, provider: &Arc<dyn Provider>) -> SVe
     // panic (this runs in the host's `extern "C"` call, where an unwind
     // aborts) answers `None`, as a provider with no schema.
     match seam_panic::catch(|| provider.state_schema()) {
-        Ok(Some(s)) => encode_svec(&convert::state_schema_to_pb(&s)),
+        Ok(Some(s)) => match convert::state_schema_to_pb(&s) {
+            Ok(pb) => encode_svec(&pb),
+            Err(err) => {
+                log_meta_panic(label, "state_schema", &format!("{err:#}"));
+                SVec::new()
+            }
+        },
         Ok(None) => SVec::new(),
         Err(msg) => {
             log_meta_panic(label, "state_schema", &msg);
@@ -1061,7 +1067,9 @@ pub fn make_plugin_functions(
     for def in defs {
         let meta = encode_svec(&pb::FunctionDef {
             name: Some(def.name.clone()),
-            signature: convert::fn_signature_to_pb(&def.signature).into(),
+            signature: convert::fn_signature_to_pb(&def.signature)
+                .with_context(|| format!("plugin {plugin:?} function {:?}", def.name))?
+                .into(),
             doc: Some(def.doc),
             ..Default::default()
         });
@@ -1401,7 +1409,11 @@ fn driver_schema(label: &SeamLabel, driver: &Arc<dyn ManagedDriver>) -> SVec<u8>
         log_meta_panic(label, "schema", &msg);
         hplugin::driver::DriverSchema::default()
     });
-    encode_svec(&convert::driver_schema_to_pb(&schema))
+    let pb = convert::driver_schema_to_pb(&schema).unwrap_or_else(|err| {
+        log_meta_panic(label, "schema", &format!("{err:#}"));
+        pb::Schema::default()
+    });
+    encode_svec(&pb)
 }
 
 /// A def a guest driver returned, encoded for the host — refused if it declares
@@ -5952,6 +5964,7 @@ mod tests {
         assert_eq!(
             pb::Schema::decode_from_slice(&bytes[..]).expect("decode"),
             convert::driver_schema_to_pb(&hplugin::driver::DriverSchema::default())
+                .expect("encode")
         );
     }
 

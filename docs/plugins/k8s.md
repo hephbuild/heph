@@ -25,7 +25,7 @@ It is not built into heph. `<version>` is a heph release, and the
 release publishes beside the manifest. A local build is named with `path:` to
 its manifest instead of `url:`.
 
-`heph tool plugins` lists it once it loads, with `heph.k8s.exec_credential`,
+`heph tool plugin list` lists it once it loads, with `heph.k8s.exec_credential`,
 and `heph inspect functions` prints the function's documentation. A GKE or EKS
 workspace that never calls `heph.k8s.*` needs the `gcp` or `aws` plugin
 instead, not this one (see [GKE and EKS use no function](#gke-and-eks-use-no-function)).
@@ -618,8 +618,8 @@ is for `kustomize build` with a newer kustomize than kubectl embeds.
 
 - `heph auth status` says which credentials apply here; `heph auth explain
   //auth:onprem` prints the chain: each source, why it was skipped, which won,
-  and what it yields against what `k8s.kubernetes` accepts. `heph tool
-  plugins` shows whether `k8s` (and `gcp`, `aws`, `gh`) loaded.
+  and what it yields against what `k8s.kubernetes` accepts.
+  `heph tool plugin list` shows whether `k8s` (and `gcp`, `aws`, `gh`) loaded.
 - The plugin is not configured, in a BUILD file calling the function:
 
   ```

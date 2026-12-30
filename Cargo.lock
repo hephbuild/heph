@@ -1907,6 +1907,7 @@ name = "engine"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "archive",
  "async-recursion",
  "async-stream",
  "async-trait",
@@ -1946,6 +1947,7 @@ dependencies = [
  "plugin-buildfile",
  "plugin-exec",
  "plugin-query",
+ "plugin-runtime",
  "plugin-stabby",
  "plugin-store",
  "proc",
@@ -1960,6 +1962,7 @@ dependencies = [
  "sandboxfuse",
  "semver",
  "serde",
+ "serde_ignored",
  "serde_json",
  "serde_path_to_error",
  "serde_yaml",
@@ -5249,6 +5252,7 @@ dependencies = [
  "plugin",
  "plugin-buildfile",
  "plugin-query",
+ "plugin-runtime",
  "proc",
  "rustc-hash",
  "serde",
@@ -5585,6 +5589,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "plugin-runtime"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "config",
+ "driver-support",
+ "execrunner",
+ "futures",
+ "model",
+ "plugin",
+ "plugin-store",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "walk",
+]
+
+[[package]]
 name = "plugin-sdk"
 version = "0.1.0"
 dependencies = [
@@ -5631,6 +5653,7 @@ dependencies = [
  "model",
  "plugin",
  "plugin-abi",
+ "plugin-runtime",
  "proc",
  "semver",
  "serde",
@@ -6738,6 +6761,16 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "serde_ignored"
+version = "0.1.14"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "115dffd5f3853e06e746965a20dcbae6ee747ae30b543d91b0e089668bb07798"
+dependencies = [
+ "serde",
+ "serde_core",
 ]
 
 [[package]]

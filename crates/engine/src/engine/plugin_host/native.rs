@@ -105,7 +105,7 @@ fn load_library(
     init: &PluginInit,
     library: &Path,
     options: crate::engine::config_yaml::Options,
-    assets: Option<Arc<dyn hplugin_stabby::host::HostAssets>>,
+    assets: Option<Arc<dyn hplugin_runtime::assets::HostAssets>>,
 ) -> anyhow::Result<(PluginParts, String)> {
     let hplugin_stabby::load_stable::LoadedComponents {
         provider,

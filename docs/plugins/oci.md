@@ -25,7 +25,7 @@ It is not built into heph. `<version>` is a heph release, and the
 release publishes beside the manifest. A local build is named with `path:` to
 its manifest instead of `url:`.
 
-`heph tool plugins` lists it once it loads, with `heph.oci.docker`, and
+`heph tool plugin list` lists it once it loads, with `heph.oci.docker`, and
 `heph inspect functions` prints the function's documentation.
 
 Without it, a consumer of a credential presenting through `oci.docker` is
@@ -494,9 +494,9 @@ hub = target(
 
 - `heph auth status` says which credentials apply here; `heph auth explain
   //auth:ghcr` prints the whole chain: each source, why it was skipped, which
-  won, and what it yields against what `oci.docker` accepts. `heph tool
-  plugins` shows whether `oci` (and `aws`, `gh` or `gcp`, for the sources that
-  use them) loaded.
+  won, and what it yields against what `oci.docker` accepts.
+  `heph tool plugin list` shows whether `oci` (and `aws`, `gh` or `gcp`, for
+  the sources that use them) loaded.
 - The plugin is not configured. A consumer of an `oci.docker` presentation is
   refused before anything is acquired:
 

@@ -102,6 +102,15 @@ pub trait LspEngine: Send + Sync {
     }
     /// Drop everything [`Self::file_targets`] cached.
     fn invalidate_all_packages(&self) {}
+    /// The files and directories (absolute) whose change changes what this
+    /// engine's plugins are: what they export was read when the engine was
+    /// built, so the server builds a new engine when one changes. The
+    /// buildfile LSP watches these beside the workspace's config file.
+    ///
+    /// The default is none: an engine whose plugins cannot change.
+    fn local_plugin_paths(&self) -> Vec<std::path::PathBuf> {
+        Vec::new()
+    }
 }
 
 /// One target [`LspEngine::list_targets_meta`] resolved.

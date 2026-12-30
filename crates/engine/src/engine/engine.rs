@@ -13,69 +13,14 @@ use crate::engine::{driver, provider};
 use anyhow::Context;
 use hlock::hlock::{FLock, FWriteGuard, Lock};
 use hmodel::htpkg::{PkgBuf, join_rel_checked_pkg};
-use hplugin::function::{FunctionRegistry, FunctionSlot, PluginFnDef};
+use hplugin::function::{FunctionRegistry, FunctionSlot};
 use hsandboxfuse as sandboxfuse;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tracing::{error, warn};
 
-/// Context the engine injects when constructing any plugin (provider, driver, or
-/// managed driver — whether registered directly or through a factory): the
-/// workspace root plus the filesystem-skip config every tree walk must honor.
-/// `fs.skip` entries are split by the engine into literal directories ([`skip_dirs`])
-/// and glob patterns ([`skip_globs`]).
-///
-/// [`skip_dirs`]: PluginInit::skip_dirs
-/// [`skip_globs`]: PluginInit::skip_globs
-pub struct PluginInit {
-    /// The plugin's name: its registration key (a builtin) or its manifest's
-    /// `name` (a cdylib). Its `heph.<name>` namespace and the prefix of every
-    /// component's name — handed over for a plugin that wants it in messages.
-    pub name: String,
-    pub root: PathBuf,
-    /// The resolved heph home — the in-process counterpart of the cdylib
-    /// `CreateConfig.home`.
-    pub home: crate::engine::HomeDir,
-    /// Absolute directories to prune by exact path: the heph home plus the
-    /// literal (non-glob) `fs.skip` entries, resolved relative to the repo root.
-    pub skip_dirs: Vec<PathBuf>,
-    /// Workspace-relative `fs.skip` glob patterns (e.g. `**/node_modules/**`),
-    /// matched against entry paths.
-    pub skip_globs: Vec<String>,
-    /// Shared cross-run filesystem-walk cache for tree-walking plugins.
-    pub walker: Arc<hwalk::CachedWalker>,
-    /// This checkout's codegen file index, the engine's one strong `Arc`.
-    /// Built before any plugin (nothing opened, no disk access); the engine
-    /// opens its db, if one exists, in the opening step at the start of the
-    /// first request that can reach a reader, before any provider evaluates a
-    /// source file and before any target runs, so a lookup finds it open. A lookup that somehow ran first
-    /// would open it itself (`CodegenIndex::snapshot` opens a db that
-    /// appeared), so the order is a cost, never a correctness, matter.
-    pub codegen_index: Arc<hwalk::codegen_index::CodegenIndex>,
-    /// The engine's runtime — what an in-process plugin's memoizers spawn
-    /// their computations on. Handed to the plugin, never discovered by it
-    /// (a cdylib plugin uses its own runtime instead; this field serves the
-    /// in-process construction path).
-    pub runtime: tokio::runtime::Handle,
-    /// This engine's function registry, for a plugin whose functions call
-    /// another plugin's (`heph.<plugin>.<fn>` by `(plugin, fn)`). Unsealed while
-    /// plugins register — reading it then is an error — and sealed before any
-    /// provider evaluates a source file. Per engine: never share it across
-    /// engines.
-    pub functions: Arc<FunctionSlot>,
-    /// Every registered driver's schema, sealed with [`Self::functions`]: an
-    /// error to read before. A provider may expose it to its source files;
-    /// the buildfile plugin, for example, builds `heph.types.<driver>.Kwargs`
-    /// from it.
-    ///
-    /// **A plugin must never fold it into a def hash**, nor into anything an
-    /// ordinary target's def is built from: every def would then move when any
-    /// plugin adds, drops or retypes a driver field. Only a target whose output
-    /// is a verdict over the schemas (the buildfile lint check) may key on a
-    /// digest of what it reads from them.
-    pub drivers: Arc<hplugin::driver::DriverSchemaSlot>,
-}
+pub use hplugin_runtime::parts::{PluginDriver, PluginInit, PluginParts};
 
 /// True if `entry` contains wax glob metacharacters — used to split `fs.skip`
 /// into literal directories vs glob patterns.
@@ -114,101 +59,13 @@ fn skip_globs(cfg: &Config) -> Vec<String> {
         .collect()
 }
 
-/// One driver a plugin ships: a plain [`SDKDriver`], or a [`SDKManagedDriver`]
-/// the engine wraps in its sandbox bridge.
-pub enum PluginDriver {
-    Plain(Box<dyn SDKDriver>),
-    Managed(Box<dyn SDKManagedDriver>),
-}
-
-/// Everything one plugin contributes. It carries no name: the engine supplies
-/// it from the registration key (a builtin) or the manifest (a cdylib), and
-/// names each component after it — `<plugin>` for a component that reports no
-/// local name (or one equal to the plugin's), `<plugin>.<local>` otherwise.
-#[derive(Default)]
-pub struct PluginParts {
-    pub provider: Option<Box<dyn SDKProvider>>,
-    pub drivers: Vec<PluginDriver>,
-    /// The functions providers expose to the source files they evaluate,
-    /// `heph.<plugin>.<fn>` (e.g. in the buildfile provider's BUILD file). A
-    /// plugin may have
-    /// functions and no provider at all.
-    pub functions: Vec<PluginFnDef>,
-    pub hooks: Vec<Arc<dyn SDKHook>>,
-    pub runners: Vec<Arc<dyn hexecrunner::registry::ExecRunner>>,
-    /// Credential presenters, each reachable as `<plugin>.<local>`.
-    pub presenters: Vec<Arc<dyn hplugin::credential::CredentialPresenter>>,
-    /// What the plugin declares about credentials as a whole (CI detectors,
-    /// identity-token providers), presenters or not.
-    pub credential_decl: hplugin::credential::PluginCredentialDecl,
-    /// Credential source kinds, each reachable as `<plugin>.<local>`.
-    pub sources: Vec<Arc<dyn hplugin::credential::source::CredentialSource>>,
-    /// Remote cache backends, each serving the URI schemes it declares.
-    pub cache_backends: Vec<Arc<dyn hplugin::cache_backend::CacheBackendFactory>>,
-    /// Hosts that run manifest plugins' entries, each reachable as
-    /// `<plugin>.<local>`. Only a builtin may return them: a plugin loaded
-    /// from a manifest that does is refused.
-    pub hosts: Vec<crate::engine::plugin_host::HostDef>,
-}
-
-impl PluginParts {
-    pub fn with_cache_backends(
-        mut self,
-        cache_backends: Vec<Arc<dyn hplugin::cache_backend::CacheBackendFactory>>,
-    ) -> Self {
-        self.cache_backends.extend(cache_backends);
-        self
-    }
-
-    pub fn with_sources(
-        mut self,
-        sources: Vec<Arc<dyn hplugin::credential::source::CredentialSource>>,
-    ) -> Self {
-        self.sources.extend(sources);
-        self
-    }
-
-    pub fn with_presenters(
-        mut self,
-        presenters: Vec<Arc<dyn hplugin::credential::CredentialPresenter>>,
-    ) -> Self {
-        self.presenters.extend(presenters);
-        self
-    }
-
-    pub fn with_credential_decl(mut self, decl: hplugin::credential::PluginCredentialDecl) -> Self {
-        self.credential_decl = decl;
-        self
-    }
-
-    pub fn with_functions(mut self, functions: Vec<PluginFnDef>) -> Self {
-        self.functions.extend(functions);
-        self
-    }
-
-    pub fn with_provider(mut self, provider: Box<dyn SDKProvider>) -> Self {
-        self.provider = Some(provider);
-        self
-    }
-
-    pub fn with_driver(mut self, driver: Box<dyn SDKDriver>) -> Self {
-        self.drivers.push(PluginDriver::Plain(driver));
-        self
-    }
-
-    pub fn with_managed_driver(mut self, driver: Box<dyn SDKManagedDriver>) -> Self {
-        self.drivers.push(PluginDriver::Managed(driver));
-        self
-    }
-}
-
 /// A YAML-selected builtin: built from the [`PluginInit`] context and the
 /// plugin's `options:` when a `plugins: - { builtin: <name> }` entry names it.
 pub type PluginFactory =
     Box<dyn FnOnce(&PluginInit, &Options) -> anyhow::Result<PluginParts> + Send + Sync>;
 
 /// One registered plugin and the full name of each component it contributed —
-/// what `heph tool plugins` lists.
+/// what `heph tool plugin list` lists.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct PluginInfo {
     pub name: String,
@@ -227,7 +84,6 @@ pub struct PluginInfo {
     /// The full name of each credential source it contributed.
     pub sources: Vec<String>,
     /// The hosts it registered, as manifests name them: `<plugin>.<local>`.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub hosts: Vec<String>,
 }
 
@@ -1502,6 +1358,16 @@ impl Engine {
         self.remote_caches.kind_labels()
     }
 
+    /// The files and directories behind this engine's manifest plugins
+    /// that can change under it: each `path:` manifest and each `local`
+    /// asset it names (every platform's variant), absolute as the load
+    /// resolved them. A `url:` manifest is immutable and contributes
+    /// nothing. An editor integration rebuilds its engine when one changes,
+    /// since what the plugins export was read before the registry sealed.
+    pub fn local_plugin_paths(&self) -> Vec<std::path::PathBuf> {
+        self.plugin_files.local_paths()
+    }
+
     /// Seal the function registry: from here on every plugin's slot resolves
     /// it, and registering another plugin is an error. Idempotent and cheap —
     /// called at the top of every provider dispatch, by which point
@@ -1940,7 +1806,7 @@ impl Engine {
     }
 
     /// Every registered plugin with the full names of its components, sorted
-    /// by plugin name. Surfaced via `heph tool plugins`.
+    /// by plugin name. Surfaced via `heph tool plugin list`.
     pub fn plugins(&self) -> Vec<&PluginInfo> {
         let mut plugins: Vec<&PluginInfo> = self.plugins.values().collect();
         plugins.sort_by(|a, b| a.name.cmp(&b.name));
@@ -2691,9 +2557,9 @@ mod tests {
             }
         }
 
-        fn function(name: &str) -> PluginFnDef {
+        fn function(name: &str) -> hplugin::function::PluginFnDef {
             use hcore::htvalue::signature::{FnSignature, ParamType};
-            PluginFnDef {
+            hplugin::function::PluginFnDef {
                 name: name.to_string(),
                 signature: FnSignature {
                     positional: vec![],
@@ -2757,7 +2623,7 @@ mod tests {
             assert_eq!(info.functions, vec!["heph.bundle.from_opts"]);
         }
 
-        /// `heph tool plugins` lists each cache backend under its full name
+        /// `heph tool plugin list` lists each cache backend under its full name
         /// with the schemes it declared, and each presenter and source.
         #[tokio::test]
         async fn plugin_info_lists_backends_presenters_and_sources() {

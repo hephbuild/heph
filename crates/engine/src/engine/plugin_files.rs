@@ -271,8 +271,49 @@ impl PluginFiles {
         let _first = self.store.set(store);
     }
 
-    fn get(&self, name: &str) -> Option<Arc<LoadedPlugin>> {
+    pub(crate) fn get(&self, name: &str) -> Option<Arc<LoadedPlugin>> {
         self.plugins.read().ok()?.get(name).cloned()
+    }
+
+    /// Every file or directory a change to which changes what a loaded
+    /// manifest plugin is: each `path:` manifest's file and each of its
+    /// `local` variants (every platform's), resolved. A `url:` manifest is
+    /// immutable and names nothing. Sorted, deduped.
+    pub(crate) fn local_paths(&self) -> Vec<std::path::PathBuf> {
+        use crate::engine::plugin_manifest::VariantSource;
+        let Ok(plugins) = self.plugins.read() else {
+            return Vec::new();
+        };
+        let mut out: Vec<_> = plugins
+            .values()
+            .filter_map(|loaded| match &loaded.base {
+                ManifestBase::Path(manifest) => Some((loaded, manifest)),
+                ManifestBase::Url(_) => None,
+            })
+            .flat_map(|(loaded, manifest)| {
+                let locals = loaded
+                    .manifest
+                    .assets
+                    .values()
+                    .flat_map(|asset| asset.variants())
+                    .filter_map(|variant| match &variant.source {
+                        VariantSource::Local { path } => Some(
+                            crate::engine::plugin_manifest::url::resolve_local(path, manifest),
+                        ),
+                        VariantSource::Url { .. } => None,
+                    });
+                std::iter::once(manifest.clone()).chain(locals)
+            })
+            .collect();
+        out.sort();
+        out.dedup();
+        out
+    }
+
+    /// The plugin store the load used; `None` before any manifest plugin
+    /// was loaded.
+    pub(crate) fn store(&self) -> Option<&Store> {
+        self.store.get()
     }
 
     #[cfg(any(test, feature = "test-support"))]

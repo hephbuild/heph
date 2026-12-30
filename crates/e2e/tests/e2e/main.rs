@@ -109,6 +109,7 @@ mod option_values;
 mod origin_id_keys;
 mod output_links;
 mod plugin_buildfile;
+mod plugin_cli;
 mod plugin_files;
 mod plugin_fn_declarations;
 mod plugin_functions;
@@ -131,6 +132,7 @@ mod scratch;
 mod source_location;
 #[cfg(target_os = "macos")]
 mod spawn_without_fork;
+mod starlark_plugins;
 mod suggestions;
 mod tool_env;
 mod validate;

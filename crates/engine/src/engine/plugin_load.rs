@@ -30,12 +30,16 @@ use super::plugin_host::PendingPlugin;
 use super::plugin_manifest::{ManifestBase, ManifestOrigin, Platform};
 
 mod assets;
+mod failure;
 pub mod manifest;
+pub mod pack;
+pub mod remote;
 #[cfg(test)]
 mod tests;
 
 pub(crate) use assets::stored_variant;
 use assets::{StoreFetch, read_url_manifest, url_manifest_variant, user_store_root};
+pub(crate) use failure::{EntryFailed, EntrySource};
 
 /// What loading manifest plugins needs beyond the engine: the plugin store,
 /// the platform whose variants are selected, and where download progress is
@@ -149,12 +153,15 @@ impl Engine {
     /// in-process factory (registered before this call); `path:`/`url:` entries
     /// load a manifest plugin through the user's plugin store.
     pub fn register_plugins(&mut self, plugins: &[config_yaml::PluginSpec]) -> anyhow::Result<()> {
-        let manifests = self.apply_builtins(plugins)?;
-        if manifests.is_empty() {
-            return Ok(());
-        }
-        let load = PluginLoad::user()?;
-        self.load_manifest_specs(&manifests, &load)
+        let root = self.cfg.root.clone();
+        let loaded = self.apply_builtins(plugins).and_then(|manifests| {
+            if manifests.is_empty() {
+                return Ok(());
+            }
+            let load = PluginLoad::user()?;
+            self.load_manifest_specs(&manifests, &load)
+        });
+        loaded.map_err(|e| failure::of_entries(e, plugins, &root))
     }
 
     /// [`Self::register_plugins`] with the store, platform and progress line
@@ -164,8 +171,11 @@ impl Engine {
         plugins: &[config_yaml::PluginSpec],
         load: &PluginLoad,
     ) -> anyhow::Result<()> {
-        let manifests = self.apply_builtins(plugins)?;
-        self.load_manifest_specs(&manifests, load)
+        let root = self.cfg.root.clone();
+        let loaded = self
+            .apply_builtins(plugins)
+            .and_then(|manifests| self.load_manifest_specs(&manifests, load));
+        loaded.map_err(|e| failure::of_entries(e, plugins, &root))
     }
 
     /// Applies the `builtin:` entries in order, so a builtin host serves a
@@ -179,7 +189,8 @@ impl Engine {
             match &spec.identifier {
                 config_yaml::PluginIdentifier::Builtin(name) => self
                     .apply_builtin(name, &spec.options)
-                    .with_context(|| format!("apply builtin plugin `{name}`"))?,
+                    .with_context(|| format!("apply builtin plugin `{name}`"))
+                    .map_err(|e| EntryFailed(EntrySource::Builtin(name.clone())).mark(e))?,
                 _ => manifests.push(spec),
             }
         }
@@ -202,7 +213,10 @@ impl Engine {
         // first entry's, whichever worker finished first.
         let read: Vec<anyhow::Result<PendingPlugin>> = specs
             .par_iter()
-            .map(|spec| read_manifest(spec, &root, load))
+            .map(|spec| {
+                read_manifest(spec, &root, load)
+                    .map_err(|e| EntryFailed(EntrySource::of(&spec.identifier, &root)).mark(e))
+            })
             .collect();
         let pending = read.into_iter().collect::<anyhow::Result<Vec<_>>>()?;
         let fetch = StoreFetch {

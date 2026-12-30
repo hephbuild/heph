@@ -284,6 +284,7 @@ let
     "plugin-abi"
     "plugin-sdk"
     "plugin-stabby"
+    "plugin-runtime"
     "plugin-go-cdylib"
     "builtins"
     "plugin-buildfile"

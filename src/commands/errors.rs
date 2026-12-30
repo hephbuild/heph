@@ -1222,6 +1222,38 @@ mod tests {
     use std::path::Path;
     use std::sync::Arc;
 
+    /// What a load marks its error with for an editor is not printed: one
+    /// plugin's error and several read as they do unmarked.
+    #[test]
+    fn the_marks_of_a_failed_load_are_not_printed() {
+        use hplugin::load_error::{PluginFileError, PluginsNotLoaded};
+        let fails = || anyhow::anyhow!("no such option").context("starting the plugin \"b\"");
+        let marked = || {
+            let at = PluginFileError {
+                plugin: "b".to_owned(),
+                file: "/x/b.star".into(),
+                begin: (0, 0),
+                end: (0, 1),
+                message: "no such option".to_owned(),
+            };
+            at.mark(fails()).context("reading")
+        };
+        let load = |e| PluginsNotLoaded::default().mark(e);
+        let several = |of: Vec<anyhow::Error>| crate::engine::error::MultiError(of).into();
+        for (marked, plain) in [
+            (load(marked()), fails().context("reading")),
+            (
+                load(several(vec![marked(), marked()])),
+                several(vec![fails().context("reading"), fails().context("reading")]),
+            ),
+        ] {
+            assert_eq!(
+                render_anyhow_to_string(&marked, false),
+                render_anyhow_to_string(&plain, false)
+            );
+        }
+    }
+
     /// [`render_anyhow_in`] before any workspace is known.
     fn render_anyhow_to_string(e: &anyhow::Error, color: bool) -> Option<String> {
         render_anyhow_in(e, color, &WorkspaceRel::default())

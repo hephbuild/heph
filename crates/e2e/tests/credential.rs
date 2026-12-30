@@ -1483,7 +1483,7 @@ async fn a_github_actions_oidc_without_the_gh_plugin_is_refused_naming_it() -> a
          workspace configures no plugin `gh` with identity-token providers",
         "`plugins:` in `.hephconfig`",
         "The providers are auth.generic;",
-        "`heph tool plugins`",
+        "`heph tool plugin list`",
     ] {
         assert!(msg.contains(want), "{want:?} missing from: {msg}");
     }
@@ -1597,7 +1597,7 @@ async fn ci_gh_actions_without_the_gh_plugin_is_refused_at_parse() -> anyhow::Re
     let msg = format!("{err:#}");
     for want in [
         "no registered CI detector `gh.actions` (registered: none)",
-        "`heph tool plugins`",
+        "`heph tool plugin list`",
     ] {
         assert!(msg.contains(want), "{want:?} missing from: {msg}");
     }

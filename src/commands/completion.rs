@@ -224,7 +224,7 @@ pub(crate) mod tests {
     use std::fs;
     use std::sync::Arc;
 
-    /// Build an engine with the `buildfile` provider rooted at `root`.
+    /// Build an engine with the `buildfile` plugin rooted at `root`.
     fn engine_at(root: std::path::PathBuf) -> Arc<Engine> {
         engine_with(root, &[])
     }
@@ -241,18 +241,7 @@ pub(crate) mod tests {
         .expect("engine");
 
         e.register_plugin_factory("buildfile", |init, opts| {
-            Ok(
-                crate::engine::PluginParts::default().with_provider(Box::new(
-                    pluginbuildfile::Provider::from_options(
-                        init.root.to_path_buf(),
-                        &init.skip_dirs,
-                        &init.skip_globs,
-                        opts,
-                        init.runtime.clone(),
-                    )?
-                    .with_functions(std::sync::Arc::clone(&init.functions)),
-                )),
-            )
+            pluginbuildfile::plugin_parts(init, opts, pluginbuildfile::ShadowedChecks::default())
         })
         .expect("register buildfile");
         crate::commands::bootstrap::test_host::register(&mut e).expect("register testhost");
@@ -331,6 +320,9 @@ pub(crate) mod tests {
             vec![
                 "//foo:bar".to_string(),
                 "//foo:baz".to_string(),
+                "//foo:build-format".to_string(),
+                "//foo:build-format-check".to_string(),
+                "//foo:build-lint-check".to_string(),
                 "//foo:qux".to_string(),
             ]
         );
@@ -359,7 +351,16 @@ pub(crate) mod tests {
             .await
             .expect("candidates");
 
-        assert_eq!(got, vec![":bar".to_string(), ":baz".to_string()]);
+        assert_eq!(
+            got,
+            vec![
+                ":bar".to_string(),
+                ":baz".to_string(),
+                ":build-format".to_string(),
+                ":build-format-check".to_string(),
+                ":build-lint-check".to_string(),
+            ]
+        );
     }
 
     /// root + foo (bar/baz/qux) + foo/sub (subtgt) + bar (bartgt).
@@ -417,7 +418,15 @@ pub(crate) mod tests {
             .await
             .expect("candidates");
 
-        assert_eq!(got, vec!["./sub:subtgt".to_string()]);
+        assert_eq!(
+            got,
+            vec![
+                "./sub:build-format".to_string(),
+                "./sub:build-format-check".to_string(),
+                "./sub:build-lint-check".to_string(),
+                "./sub:subtgt".to_string(),
+            ]
+        );
     }
 
     /// A provider that lists `//foo:test` and `//foo:broken` but cannot

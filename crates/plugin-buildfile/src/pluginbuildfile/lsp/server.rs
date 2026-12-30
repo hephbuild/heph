@@ -16,10 +16,14 @@ use super::handlers::{self, Ctx, Merge, Registry};
 use super::index::SharedState;
 use super::lens::{self, Lenses};
 use super::lex::{self, Tokens};
+use super::plugin_errors::{self, FileError};
 use super::position::{self, Encoding};
 use super::sessions::{LspSessions, PollCommand, Poller, SessionTimer, WorkspaceRoot};
 use super::site::{self, AstState, Resolution, Site};
+use super::stand_in::StandIn;
 use super::symbols;
+use crossbeam_channel::{Receiver, RecvTimeoutError};
+use hplugin::load_error::PluginsNotLoaded;
 use hplugin::lsp::{FileTargetsError, FileTargetsQuery, LspEngine};
 use hplugin::provider::TargetMeta;
 use lsp_server::{Connection, ErrorCode, Message, Notification, Request, RequestId, Response};
@@ -36,10 +40,9 @@ use serde_json::Value;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 use vendored_starlark_lsp::server::{Backend, LspServerSettings, LspUri};
-use vendored_starlark_lsp::uri::uri_to_file_path;
+use vendored_starlark_lsp::uri::{file_path_to_uri, uri_to_file_path};
 
 /// The completion trigger characters heph declares (D7): `.` for namespace
 /// members, quotes for string values, `/` and `:` for addresses.
@@ -70,11 +73,84 @@ pub struct RunOptions {
     /// How long a `textDocument/codeLens` waits for its rows before
     /// answering with the cached ones and refreshing later.
     pub lens_wait: Duration,
+    /// Builds a new engine when one of the engine's local plugin files
+    /// ([`LspEngine::local_plugin_paths`]) or the root's config file
+    /// changes; `None`: the engine the server started with serves until it
+    /// exits.
+    pub rebuild: Option<EngineFactory>,
+    /// How long the client must be quiet before a stale engine is replaced
+    /// with no request asking for it: a plugin's errors show on a save.
+    pub rebuild_quiet: Duration,
+    /// Why the engine the server starts with is a stand-in, when its own did
+    /// not build ([`run`]).
+    pub not_built: Option<Arc<anyhow::Error>>,
+}
+
+/// Builds the server's engine: `heph tool build-lsp`'s first, and each one
+/// that replaces it after a local plugin or the config file changed. Called
+/// on the loop's thread, which has the runtime entered.
+#[derive(Clone)]
+pub struct EngineFactory {
+    root: std::path::PathBuf,
+    build: Arc<dyn Fn() -> anyhow::Result<Arc<dyn LspEngine>> + Send + Sync>,
+}
+
+impl EngineFactory {
+    /// `build` makes an engine of the workspace at `root`.
+    pub fn new(
+        root: std::path::PathBuf,
+        build: impl Fn() -> anyhow::Result<Arc<dyn LspEngine>> + Send + Sync + 'static,
+    ) -> EngineFactory {
+        EngineFactory {
+            root,
+            build: Arc::new(build),
+        }
+    }
+
+    /// A new engine.
+    pub fn build(&self) -> anyhow::Result<Arc<dyn LspEngine>> {
+        (self.build)()
+    }
+}
+
+/// [`run_with`] on an engine `engines` builds. One that does not build (a
+/// broken plugin or config file) does not end the server: a stand-in serves
+/// the syntax alone until a change lets a build succeed.
+pub fn run(
+    connection: Connection,
+    engines: EngineFactory,
+    options: RunOptions,
+) -> anyhow::Result<()> {
+    let (engine, not_built) = match engines.build() {
+        Ok(engine) => (engine, None),
+        Err(e) => {
+            let error = format!("{e:#}");
+            tracing::error!(%error, "lsp: the engine did not build; checking the syntax only");
+            let root = engines.root.clone();
+            let engine: Arc<dyn LspEngine> = Arc::new(StandIn { root });
+            (engine, Some(Arc::new(e)))
+        }
+    };
+    let options = RunOptions {
+        rebuild: Some(engines),
+        not_built,
+        ..options
+    };
+    run_with(connection, engine, options)
+}
+
+impl std::fmt::Debug for EngineFactory {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("EngineFactory")
+    }
 }
 
 impl Default for RunOptions {
     fn default() -> RunOptions {
         RunOptions {
+            rebuild: None,
+            rebuild_quiet: Duration::from_millis(200),
+            not_built: None,
             registry_wait: Duration::from_secs(5),
             listing_ttl: super::listing::LISTING_TTL,
             sessions: None,
@@ -160,6 +236,70 @@ struct Server<'a> {
     /// Register a `**/*` file watcher at `initialized`: the client opted
     /// into lenses and registers watchers dynamically.
     watch_files: bool,
+    /// Builds the engine that replaces this one; `None`: never replaced.
+    rebuild: Option<EngineFactory>,
+    /// What a replacement context's listings live for.
+    listing_ttl: Duration,
+    /// The engine's local plugin files: a change under one marks it stale.
+    plugin_paths: PluginPaths,
+    /// A local plugin or the config file changed since the engine was
+    /// built: the next request builds a new one first, or the loop does once
+    /// the client is quiet. A burst of saves is one rebuild.
+    stale: bool,
+    rebuild_quiet: Duration,
+    /// Why the engine is a stand-in, until the client is told.
+    not_built: Option<Arc<anyhow::Error>>,
+    /// The latest build failed: its errors are the ones shown.
+    build_failed: bool,
+    /// What is shown of the plugins' errors, by file (canonical).
+    plugin_errors: HashMap<std::path::PathBuf, FileErrors>,
+}
+
+/// A plugin's errors in one file.
+struct FileErrors {
+    /// The file as it was when they were found: an open document shows them
+    /// while it holds this text, so none is ever at a line that has moved.
+    text: String,
+    errors: Vec<FileError>,
+}
+
+/// [`LspEngine::local_plugin_paths`], each as given and canonical (an editor
+/// may spell a path either way, `/var` against `/private/var` on macOS).
+/// Read once per engine: the engine's plugins do not change under it.
+#[derive(Default)]
+struct PluginPaths(Vec<(std::path::PathBuf, Option<std::path::PathBuf>)>);
+
+impl PluginPaths {
+    fn of(engine: &dyn LspEngine) -> PluginPaths {
+        let mut paths = PluginPaths::default();
+        paths.add(engine.local_plugin_paths());
+        paths
+    }
+
+    fn add(&mut self, paths: impl IntoIterator<Item = std::path::PathBuf>) {
+        for p in paths {
+            if !self.0.iter().any(|(given, _)| *given == p) {
+                let canonical = p.canonicalize().ok().filter(|c| *c != p);
+                self.0.push((p, canonical));
+            }
+        }
+    }
+
+    /// The files of the plugins that failed to load too: the engine that
+    /// serves may know none of them (a plugin just added to the config).
+    fn add_failed(&mut self, e: &anyhow::Error) {
+        if let Some(failed) = PluginsNotLoaded::of(e) {
+            self.add(failed.local_paths.iter().cloned());
+        }
+    }
+
+    /// `p` is one of the paths or under one (component-wise: `plugins/a`
+    /// holds `plugins/a/x`, not `plugins/ab`).
+    fn covers(&self, p: &std::path::Path) -> bool {
+        self.0.iter().any(|(given, canonical)| {
+            p.starts_with(given) || canonical.as_ref().is_some_and(|c| p.starts_with(c))
+        })
+    }
 }
 
 /// The engine's root, as given and canonical (an editor may spell a path
@@ -277,7 +417,7 @@ pub fn run_with(
     options: RunOptions,
 ) -> anyhow::Result<()> {
     // The registry is read once per server start, off the loop's thread.
-    let (tx, rx) = std::sync::mpsc::channel();
+    let (tx, rx) = crossbeam_channel::bounded(1);
     let snapshot_engine = Arc::clone(&engine);
     std::thread::spawn(move || {
         // The receiver may be gone if the client already left.
@@ -385,6 +525,15 @@ pub fn run_with(
     if let RegistryState::Ready(r) = &registry {
         ctx.set_drivers(r.driver_source.clone());
     }
+    // Watched only by a server that can act on a change.
+    let mut plugin_paths = if options.rebuild.is_some() {
+        PluginPaths::of(&*engine)
+    } else {
+        PluginPaths::default()
+    };
+    if let Some(e) = &options.not_built {
+        plugin_paths.add_failed(e);
+    }
     let (lenses, lens_landed) = if run_command {
         let (landed_tx, landed_rx) = crossbeam_channel::unbounded();
         let lenses = Lenses::new(
@@ -446,6 +595,14 @@ pub fn run_with(
         lens_landed,
         lens_refresh,
         watch_files,
+        rebuild: options.rebuild,
+        listing_ttl: options.listing_ttl,
+        plugin_paths,
+        stale: false,
+        rebuild_quiet: options.rebuild_quiet,
+        build_failed: options.not_built.is_some(),
+        not_built: options.not_built,
+        plugin_errors: HashMap::new(),
     };
     // Progress is the poller's only output: a client that cannot show it
     // costs no read at all.
@@ -527,6 +684,11 @@ fn capabilities(encoding: Encoding, lenses: bool) -> ServerCapabilities {
         )),
         document_formatting_provider: Some(OneOf::Left(true)),
         document_symbol_provider: Some(OneOf::Left(true)),
+        signature_help_provider: Some(lsp_types::SignatureHelpOptions {
+            trigger_characters: Some(vec!["(".to_string(), ",".to_string()]),
+            retrigger_characters: Some(vec![",".to_string()]),
+            work_done_progress_options: lsp_types::WorkDoneProgressOptions::default(),
+        }),
         code_lens_provider: lenses.then_some(lsp_types::CodeLensOptions {
             resolve_provider: Some(false),
         }),
@@ -608,7 +770,27 @@ impl Server<'_> {
             // Lenses a request was answered without landing wake it too.
             let no_lenses = crossbeam_channel::never();
             let landed = self.lens_landed.as_ref().unwrap_or(&no_lenses);
+            // So does a stale engine, once no message came for a while.
+            let quiet = if self.stale && !self.shutting_down {
+                crossbeam_channel::after(self.rebuild_quiet)
+            } else {
+                crossbeam_channel::never()
+            };
+            // And a registry snapshot `initialize` did not wait for: it may
+            // have errors to show.
+            let snapshot = match &self.registry {
+                RegistryState::Loading(rx) => rx.clone(),
+                _ => crossbeam_channel::never(),
+            };
             let msg = crossbeam_channel::select! {
+                recv(snapshot) -> registry => {
+                    self.registry_landed(registry.ok());
+                    continue;
+                },
+                recv(quiet) -> _ => {
+                    self.rebuild_engine();
+                    continue;
+                },
                 recv(landed) -> signal => {
                     match signal {
                         Ok(()) => {
@@ -675,6 +857,9 @@ impl Server<'_> {
                 format!("`{}` after `shutdown`", req.method),
             ));
         }
+        if self.stale {
+            self.rebuild_engine();
+        }
         if req.method == "heph/fileTargets" {
             return self.file_targets(req);
         }
@@ -712,6 +897,7 @@ impl Server<'_> {
             "heph/sessions" => self.list_sessions(&req),
             "textDocument/completion" => parse(&req).map(|p| self.completion(p)),
             "textDocument/hover" => parse(&req).map(|p| self.hover(p)),
+            "textDocument/signatureHelp" => parse(&req).map(|p| self.signature_help(p)),
             "textDocument/definition" => parse(&req).map(|p| self.definition(p)),
             "textDocument/formatting" => Ok(self.formatting(&req.params)),
             "textDocument/documentSymbol" => parse(&req).map(|p| self.document_symbol(p)),
@@ -758,6 +944,7 @@ impl Server<'_> {
                     serde_json::from_value::<lsp_types::DidSaveTextDocumentParams>(n.params)
                     && let Some(LspUri::File(path)) = uri_key(&p.text_document.uri)
                 {
+                    self.note_engine_change(&path);
                     let pkg = handlers::pkg_of(&self.shared.root, &path);
                     self.backend.context.listing().saved(&pkg);
                     // A source file's content changes no listing: its lenses
@@ -780,6 +967,7 @@ impl Server<'_> {
                 if self.watch_files {
                     self.register_watcher();
                 }
+                self.show_first_errors();
             }
             "textDocument/didClose" => {
                 if let Ok(p) = serde_json::from_value::<DidCloseTextDocumentParams>(n.params) {
@@ -808,7 +996,14 @@ impl Server<'_> {
         };
         let outside_root = match self.documents.get(&key) {
             Some(prev) => prev.outside_root,
-            None => matches!(&key, LspUri::File(p) if !self.root.contains(p)),
+            // A Starlark plugin's module (a stored asset, reached through a
+            // go-to-definition) is served wherever its file is.
+            None => matches!(&key, LspUri::File(p) if !self.root.contains(p)
+                && crate::pluginbuildfile::scripted::module_at(
+                    &self.shared.engine.function_registry(),
+                    p,
+                )
+                .is_none()),
         };
         if let LspUri::File(path) = &key
             && !self.is_starlark(path)
@@ -905,12 +1100,15 @@ impl Server<'_> {
     /// existing one only when it is a BUILD, `.star` or config file. Files
     /// under a hidden directory (`.git`, `.heph`, `.devenv`…) are ignored:
     /// a build writes thousands there, and no package lives in one.
-    fn files_changed(&self, changes: Vec<lsp_types::FileEvent>) {
+    fn files_changed(&mut self, changes: Vec<lsp_types::FileEvent>) {
         let mut scope = lens::Scope::default();
         for change in changes {
             let Some(path) = uri_to_file_path(&change.uri) else {
                 continue;
             };
+            // Before the filters below: a plugin may live outside the root,
+            // or under a hidden directory.
+            self.note_engine_change(&path);
             let Some(rel) = self.root.relative(&path) else {
                 continue;
             };
@@ -926,6 +1124,194 @@ impl Server<'_> {
             self.invalidate(&path, &mut scope);
         }
         self.invalidate_lenses(&scope);
+    }
+
+    /// `path` changed on disk: when it is one of the engine's local plugin
+    /// files, or the root's config file, the engine is stale. What a plugin
+    /// exports was read before the engine's function registry sealed, so
+    /// no invalidation reaches it: only a new engine sees the change.
+    fn note_engine_change(&mut self, path: &std::path::Path) {
+        if self.rebuild.is_none() || self.stale {
+            return;
+        }
+        let config = || {
+            self.root
+                .relative(path)
+                .is_some_and(|rel| hconfig::CONFIG_FILE_NAMES.contains(&rel.as_str()))
+        };
+        if self.plugin_paths.covers(path) || config() {
+            tracing::debug!(path = %path.display(), "lsp: the engine is stale");
+            self.stale = true;
+        }
+    }
+
+    /// Replace the engine with a new one from the factory: the context, the
+    /// shared state, the registry snapshot and the lenses' engine move to
+    /// it, and every open document is evaluated again against it. A
+    /// failure keeps the old engine and says so once; the next change
+    /// retries. A request a thread is answering keeps the engine it took.
+    fn rebuild_engine(&mut self) {
+        self.stale = false;
+        let Some(factory) = self.rebuild.clone() else {
+            return;
+        };
+        let started = Instant::now();
+        let engine = match factory.build() {
+            Ok(engine) => engine,
+            Err(e) => {
+                let error = format!("{e:#}");
+                tracing::error!(
+                    %error,
+                    "lsp: rebuilding the engine after a plugin change failed; keeping the previous one"
+                );
+                self.show_message(
+                    lsp_types::MessageType::ERROR,
+                    format!(
+                        "heph: rebuilding the engine after a plugin change failed; answers come from the previous one: {error}"
+                    ),
+                );
+                self.plugin_paths.add_failed(&e);
+                self.build_failed = true;
+                let errors = plugin_errors::of_failed_build(&e, &self.root.path);
+                let files = self.replace_plugin_errors(errors);
+                self.publish_plugin_errors(files);
+                return;
+            }
+        };
+        // Taken on the loop, which the rebuild blocks anyway: the request
+        // that found the engine stale must not answer `providers_loading`.
+        let registry = Registry::snapshot(&*engine);
+        let progress = self.backend.context.take_progress();
+        let ctx = HephLspContext::new(Arc::clone(&engine), self.listing_ttl, progress);
+        ctx.set_drivers(registry.driver_source.clone());
+        self.build_failed = false;
+        let files = self.replace_plugin_errors(registry.plugin_errors.clone());
+        self.registry = RegistryState::Ready(Arc::new(registry));
+        self.shared = Arc::clone(&ctx.shared);
+        self.backend.context = ctx;
+        self.plugin_paths = PluginPaths::of(&*engine);
+        if let Some(lenses) = &self.lenses {
+            lenses.set_engine(engine);
+        }
+        self.rediagnose_open_documents();
+        self.publish_plugin_errors(files);
+        tracing::info!(
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "lsp: rebuilt the engine after a plugin or config change"
+        );
+    }
+
+    /// What is wrong with the plugins as the server starts: why its engine is
+    /// a stand-in, or the top levels that fail.
+    fn show_first_errors(&mut self) {
+        let errors = match self.not_built.take() {
+            Some(e) => {
+                self.show_message(
+                    lsp_types::MessageType::ERROR,
+                    format!(
+                        "heph: building the engine failed; only the syntax is checked until this is fixed: {e:#}"
+                    ),
+                );
+                plugin_errors::of_failed_build(&e, &self.root.path)
+            }
+            None => match &self.registry {
+                RegistryState::Ready(r) => r.plugin_errors.clone(),
+                // Shown once the snapshot lands.
+                _ => return,
+            },
+        };
+        let files = self.replace_plugin_errors(errors);
+        self.publish_plugin_errors(files);
+    }
+
+    /// `errors` are the plugins' from here on. The files whose diagnostics
+    /// change with it: those with an error, and those that had one.
+    fn replace_plugin_errors(&mut self, errors: Vec<FileError>) -> Vec<std::path::PathBuf> {
+        let mut files: Vec<std::path::PathBuf> =
+            self.plugin_errors.drain().map(|(f, _)| f).collect();
+        for e in errors {
+            let file = e.file.canonicalize().unwrap_or_else(|_| e.file.clone());
+            self.plugin_errors
+                .entry(file)
+                .or_insert_with_key(|file| FileErrors {
+                    text: std::fs::read_to_string(file).unwrap_or_default(),
+                    errors: Vec::new(),
+                })
+                .errors
+                .push(e);
+        }
+        files.extend(self.plugin_errors.keys().cloned());
+        files.sort();
+        files.dedup();
+        files
+    }
+
+    /// Publish what is known of each of `files`: an open document's own
+    /// diagnostics with the plugins' errors among them, any other file's
+    /// errors alone (none clears it).
+    fn publish_plugin_errors(&mut self, files: Vec<std::path::PathBuf>) {
+        for file in files {
+            let open = self.documents.iter().find(|(key, _)| {
+                matches!(key, LspUri::File(p) if *p == file || p.canonicalize().is_ok_and(|p| p == file))
+            });
+            match open {
+                Some((key, doc)) if !doc.source => {
+                    let _parsed = self.diagnose(key, &doc.uri, &doc.text, &doc.tokens, doc.version);
+                }
+                Some((_, doc)) => {
+                    let errors = self.plugin_errors_in(&file, &doc.text);
+                    self.publish(doc.uri.clone(), errors, Some(doc.version));
+                }
+                None => self.publish_closed(&file),
+            }
+        }
+    }
+
+    /// Publish the plugins' errors in `file`, which is not open, under the
+    /// path the workspace gives it.
+    fn publish_closed(&self, file: &std::path::Path) {
+        let in_root = self
+            .root
+            .canonical
+            .as_ref()
+            .and_then(|c| file.strip_prefix(c).ok());
+        let shown = in_root.map_or_else(|| file.to_path_buf(), |rel| self.root.path.join(rel));
+        let Some(uri) = file_path_to_uri(&shown) else {
+            return;
+        };
+        let errors = match self.plugin_errors.get(file) {
+            Some(known) => self.plugin_errors_in(file, &known.text),
+            None => Vec::new(),
+        };
+        self.publish(uri, errors, None);
+    }
+
+    /// The plugins' errors in `file` (canonical), as diagnostics on `text`;
+    /// none when `text` is not what they were found in.
+    fn plugin_errors_in(&self, file: &std::path::Path, text: &str) -> Vec<Diagnostic> {
+        match self.plugin_errors.get(file) {
+            Some(known) if known.text == text => known
+                .errors
+                .iter()
+                .map(|e| {
+                    let mut d = e.diagnostic();
+                    d.range = self.stock_range(d.range, text);
+                    d
+                })
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    fn show_message(&self, typ: lsp_types::MessageType, message: String) {
+        // The client hung up: the loop sees the closed channel next.
+        let _sent = self
+            .connection
+            .sender
+            .send(Message::Notification(Notification::new(
+                "window/showMessage".to_string(),
+                lsp_types::ShowMessageParams { typ, message },
+            )));
     }
 
     /// The id of the next request heph sends the client.
@@ -1108,6 +1494,16 @@ impl Server<'_> {
                 ..Default::default()
             });
         }
+        // The plugins' errors, each in place of what the parse alone says of
+        // the same spot.
+        if !self.plugin_errors.is_empty()
+            && let LspUri::File(path) = key
+        {
+            let file = path.canonicalize().unwrap_or_else(|_| path.clone());
+            let errors = self.plugin_errors_in(&file, text);
+            diagnostics.retain(|d| !errors.iter().any(|e| e.range.start == d.range.start));
+            diagnostics.extend(errors);
+        }
         self.publish(client_uri.clone(), diagnostics, Some(version));
         parsed
     }
@@ -1148,7 +1544,15 @@ impl Server<'_> {
         }
         self.backend.close(&key);
         self.shared.remove(&key);
-        self.publish(client_uri, Vec::new(), None);
+        // Its own diagnostics go; a plugin's error in the file does not.
+        let mut errors = Vec::new();
+        if let LspUri::File(path) = &key
+            && let Ok(file) = path.canonicalize()
+            && let Some(known) = self.plugin_errors.get(&file)
+        {
+            errors = self.plugin_errors_in(&file, &known.text);
+        }
+        self.publish(client_uri, errors, None);
     }
 
     fn publish(&self, uri: Uri, diagnostics: Vec<Diagnostic>, version: Option<i32>) {
@@ -1168,20 +1572,32 @@ impl Server<'_> {
     fn registry(&mut self) -> Option<Arc<Registry>> {
         if let RegistryState::Loading(rx) = &self.registry {
             match rx.try_recv() {
-                Ok(r) => {
-                    self.backend.context.set_drivers(r.driver_source.clone());
-                    self.registry = RegistryState::Ready(Arc::new(r));
-                    self.rediagnose_open_documents();
-                }
-                Err(std::sync::mpsc::TryRecvError::Empty) => return None,
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    self.registry = RegistryState::Failed;
-                }
+                Ok(r) => self.registry_landed(Some(r)),
+                Err(crossbeam_channel::TryRecvError::Empty) => return None,
+                Err(crossbeam_channel::TryRecvError::Disconnected) => self.registry_landed(None),
             }
         }
         match &self.registry {
             RegistryState::Ready(r) => Some(Arc::clone(r)),
             _ => None,
+        }
+    }
+
+    /// The snapshot is there (`None`: its thread died): the open documents
+    /// are diagnosed again with it, and the plugins' errors shown.
+    fn registry_landed(&mut self, registry: Option<Registry>) {
+        let Some(r) = registry else {
+            self.registry = RegistryState::Failed;
+            return;
+        };
+        self.backend.context.set_drivers(r.driver_source.clone());
+        let errors = r.plugin_errors.clone();
+        self.registry = RegistryState::Ready(Arc::new(r));
+        self.rediagnose_open_documents();
+        // Why a build failed is newer than what the engine before it has.
+        if !self.build_failed {
+            let files = self.replace_plugin_errors(errors);
+            self.publish_plugin_errors(files);
         }
     }
 
@@ -1226,7 +1642,12 @@ impl Server<'_> {
         let resolution = if doc.outside_root {
             Resolution::none(site::Reason::OutsideRoot)
         } else if !ready && !matches!(resolution.site, Site::None | Site::ArgKey { .. }) {
-            Resolution::none(site::Reason::ProvidersLoading)
+            // Signature help reads the sealed function registry, not the
+            // snapshot: it answers while the snapshot loads.
+            Resolution {
+                call_arg: resolution.call_arg,
+                ..Resolution::none(site::Reason::ProvidersLoading)
+            }
         } else {
             resolution
         };
@@ -1397,6 +1818,28 @@ impl Server<'_> {
         };
         self.log("hover", &located, usize::from(hover.is_some()), started);
         hover.map_or(Value::Null, |h| {
+            serde_json::to_value(h).unwrap_or(Value::Null)
+        })
+    }
+
+    /// Signature help: heph's answer only, from the resolution's `call_arg`
+    /// and the sealed function registry (there is no stock answer).
+    fn signature_help(&mut self, params: lsp_types::SignatureHelpParams) -> Value {
+        let started = Instant::now();
+        let pos = params.text_document_position_params;
+        let Some(located) = self.locate(&pos.text_document.uri, pos.position) else {
+            return Value::Null;
+        };
+        let help = located.resolution.call_arg.as_ref().and_then(|call| {
+            handlers::signature_help(call, &self.shared.engine.function_registry(), self.encoding)
+        });
+        self.log(
+            "signatureHelp",
+            &located,
+            usize::from(help.is_some()),
+            started,
+        );
+        help.map_or(Value::Null, |h| {
             serde_json::to_value(h).unwrap_or(Value::Null)
         })
     }
