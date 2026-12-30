@@ -63,6 +63,49 @@ async fn ends(hook: &dyn Hook) {
     drained.expect("it is drained");
 }
 
+/// What `hook`, which writes to `file`, hears of a failed run's `log`, whose id is `mine`.
+pub(super) async fn told_of_my_log(hook: &dyn Hook, file: &Path, log: &Path) -> LogRef {
+    let path = Some(log.display().to_string());
+    let diagnostic = Diagnostic::new(hplugin::diagnostic::Stage::Run, "m");
+    let kind = BuildEventKind::ResultEnd {
+        addr: hcore::events::test_support::addr("//a:t"),
+        error: Some("m".to_owned()),
+        upstream_of: None,
+        upstream_file: None,
+        path: Vec::new(),
+        exit_status: None,
+        exit_code: None,
+        log_tail: None,
+        timed_out: None,
+        cancelled: false,
+        duplicate: false,
+        left_behind: None,
+        failure: Some(Box::new(FailureRecord {
+            log: Some(LogRef {
+                path: path.clone(),
+                fill_id: Some("mine".to_owned()),
+                ..LogRef::default()
+            }),
+            ..FailureRecord::new(diagnostic)
+        })),
+    };
+    hook.on_event(&BuildEvent {
+        at_unix_ms: 1,
+        kind,
+        fetch: None,
+    });
+    until(file, |heard| heard.ends_with('\n')).await;
+    let told: serde_json::Value = serde_json::from_str(&heard(file)).expect("an event");
+    let told: BuildEvent = serde_json::from_value(told).expect("an event");
+    let failure = match told.kind {
+        BuildEventKind::ResultEnd { failure, .. } => failure,
+        _ => None,
+    };
+    let told = failure.and_then(|failure| failure.log).expect("its log");
+    assert_eq!(told.path, path);
+    told
+}
+
 /// What a failed target's hook reads of its log after another run has replaced it, in the way of the
 /// GitHub comment. Number 1 has the path alone, on whichever side: the hook then shows what is there.
 #[tokio::test(flavor = "multi_thread")]
@@ -88,43 +131,7 @@ async fn a_newer_runs_log_is_known_where_both_have_the_id() {
     ] {
         let at = format!("{switches:?}, plugin: {plugin:?}");
         let (hook, home, file) = hook_by(&switches, plugin);
-        let path = home.path().join("log.txt").display().to_string();
-        let diagnostic = Diagnostic::new(hplugin::diagnostic::Stage::Run, "m");
-        let kind = BuildEventKind::ResultEnd {
-            addr: hcore::events::test_support::addr("//a:t"),
-            error: Some("m".to_owned()),
-            upstream_of: None,
-            upstream_file: None,
-            path: Vec::new(),
-            exit_status: None,
-            exit_code: None,
-            log_tail: None,
-            timed_out: None,
-            cancelled: false,
-            duplicate: false,
-            left_behind: None,
-            failure: Some(Box::new(FailureRecord {
-                log: Some(LogRef {
-                    path: Some(path.clone()),
-                    fill_id: Some("mine".to_owned()),
-                    ..LogRef::default()
-                }),
-                ..FailureRecord::new(diagnostic)
-            })),
-        };
-        hook.on_event(&BuildEvent {
-            at_unix_ms: 1,
-            kind,
-            fetch: None,
-        });
-        until(&file, |heard| heard.ends_with('\n')).await;
-        let told: serde_json::Value = serde_json::from_str(&heard(&file)).expect("an event");
-        let told: BuildEvent = serde_json::from_value(told).expect("an event");
-        let BuildEventKind::ResultEnd { failure, .. } = told.kind else {
-            panic!("{at}: another event");
-        };
-        let told = failure.and_then(|failure| failure.log).expect("its log");
-        assert_eq!(told.path, Some(path), "{at}");
+        let told = told_of_my_log(&*hook, &file, &home.path().join("log.txt")).await;
         assert_eq!(told.fill_id.as_deref(), id, "{at}");
 
         let read = || hcore::failure_log::read_tail(&told, 10, 1024).map(|tail| tail.text);
