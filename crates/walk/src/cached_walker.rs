@@ -441,6 +441,39 @@ fn stat_path(path: &Path) -> std::io::Result<Stat> {
     std::fs::metadata(path).map(|m| Stat::of(&m))
 }
 
+/// What identifies a file's content for a cache that lives in one process:
+/// equal stamps of one path mean nobody wrote the file in between. From
+/// [`settled_stamp`]. Unlike [`StatKey`] it has the device, which can't change
+/// under an unchanged file within a process.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileStamp {
+    dev: u64,
+    size: u64,
+    key: StatKey,
+}
+
+/// The stamp of the file `path` leads to (symlinks followed), for a caller that
+/// caches what it derives from the content. `now` is the clock, sampled before
+/// this call; the content must be read after it. An edit during the read then
+/// leaves a stamp that no longer matches.
+///
+/// `None` when the content must not be cached: the file changed less than
+/// [`RACY_WINDOW`] ago (see the module docs), it can't be stat'ed, or caching
+/// is off (`HEPH_DEBUG_CACHED_WALKER=0`).
+pub fn settled_stamp(path: &Path, now: SystemTime) -> Option<FileStamp> {
+    use std::os::unix::fs::MetadataExt as _;
+    if cache_bypassed() {
+        return None;
+    }
+    let meta = std::fs::metadata(path).ok()?;
+    let key = Stat::of(&meta).key?;
+    settled(&key, time_ns(now)).then(|| FileStamp {
+        dev: meta.dev(),
+        size: meta.len(),
+        key,
+    })
+}
+
 /// The clock a walker samples before each stat, in nanoseconds since the epoch.
 type ClockFn = Box<dyn Fn() -> i64 + Send + Sync>;
 /// The stat a walker validates against.
@@ -458,8 +491,13 @@ fn epoch_ns(secs: i64, nsec: i64) -> Option<i64> {
 }
 
 fn now_ns() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
+    time_ns(SystemTime::now())
+}
+
+/// `time` in nanoseconds since the epoch; 0, when nothing is settled, for one
+/// that does not fit.
+fn time_ns(time: SystemTime) -> i64 {
+    time.duration_since(UNIX_EPOCH)
         .ok()
         .and_then(|d| i64::try_from(d.as_nanos()).ok())
         .unwrap_or(0)
@@ -2252,6 +2290,48 @@ mod tests {
             restamped.ctime_ns + racy_window_ns() - 1
         ));
         assert!(!settled(&restamped, restamped.ctime_ns - 1));
+    }
+
+    /// A stamp is given only once the file is settled, is the same until the
+    /// file changes, and is that of the file a symlink leads to.
+    #[test]
+    fn settled_stamp_identifies_the_content() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (one, two, link) = (
+            tmp.path().join("one"),
+            tmp.path().join("two"),
+            tmp.path().join("link"),
+        );
+        std::fs::write(&one, "1").expect("write");
+        std::fs::write(&two, "2").expect("write");
+        std::os::unix::fs::symlink(&one, &link).expect("symlink");
+
+        let changed = Stat::of(&std::fs::metadata(&one).expect("stat"))
+            .key
+            .expect("key")
+            .newest_ns();
+        let at = |ns: i64| UNIX_EPOCH + std::time::Duration::from_nanos(ns.unsigned_abs());
+        let settles = changed + racy_window_ns();
+        assert_eq!(settled_stamp(&one, at(settles - 1)), None);
+        let stamp = settled_stamp(&one, at(settles)).expect("settled");
+
+        let later = at(settles + 3_600_000_000_000);
+        assert_eq!(settled_stamp(&one, later), Some(stamp));
+        assert_eq!(settled_stamp(&link, later), Some(stamp));
+        assert_ne!(settled_stamp(&two, later), Some(stamp));
+        assert_eq!(settled_stamp(&tmp.path().join("none"), later), None);
+
+        // A write of the same size, with the old mtime put back.
+        let mtime = std::fs::metadata(&one).and_then(|m| m.modified());
+        while settled_stamp(&one, later) == Some(stamp) {
+            std::fs::write(&one, "3").expect("write");
+            std::fs::File::options()
+                .write(true)
+                .open(&one)
+                .and_then(|f| f.set_modified(*mtime.as_ref().expect("mtime")))
+                .expect("put the mtime back");
+        }
+        assert!(settled_stamp(&one, later).is_some());
     }
 
     /// The key every path reports under [`fixed_key_walker`].

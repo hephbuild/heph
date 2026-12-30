@@ -20,6 +20,8 @@ pub(crate) mod targets;
 #[cfg(test)]
 mod load_edges;
 #[cfg(test)]
+mod shared_parses;
+#[cfg(test)]
 mod test_ws;
 
 #[cfg(test)]

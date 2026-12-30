@@ -4,12 +4,14 @@
 //! transitively, without evaluating any of them, and resolves every edge
 //! through evaluation's own resolver ([`resolve_load`]). The provider runs it
 //! once per check target `get` (so three times per package when all three
-//! checks resolve; it is not cached) and hands the edges to the lint driver
-//! in its def, so the
+//! checks resolve) and hands the edges to the lint driver in its def, so the
 //! driver never resolves a load: the sandbox stages read-only inputs as
 //! symlinked subtrees, which [`find_build_files`](super::super::run_file::find_build_files)
 //! skips, so resolving again there would give a different answer from the
 //! same code.
+//!
+//! A walk is not cached: each one stats its files and resolves its edges
+//! again. Only what a parse gave is shared between walks ([`ParsedLoads`]).
 //!
 //! Every path in a [`LoadWalk`] is workspace-relative, `/`-separated UTF-8,
 //! and every collection is ordered, so the walk serializes and hashes
@@ -20,10 +22,12 @@ use crate::pluginbuildfile::run_file::{
 };
 use anyhow::Context;
 use hmodel::htaddr::Addr;
-use hwalk::CachedWalker;
+use hwalk::{CachedWalker, FileStamp};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
 
 /// What one `load()` string in a file resolved to: [`Resolved`] with
 /// workspace-relative paths.
@@ -167,8 +171,82 @@ pub(crate) fn owns(pkg: &str, file: &WalkedFile) -> bool {
     file.pkg == pkg && !file.symlink
 }
 
+/// The `load()` strings of every file the walks of one provider parsed, so a
+/// file that many packages load is parsed once and not once per walk.
+///
+/// Every walk still stats the file, and an entry counts only while its stamp
+/// is the file's ([`hwalk::settled_stamp`]), so an edit is seen by the next
+/// walk; a file changed in the last two seconds is parsed by every walk. One
+/// entry per path, replaced when the file changes. A file that does not parse
+/// leaves none, so its error is raised every time.
+///
+/// Reading the file and comparing its bytes instead would trust no timestamp,
+/// but opening one file from every core at once costs macOS more than the
+/// small files' parses do.
+#[derive(Debug, Default)]
+pub(crate) struct ParsedLoads {
+    files: Mutex<HashMap<PathBuf, FileLoads>>,
+    /// Files parsed so far.
+    #[cfg(test)]
+    pub(crate) parses: std::sync::atomic::AtomicUsize,
+    /// How far the clock runs ahead, so that a file just written is settled.
+    #[cfg(test)]
+    ahead: std::time::Duration,
+}
+
+/// A file's `load()` strings as written, in file order, and the stamp the file
+/// had before they were read.
+type FileLoads = (FileStamp, Arc<[String]>);
+
+impl ParsedLoads {
+    /// Shared parses an hour from now, when every file a test wrote is
+    /// settled and so is shared: the harder case for seeing an edit.
+    #[cfg(test)]
+    pub(crate) fn settled() -> Self {
+        Self {
+            ahead: std::time::Duration::from_secs(3600),
+            ..Self::default()
+        }
+    }
+
+    /// The `load()` strings of the file at `path` as it is now. The lock is
+    /// not held while parsing: walks that meet a new file at the same moment
+    /// each parse it, and store the same answer.
+    fn read(&self, path: &Path) -> anyhow::Result<Arc<[String]>> {
+        let now = SystemTime::now();
+        #[cfg(test)]
+        let now = now + self.ahead;
+        let stamp = hwalk::settled_stamp(path, now);
+        if let Some((parsed, loads)) = self.lock()?.get(path)
+            && stamp == Some(*parsed)
+        {
+            return Ok(Arc::clone(loads));
+        }
+        #[cfg(test)]
+        self.parses
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let loads: Arc<[String]> = parse_build_file(path)?
+            .loads()
+            .iter()
+            .map(|load| load.module_id.to_string())
+            .collect();
+        if let Some(stamp) = stamp {
+            self.lock()?
+                .insert(path.to_path_buf(), (stamp, Arc::clone(&loads)));
+        }
+        Ok(loads)
+    }
+
+    fn lock(&self) -> anyhow::Result<std::sync::MutexGuard<'_, HashMap<PathBuf, FileLoads>>> {
+        self.files
+            .lock()
+            .map_err(|_e| anyhow::anyhow!("parsed loads lock poisoned"))
+    }
+}
+
 /// Walk `pkg`'s load graph: parse its BUILD files (those matching `patterns`)
 /// and every file they load, transitively, resolving each `load()` once.
+/// `parsed` only saves parsing a text again; the walk is the same without it.
 ///
 /// A package directory with no BUILD file, or a `pkg` escaping the workspace,
 /// walks to nothing, as evaluation finds no targets there. Every error
@@ -178,6 +256,7 @@ pub(crate) fn owns(pkg: &str, file: &WalkedFile) -> bool {
 pub(crate) fn walk_package(
     root: &Path,
     walker: &CachedWalker,
+    parsed: &ParsedLoads,
     pkg: &str,
     patterns: &[glob::Pattern],
 ) -> anyhow::Result<LoadWalk> {
@@ -199,6 +278,7 @@ pub(crate) fn walk_package(
     let mut walker_state = Walker {
         root,
         walker,
+        parsed,
         patterns,
         files: &mut walk.files,
         done_dirs: HashSet::new(),
@@ -216,6 +296,7 @@ pub(crate) fn walk_package(
 struct Walker<'a> {
     root: &'a Path,
     walker: &'a CachedWalker,
+    parsed: &'a ParsedLoads,
     patterns: &'a [glob::Pattern],
     files: &'a mut BTreeMap<String, WalkedFile>,
     done_dirs: HashSet<PathBuf>,
@@ -250,10 +331,8 @@ impl Walker<'_> {
             .with_context(|| format!("stat {rel}"))?
             .file_type()
             .is_symlink();
-        let ast = parse_build_file(path)?;
         let mut loads = BTreeMap::new();
-        for load in ast.loads() {
-            let module = load.module_id;
+        for module in self.parsed.read(path)?.iter() {
             if loads.contains_key(module) {
                 continue;
             }
