@@ -13,13 +13,14 @@ crate-type = ["cdylib"]
 
 [dependencies]
 anyhow = "1.0.104"
-# The only crate of heph's: the plugin has nothing that another author's could not have.
+# The only crate of heph that this plugin uses. Any other author can write the same plugin.
 plugin-sdk = { path = "../plugin-sdk" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1.0"
-# `validate`: without it wasmi trusts the module, which is undefined behaviour for a bad one.
-# `auto-dispatch`: without it a debug build overflows the stack.
-# `wat`: a module may be text. `deterministic`: NaNs are the same on every platform.
+# `validate`: without it, wasmi trusts the module, and an invalid module is undefined behaviour.
+# `auto-dispatch`: without it, a debug build overflows the stack.
+# `wat`: a module may be in the text format.
+# `deterministic`: NaNs are the same on every platform.
 wasmi = { version = "2.0.6", default-features = false, features = [
     "auto-dispatch",
     "deterministic",
@@ -29,21 +30,21 @@ wasmi = { version = "2.0.6", default-features = false, features = [
 ] }
 
 [dev-dependencies]
-# The rest of the way from two manifests to a BUILD file.
+# For the test that loads two manifests and calls the function from a BUILD file.
 engine = { path = "../engine", features = ["test-support"] }
 hcore = { package = "core", path = "../core" }
 hmodel = { package = "model", path = "../model" }
 plugin-buildfile = { path = "../plugin-buildfile" }
-# Loads the library as heph does.
+# Loads the library in the same way as heph.
 plugin-runtime = { path = "../plugin-runtime", features = ["test-support"] }
 plugin-testkit = { path = "../plugin-testkit" }
 tempfile = "3"
 tokio = { version = "1.54", features = ["macros", "rt-multi-thread"] }
-# Makes a binary module of a text one.
+# Converts a module from the text format to the binary format.
 wat = "1"
 
-# The plugin's library for `tests/wasm.rs`. Cargo builds it with the tests of the whole crate, and not
-# with `--test wasm` or a test's name.
+# The plugin's library for `tests/wasm.rs`. Cargo builds it when it builds the tests of the whole crate.
+# It does not build it for `--test wasm` or for a test selected by name.
 [[example]]
 name = "wasm_plugin"
 path = "example/library.rs"

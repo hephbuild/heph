@@ -51,7 +51,7 @@ pub(crate) struct Selected {
 ///
 /// Quotes `url` as every message does, without its userinfo, query or
 /// fragment (`hfetch::redact_url`): the password it is refused for is
-/// credential material (I7).
+/// credential material, which no message may show.
 pub(crate) fn check_url(url: &str) -> anyhow::Result<()> {
     let parsed =
         url::Url::parse(url).with_context(|| format!("parse url {:?}", hfetch::redact_url(url)))?;
@@ -116,9 +116,9 @@ fn select(mounts: &[CredentialMount], host: &str) -> anyhow::Result<Selected> {
     for m in mounts {
         let credential = m.addr.format();
         // The credential's own entries. `NETRC` names the target's merged
-        // netrc, which holds every netrc credential's entries; it is read
-        // only from a host that sends no `netrc` (before ABI 0.22.1) or for a
-        // hand-written netrc presentation, which is never merged.
+        // netrc, which holds every netrc credential's entries. It is read
+        // only when the mount has no `netrc`: for a hand-written netrc
+        // presentation, which is never merged.
         let Some(path) = m
             .netrc
             .as_deref()
@@ -478,8 +478,8 @@ mod tests {
             Self { _dir: dir, mount }
         }
 
-        /// Credentials presented as a 0.22.1 host merges them: each mount's
-        /// `NETRC` is the merged file of every body, and its `netrc` its own.
+        /// Credentials presented as the host merges them: each mount's `NETRC`
+        /// is the merged file of every body, and its `netrc` its own.
         fn merged(creds: &[(&str, &str)]) -> (tempfile::TempDir, Vec<CredentialMount>) {
             let dir = tempfile::tempdir().expect("tempdir");
             let merged = dir.path().join("netrc");
@@ -506,10 +506,10 @@ mod tests {
         }
     }
 
-    /// 6a: with the target's netrc credentials merged into one `NETRC`, each
-    /// host is still attributed to the one credential whose own file covers
-    /// it: the right entry is sent, and an uncovered host's error names what
-    /// each credential covers.
+    /// With the target's netrc credentials merged into one `NETRC`, each host
+    /// is still attributed to the one credential whose own file covers it. The
+    /// right entry is sent, and an uncovered host's error names what each
+    /// credential covers.
     #[test]
     fn a_merged_netrc_is_attributed_by_each_credentials_own_file() {
         let (_dir, mounts) = Presented::merged(&[

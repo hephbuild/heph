@@ -1,42 +1,38 @@
 //! The `oci_image` driver: assembles an image from target outputs. No
 //! Dockerfile, no BuildKit, no docker daemon, no execution of any kind.
 //!
-//! Use [`super::docker_build`] when the image needs to *run* commands — package
-//! installs, compilers, a multi-stage build. This rule is for the other case,
-//! which is most of what a build system ships: a static binary and a few files
-//! on top of a base.
+//! Use [`super::docker_build`] when the image needs to *run* commands: package
+//! installs, compilers, a multi-stage build. This rule is for the other, more
+//! common case: a static binary and a few files on top of a base.
 //!
 //! # Why this is the default
 //!
-//! Not because it avoids a daemon, though it does. Because it is the only image
-//! rule whose cache key can cover what the build reads.
+//! It is the only image rule whose cache key can cover what the build reads.
 //!
-//! `docker_build` says so itself: the `docker`/`buildx` version is not hashed,
-//! `FROM` is resolved by BuildKit from the network, `RUN` fetches whatever it
-//! fetches, and secret *values* cannot be hashed. Here there is nothing to
-//! exempt — no host binary, no subprocess, no env var, no run-time network. The
-//! inputs are exactly the declared deps and the attributes below.
+//! `docker_build` cannot do that: the `docker`/`buildx` version is not hashed,
+//! BuildKit resolves `FROM` from the network, `RUN` can fetch anything, and
+//! secret *values* cannot be hashed. This rule uses no host binary, no
+//! subprocess, no env var and no network at run time. The inputs are exactly
+//! the declared deps and the attributes below.
 //!
-//! That claim stops at this rule's own boundary, and the docs should not
-//! overreach: a `base` is only as hermetic as the `oci_pull` that produced it,
-//! and `oci_pull` keys on the ref *string*. Pin bases by `@sha256:` for the full
-//! property.
+//! This is true of this rule only. A `base` is only as hermetic as the
+//! `oci_pull` that produced it, and `oci_pull` keys on the ref *string*. Pin
+//! bases by `@sha256:` to make the whole image hermetic.
 //!
-//! The second consequence is cross-architecture builds. A layer is a file tree,
-//! so nothing has to *execute* for the target architecture — an arm64 mac emits
-//! `linux/amd64` and `linux/arm64` images from one run, with no QEMU, and the
-//! same digests CI produces.
+//! It also makes cross-architecture builds possible. A layer is a file tree, so
+//! nothing has to *execute* for the target architecture. An arm64 mac emits
+//! `linux/amd64` and `linux/arm64` images from one run, without QEMU, with the
+//! same digests that CI produces.
 //!
 //! # Shape
 //!
 //! Layers come from [`super::layer`] targets, in order, on top of an optional
-//! `base`. Output is the same OCI layout `docker_build` emits — a single
-//! archive, or with `layout = True` the directory shape `bases` and buildx's
-//! `oci-layout://` consume — plus a `digest` group holding the image digest as
-//! text.
+//! `base`. The output is the same OCI layout that `docker_build` emits: a single
+//! archive, or with `layout = True` the directory that `bases` and buildx's
+//! `oci-layout://` consume. A `digest` group holds the image digest as text.
 //!
-//! Blobs shared between platforms are stored once: two architectures sharing a
-//! static-asset layer reference one blob, which buildx cannot do at all.
+//! Blobs shared between platforms are stored once: two architectures that share
+//! a layer of static assets reference one blob, which buildx cannot do.
 
 use anyhow::Context as _;
 use async_trait::async_trait;
@@ -71,10 +67,10 @@ const BASE_ORIGIN: &str = "base";
 
 /// Origin id of the layer at `i`. It holds the position, since the order of the
 /// layers changes the image and a cache key holds no order of its own. The
-/// platform comes last, so no way to write one makes two ids equal.
+/// platform comes last, so two ids are never equal, whatever a platform holds.
 ///
-/// The members of an entry that is a `group` share its id, and nothing would
-/// say in what order several layers of it stack: [`select_layer`] refuses that.
+/// The members of an entry that is a `group` share its id. Nothing says in what
+/// order several layers of a group stack, so [`select_layer`] refuses them.
 fn layer_origin(platform: Option<&str>, i: usize) -> String {
     match platform {
         None => format!("layers|{i}"),
@@ -82,7 +78,7 @@ fn layer_origin(platform: Option<&str>, i: usize) -> String {
     }
 }
 
-/// Assembles an image from target outputs — no Dockerfile, no docker, no
+/// Assembles an image from target outputs: no Dockerfile, no docker, no
 /// execution. Use `docker_build` when the image needs to run commands (`RUN`,
 /// package installs, multi-stage).
 #[derive(Spec)]
@@ -90,11 +86,10 @@ struct OciImageSpec {
     /// Base image: an `oci_pull(layout = True)` (or another `oci_image`) target.
     /// Omitted, the image starts from scratch.
     ///
-    /// Its layers go under this target's, and its config is inherited — `Env`,
-    /// `Entrypoint`, `Cmd`, `User`, `WorkingDir`, `Labels`, `ExposedPorts` —
-    /// with anything set here winning. Dropping a base's `PATH` silently is the
-    /// single easiest way to ship an image that starts and then cannot find its
-    /// own entrypoint, so inheritance is on and explicit.
+    /// Its layers go under this target's. The image inherits its config (`Env`,
+    /// `Entrypoint`, `Cmd`, `User`, `WorkingDir`, `Labels`, `ExposedPorts`), and
+    /// anything set here wins. Without the base's `PATH`, an image can start and
+    /// then not find its own entrypoint.
     ///
     /// For a multi-platform build the base needs an instance per platform:
     /// `oci_pull(layout = True, all_platforms = True)`.
@@ -104,16 +99,17 @@ struct OciImageSpec {
     /// **Order matters**: a later layer's file shadows the same path in an
     /// earlier one.
     ///
-    /// Only `oci.layer` targets, or a `group` re-exporting exactly one: any
-    /// other target (a binary, a tar written by a script) fails the image
-    /// build, naming it. Its output would otherwise be filed as a layer blob as
-    /// it is, and a runtime rejects that only at deploy.
+    /// Each is an `oci.layer` target, or a `group` that re-exports exactly one.
+    /// Any other target (a binary, a tar written by a script) fails the image
+    /// build with an error that names it. Without this check, its output would
+    /// become a layer blob as it is, and a runtime would reject that only at
+    /// deploy.
     ///
     /// The check runs when the image target *runs*, not at query or
-    /// `heph validate`: it reads what the dep produced. The fix is an
-    /// `oci.layer` over the dep: wrap its files (`srcs = [...]`,
-    /// `prefix = ...`), or, when it produces a prebuilt tar, adopt it as it is
-    /// (`tar = ...`).
+    /// `heph validate`, because it reads what the dep produced. To fix the
+    /// error, put an `oci.layer` over the dep: wrap its files (`srcs = [...]`,
+    /// `prefix = ...`), or, when it produces a prebuilt tar, use the tar as it
+    /// is (`tar = ...`).
     layers: Vec<String>,
     /// Layers that differ per platform, appended after `layers`, keyed by the
     /// platform they belong to. Each value is one `oci.layer` address or a
@@ -127,17 +123,19 @@ struct OciImageSpec {
     /// },
     /// ```
     ///
-    /// Every platform in `platforms` must have an entry, and vice versa — a
-    /// missing one would silently ship an image without its binary.
+    /// Every platform in `platforms` must have an entry, and every entry must be
+    /// in `platforms`. A missing entry would silently ship an image without its
+    /// binary.
     layers_by_platform: BTreeMap<String, Vec<String>>,
     /// Target platforms, e.g. `["linux/amd64", "linux/arm64"]`. **Required.**
     ///
-    /// There is deliberately no default. `platforms` is a label written into the
-    /// image config, and nothing relates it to the layers: defaulting to the
-    /// host's architecture would make an arm64 laptop and an amd64 CI runner
-    /// produce different images from one BUILD file, and would let an
-    /// `amd64` binary ship inside a config claiming `arm64` — an `exec format
-    /// error` at run time, correctly cached, with no build-time error.
+    /// There is no default. `platforms` is a label written into the image
+    /// config, and nothing relates it to the layers. With the host's
+    /// architecture as the default, an arm64 laptop and an amd64 CI runner would
+    /// produce different images from one BUILD file. An `amd64` binary could
+    /// also ship inside a config that claims `arm64`: the build would succeed
+    /// and be cached, and the image would fail with `exec format error` at run
+    /// time.
     platforms: Vec<String>,
     /// The image's entrypoint (`ENTRYPOINT`). Setting it clears any `cmd`
     /// inherited from the base, as a Dockerfile's `ENTRYPOINT` does.
@@ -209,16 +207,16 @@ struct OciImageDef {
 
 /// Bump to invalidate cached images when the emitted bytes change shape.
 ///
-/// Covers the transforms that are not themselves hashed fields: the config JSON
-/// canonicalization, the base-config merge rule, the layer media type, and the
-/// absence of `created`. Changing one of those without a bump is the
-/// same-key-different-artifact shape.
+/// It covers the transforms that are not hashed fields: the canonical form of
+/// the config JSON, the merge rule for the base config, the layer media type,
+/// and the absence of `created`. If one of those changes without a bump, one
+/// key names two different images.
 ///
-/// 2: layers are read through their descriptor, and a dep without one is
-/// refused. The bump also evicts images cached from a non-layer dep, which a
-/// cache hit would otherwise keep serving.
+/// Images cached under an older version:
 ///
-/// 3: the def hash no longer holds the deps' addresses.
+/// - Before 2, a dep without a layer descriptor was accepted as a layer. A cache
+///   hit must not serve such an image.
+/// - Before 3, the def hash held the deps' addresses.
 const OCI_IMAGE_FORMAT_VERSION: u32 = 3;
 
 impl Hash for OciImageDef {
@@ -271,27 +269,27 @@ struct BaseFor {
     layers: Vec<Value>,
     diff_ids: Vec<Value>,
     config: Map<String, Value>,
-    /// Blobs to carry into the output layout, by reference — a base's layers
-    /// are never read here.
+    /// Blobs to carry into the output layout, by reference: a base's layers are
+    /// never read here.
     blobs: Vec<(String, Blob)>,
 }
 
 /// Merge the base's `config` object with what the BUILD file set.
 ///
-/// Dockerfile semantics, because that is what a user migrating from
-/// `docker_build` expects: `Env` and `Labels` merge by key with ours winning,
-/// scalars are replaced only when set here, and setting `Entrypoint` clears an
-/// inherited `Cmd` — otherwise the base's arguments would be silently passed to
-/// a completely different program.
+/// The rules are those of a Dockerfile, which a user who comes from
+/// `docker_build` expects. `Env` and `Labels` merge by key, and the BUILD file
+/// wins. A scalar is replaced only when the BUILD file sets it. A set
+/// `Entrypoint` clears an inherited `Cmd`: otherwise the base's arguments would
+/// silently go to a different program.
 fn merge_config(base: &Map<String, Value>, def: &OciImageDef) -> Map<String, Value> {
     let mut cfg = base.clone();
 
-    // Sorted by name, not kept in the base's order: `Env` is a map spelled as a
-    // list, the order carries no meaning, and a stable one is what makes two
-    // encodings of the same image the same bytes.
+    // Sorted by name, not kept in the base's order. `Env` is a map written as a
+    // list, so its order has no meaning, and a stable order gives two encodings
+    // of the same image the same bytes.
     //
-    // An entry with no `=` is not dropped — a malformed base is the base's
-    // problem, and silently losing one of its variables here would be ours.
+    // An entry with no `=` is malformed, but it is kept: to drop it would
+    // silently lose one of the base's variables.
     let mut env: BTreeMap<String, Option<String>> = BTreeMap::new();
     if let Some(Value::Array(existing)) = base.get("Env") {
         for item in existing {
@@ -324,8 +322,8 @@ fn merge_config(base: &Map<String, Value>, def: &OciImageDef) -> Map<String, Val
 
     if !def.entrypoint.is_empty() {
         cfg.insert("Entrypoint".to_string(), json!(def.entrypoint));
-        // An inherited `Cmd` is arguments for the base's entrypoint. Keeping it
-        // would hand them to whatever this image runs instead.
+        // An inherited `Cmd` holds arguments for the base's entrypoint, not for
+        // the program that this image runs.
         cfg.remove("Cmd");
     }
     if !def.cmd.is_empty() {
@@ -362,15 +360,16 @@ fn merge_config(base: &Map<String, Value>, def: &OciImageDef) -> Map<String, Val
 
 /// The image config for one platform.
 ///
-/// `created` is deliberately absent, as are per-layer timestamps: a wall clock
-/// in here would give the same inputs a different image digest on every build
-/// and defeat cross-machine cache sharing entirely.
+/// It has no `created` and no per-layer timestamps. With the time of the build
+/// in it, the same inputs would give a different image digest on every build,
+/// and machines could not share a cache.
 ///
-/// Built through `serde_json`, whose object type is a `BTreeMap` in this tree —
-/// so the emitted bytes are canonical without a second pass. (`oci-spec`'s own
-/// config types use `HashMap` for `Labels`, and Rust's `RandomState` is seeded
-/// *per process*: two heph runs on one machine would emit two byte orders, two
-/// config digests, and two manifest digests under one cache key.)
+/// It is built through `serde_json`, whose object type is a `BTreeMap` in this
+/// tree, so the emitted bytes are canonical. The config types of `oci-spec`
+/// are not used, because they hold `Labels` in a `HashMap`. Rust seeds
+/// `RandomState` *per process*, so two heph runs on one machine would emit two
+/// byte orders, two config digests and two manifest digests under one cache
+/// key.
 fn build_config(
     platform: &str,
     base: &BaseFor,
@@ -419,14 +418,15 @@ fn base_for(base: Option<&BaseImage>, platform: &str) -> anyhow::Result<BaseFor>
         match p {
             Some(p) => {
                 available.push(format!("{}/{}", p.os, p.architecture));
-                // The last match wins (`select_platform` keeps the first);
-                // kept as it was when the matcher was shared.
+                // The last match wins, although `select_platform` keeps the
+                // first. Another choice here would change the image that is
+                // built on a base with two matches.
                 if is_os_arch(p, os, arch) {
                     chosen = Some(manifest);
                 }
             }
-            // A single-image layout carries no platform annotation; there is
-            // nothing to choose and refusing it would be pedantry.
+            // A layout with a single image has no platform annotation, and there
+            // is nothing to choose.
             None if manifests.len() == 1 => chosen = Some(manifest),
             None => {}
         }
@@ -457,7 +457,7 @@ fn base_for(base: Option<&BaseImage>, platform: &str) -> anyhow::Result<BaseFor>
     let mut blobs = Vec::new();
     let mut layers = Vec::new();
     for layer in &manifest.layers {
-        // The base's layers are carried by *reference* — they stay in the base's
+        // The base's layers are carried by *reference*: they stay in the base's
         // own layout on disk and are streamed straight into this image's.
         blobs.push((layer.digest.clone(), layout.blob(&layer.digest)?.clone()));
         layers.push(json!({
@@ -519,10 +519,10 @@ impl ManagedDriver for Driver {
             .collect::<anyhow::Result<Vec<_>>>()
             .context("`platforms`")?;
 
-        // Keyed by the normalized platform, each with the key as written: two
-        // spellings of one platform ("linux/amd64", "linux/x86_64") would
-        // otherwise collapse into whichever sorts last, and the other's layers
-        // vanish from the image.
+        // Keyed by the normalized platform, each with the key as written. This
+        // finds two spellings of one platform ("linux/amd64", "linux/x86_64").
+        // Otherwise the one that sorts last would replace the other, whose
+        // layers would be missing from the image.
         let mut pbp: BTreeMap<String, (&str, &Vec<String>)> = BTreeMap::new();
         for (key, list) in &spec.layers_by_platform {
             let platform = normalize_platform(key)
@@ -570,10 +570,9 @@ impl ManagedDriver for Driver {
             let r#ref = TargetAddr::parse(addr_str, &pkg)
                 .with_context(|| format!("parse target address {addr_str:?}"))?;
             let normalized = r#ref.to_string();
-            // Out of the workspace root: a base layout is hundreds of
-            // megabytes and has no business being unpacked over the tree. A
-            // number names it, not the id: a platform is not always a valid
-            // file name.
+            // Outside the workspace root: a base layout is hundreds of megabytes
+            // and must not be unpacked over the tree. The name holds a number,
+            // not the id, because a platform is not always a valid file name.
             let unpack_root = format!("oci_dep_{}", inputs.len());
             inputs.push(Input {
                 dep_name: String::new(),
@@ -730,9 +729,9 @@ impl ManagedDriver for Driver {
 
             let mut layer_descs = base.layers.clone();
             let mut diff_ids = base.diff_ids.clone();
-            // (origin, attribute, the entry as written): errors name the entry,
-            // not the input behind it — through a `group`, that is the group's
-            // first dep, not what the BUILD file lists.
+            // (origin, attribute, the entry as written). Errors name the entry,
+            // not the input behind it: for a `group`, the input is the group's
+            // first dep, which the BUILD file does not list here.
             let mut own = Vec::new();
             for (i, dep) in def.layers.iter().enumerate() {
                 own.push((layer_origin(None, i), "`layers`".to_string(), dep));
@@ -748,15 +747,16 @@ impl ManagedDriver for Driver {
             }
             for (origin, attr, dep) in &own {
                 let (path, descriptor) = select_layer(&dep_files(&req, origin)?, dep, attr)?;
-                // Streamed, not read: a layer can be most of an image, and this
-                // runs once per platform per image target. sha256 over every
-                // byte is CPU work, off the async worker.
+                // Streamed, not read into memory: a layer can be most of an
+                // image, and this runs once per platform per image target.
+                // sha256 over every byte is CPU work, so it does not run on the
+                // async worker.
                 let job_path = path.clone();
                 let (digest, size) =
                     hcore::blocking::run(move || archive::sha256_file(&job_path)).await?;
-                // Uncompressed, the blob is the tar: the two digests are one
-                // value, and both are in hand. A mismatch is a corrupted or
-                // hand-edited layer output, which a runtime would reject on
+                // An uncompressed blob is the tar itself, so the two digests must
+                // be equal. A mismatch means that the layer output is corrupted
+                // or was edited by hand, and a runtime would reject it on
                 // unpack.
                 anyhow::ensure!(
                     descriptor.media_type != LayerEncoding::Tar || descriptor.diff_id == digest,
@@ -769,11 +769,11 @@ impl ManagedDriver for Driver {
                     "digest": digest,
                     "size": size,
                 }));
-                // The uncompressed tar's digest, which only the layer could
-                // compute without inflating the blob again.
+                // The digest of the uncompressed tar. Only the layer target can
+                // compute it without inflating the blob again.
                 diff_ids.push(json!(descriptor.diff_id));
-                // Deduped by digest: two platforms sharing a static layer
-                // reference one blob, which is a thing buildx cannot do.
+                // Keyed by digest: two platforms that share a layer reference
+                // one blob.
                 blobs.entry(digest).or_insert_with(|| Blob::File(path));
             }
 
@@ -825,8 +825,8 @@ impl ManagedDriver for Driver {
         }
         .with_context(|| format!("write the image to {out_path:?}"))?;
 
-        // A single image reports its own manifest digest; several report the
-        // list's, which is what a registry files the tag under.
+        // A single image reports its own manifest digest. Several report the
+        // digest of the list, which is what the tag names in a registry.
         let digest = match index.manifests.as_slice() {
             [only] => only.digest.clone(),
             _ => {
@@ -868,11 +868,11 @@ fn name_list(paths: &[&Path]) -> String {
 /// The blob an `oci.layer` dep produced, and its descriptor, out of the files
 /// the dep produced. `dep` and `attr` name the entry in errors.
 ///
-/// The descriptor is what marks the dep as a layer. Anything else — a binary,
-/// a config file, a tar some other target wrote — is refused here: filed as a
-/// layer blob, it would build and push clean and fail only when a runtime
-/// tries to unpack it. So is a layer with anything beside it (a `group` of a
-/// layer and a binary): the image would ship without the binary, and nothing
+/// The descriptor marks the dep as a layer. Anything else (a binary, a config
+/// file, a tar that another target wrote) is refused here. As a layer blob, it
+/// would build and push without an error, and fail only when a runtime tries to
+/// unpack it. A layer with anything beside it (a `group` of a layer and a
+/// binary) is refused too: the image would ship without the binary, and nothing
 /// would say so.
 fn select_layer(
     paths: &[PathBuf],
@@ -912,7 +912,7 @@ fn select_layer(
         descriptor.blob
     );
     let blob_path = descriptor_path.with_file_name(&descriptor.blob);
-    // Else the descriptor's own JSON would be filed as the layer blob.
+    // Without this, the descriptor's own JSON would become the layer blob.
     anyhow::ensure!(
         blob_path != descriptor_path,
         "{attr} entry {dep}: its layer descriptor names itself, {:?}, as the blob; the layer's \
@@ -943,10 +943,9 @@ fn select_layer(
     Ok((blob_path, descriptor))
 }
 
-/// The error for a `layers` entry that is not an `oci.layer`: what it
-/// produced, and the target that would make it one: a tar is adopted with
-/// `tar =`, a gzipped file decompressed first, anything else wrapped with
-/// `srcs`.
+/// The error for a `layers` entry that is not an `oci.layer`. It says what the
+/// entry produced, and which target would make it a layer. A tar needs `tar =`,
+/// a gzipped file must be decompressed first, and anything else needs `srcs`.
 fn not_a_layer(paths: &[PathBuf], dep: &str, attr: &str) -> anyhow::Error {
     let produced = name_list(&paths.iter().map(PathBuf::as_path).collect::<Vec<_>>());
     let head = match paths {
@@ -981,7 +980,8 @@ fn not_a_layer(paths: &[PathBuf], dep: &str, attr: &str) -> anyhow::Error {
 }
 
 /// The first bytes of `path`, enough to see a tar's `ustar` magic at offset
-/// 257. Empty when it cannot be read: it only picks the suggestion.
+/// 257. Empty when it cannot be read, because it only picks the suggestion in
+/// an error.
 fn file_head(path: &Path) -> Vec<u8> {
     use std::io::Read as _;
     let mut head = Vec::with_capacity(263);
@@ -995,9 +995,9 @@ fn file_head(path: &Path) -> Vec<u8> {
 
 /// Write the docker-format archive a daemon's `docker load` accepts.
 ///
-/// The image is already an in-memory [`archive::Layout`] — the index plus the
-/// blobs, layers still on disk — which is what the docker writer reads, so it
-/// takes the layout as it is: no layout directory written and read back.
+/// The image is already an in-memory [`archive::Layout`]: the index and the
+/// blobs, with the layers still on disk. The docker writer reads that directly,
+/// so no layout directory is written and read back.
 /// `parse` refuses `format = "docker"` with more than one platform, so the
 /// first manifest is the image.
 fn write_docker(out: &std::path::Path, layout: &archive::Layout) -> anyhow::Result<()> {
@@ -1039,9 +1039,8 @@ mod tests {
         h.finish()
     }
 
-    /// `format` decodes straight to an [`ImageFormat`]: absent or `None` is
-    /// `oci`, and an unknown spelling is refused naming the field and the
-    /// choices.
+    /// `format` decodes to an [`ImageFormat`]: absent or `None` is `oci`. The
+    /// error for an unknown value names the field and the choices.
     #[test]
     fn format_decodes_to_the_image_format() {
         use hcore::htvalue::Value;
@@ -1092,7 +1091,7 @@ mod tests {
     }
 
     /// Renaming a dep, or moving it to another package, keeps the def hash.
-    /// How many deps there are, and where, does not.
+    /// A change of how many deps there are, or of where they are, moves it.
     #[test]
     fn the_deps_stay_out_of_the_hash() {
         let image = image_of(Some(":base"), &[":a", ":b"], Some((":x", ":y")));
@@ -1112,8 +1111,8 @@ mod tests {
         }
     }
 
-    /// Attributes that change the image must change the key; a map's iteration
-    /// order must not.
+    /// Attributes that change the image must change the key. The iteration order
+    /// of a map must not.
     #[test]
     fn config_attributes_reach_the_key_but_map_order_does_not() {
         let a = def();
@@ -1151,9 +1150,8 @@ mod tests {
         assert_eq!(hash_of(&one), hash_of(&other));
     }
 
-    /// Dropping a base's `PATH` is the easiest way to ship an image that starts
-    /// and then cannot find its own entrypoint, so inheritance is asserted per
-    /// field rather than assumed.
+    /// Without the base's `PATH`, an image can start and then not find its own
+    /// entrypoint. So this checks that each field is inherited.
     #[test]
     fn the_base_config_is_inherited_and_overridden_per_field() {
         let base: Map<String, Value> = serde_json::from_value(json!({
@@ -1166,9 +1164,9 @@ mod tests {
         }))
         .expect("base config");
 
-        // Nothing set: everything is inherited. `Env` comes back sorted — it is
-        // a map spelled as a list, and a stable order is what makes two
-        // encodings of one image the same bytes.
+        // Nothing is set, so everything is inherited. `Env` comes back sorted:
+        // it is a map written as a list, and a stable order gives two encodings
+        // of one image the same bytes.
         let inherited = merge_config(&base, &def());
         assert_eq!(
             inherited.get("Env").expect("Env"),
@@ -1182,8 +1180,8 @@ mod tests {
             );
         }
 
-        // A base entry with no `=` is malformed, but dropping it would lose a
-        // variable the base meant to set.
+        // A base entry with no `=` is malformed, but to drop it would lose a
+        // variable that the base sets.
         let odd: Map<String, Value> =
             serde_json::from_value(json!({"Env": ["BARE", "A=1"]})).expect("odd");
         assert_eq!(
@@ -1191,7 +1189,8 @@ mod tests {
             &json!(["A=1", "BARE"])
         );
 
-        // Env merges by key, ours winning; the base's other vars survive.
+        // Env merges by key: the target's value wins, and the base's other
+        // variables stay.
         let mut d = def();
         d.env.insert("PATH".into(), "/opt/bin".into());
         d.env.insert("PORT".into(), "8080".into());
@@ -1201,8 +1200,8 @@ mod tests {
             &json!(["LANG=C", "PATH=/opt/bin", "PORT=8080"])
         );
 
-        // Setting entrypoint clears the base's Cmd: those arguments were meant
-        // for a different program.
+        // A set entrypoint clears the base's Cmd: those arguments are for a
+        // different program.
         let mut d = def();
         d.entrypoint = vec!["/usr/bin/server".to_string()];
         let merged = merge_config(&base, &d);
@@ -1215,7 +1214,7 @@ mod tests {
             "an inherited Cmd must not survive"
         );
 
-        // …unless a cmd is given too.
+        // A cmd that is set with the entrypoint is kept.
         let mut d = def();
         d.entrypoint = vec!["/usr/bin/server".to_string()];
         d.cmd = vec!["--serve".to_string()];
@@ -1238,8 +1237,8 @@ mod tests {
         );
     }
 
-    /// The config's bytes are its digest, so two encodings of the same image
-    /// must be identical — and must carry no timestamp.
+    /// The config's digest comes from its bytes, so two encodings of the same
+    /// image must be identical, and must hold no timestamp.
     #[test]
     fn the_config_is_canonical_and_has_no_timestamp() {
         let mut d = def();
@@ -1261,8 +1260,8 @@ mod tests {
             text.contains(r#""architecture":"amd64""#) && text.contains(r#""os":"linux""#),
             "got: {text}"
         );
-        // serde_json's Map is a BTreeMap here, so keys come out sorted — the
-        // property that keeps two runs of one process from disagreeing.
+        // serde_json's Map is a BTreeMap here, so the keys are sorted. Without
+        // that, two heph runs could emit different bytes for one image.
         assert!(
             text.find(r#""A=2""#) < text.find(r#""M=3""#)
                 && text.find(r#""M=3""#) < text.find(r#""Z=1""#),
@@ -1321,9 +1320,9 @@ mod tests {
         (layout, [first, second])
     }
 
-    /// Two instances under one os/arch: `base_for` takes the last, as it
-    /// always has, and `select_platform` the first. Sharing the matcher kept
-    /// each caller's policy; this pins both.
+    /// When two instances have one os/arch, `base_for` takes the last and
+    /// `select_platform` takes the first. They share a matcher, but a change of
+    /// either choice would change which image a target gets.
     #[test]
     fn same_platform_twice_keeps_each_pickers_policy() {
         let (layout, [first, _second]) = same_platform_twice();
@@ -1387,9 +1386,9 @@ mod tests {
         }
     }
 
-    /// The docker archive written straight from the in-memory layout is the
-    /// one the old route wrote — a layout directory on disk, read back — byte
-    /// for byte, and two writes of one image agree.
+    /// The docker archive written from the in-memory layout is the same, byte
+    /// for byte, as the one written from a layout directory on disk. Two writes
+    /// of one image give the same bytes.
     #[test]
     fn the_docker_archive_matches_the_round_trip_through_a_layout_dir() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1454,8 +1453,7 @@ mod tests {
         )
     }
 
-    /// The one shape accepted: a descriptor and the blob it names, nothing
-    /// else.
+    /// A layer is a descriptor and the blob that it names, and nothing else.
     #[test]
     fn a_layer_is_its_descriptor_and_its_blob() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1474,8 +1472,8 @@ mod tests {
         assert_eq!(descriptor.media_type, LayerEncoding::TarGzip);
     }
 
-    /// Every way a dep's output can fail to be one layer, each refused with
-    /// the entry named — never a layer blob filed by guesswork.
+    /// A dep's output that is not exactly one layer is refused, and the error
+    /// names the entry. heph never guesses which file is the layer blob.
     #[test]
     fn everything_else_is_refused_naming_the_dep() {
         /// A case: its name, the files the dep produced, and the error text.
@@ -1558,9 +1556,8 @@ mod tests {
         }
     }
 
-    /// The fix offered fits what the dep produced: a tar is adopted with
-    /// `tar =`, a gzip stream is decompressed first, anything else is wrapped
-    /// with `srcs`.
+    /// The suggested fix fits what the dep produced: `tar =` for a tar, to
+    /// decompress a gzip stream first, and `srcs` for anything else.
     #[test]
     fn the_refusal_suggests_the_fix_for_what_was_produced() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1645,11 +1642,11 @@ mod tests {
         )
     }
 
-    /// T9 of the matrix spec: `layers_by_platform` takes one address string
-    /// per platform, which is what `{c.axes["platform"]: c.value for c in
-    /// heph.core.matrix(...).cells}` gives when each cell returns one, and it
-    /// hashes as the one-element list does. Pinned, so a change to how either
-    /// spelling decodes moves the value here first.
+    /// `layers_by_platform` takes one address string per platform. That is what
+    /// `{c.axes["platform"]: c.value for c in heph.core.matrix(...).cells}`
+    /// gives when each cell returns one address. It hashes as the list with
+    /// that one element does. The hash is pinned, so a change to how either
+    /// form decodes fails here.
     #[test]
     fn oci_image_layers_accept_string() {
         use hcore::htvalue::Value;
@@ -1683,13 +1680,12 @@ mod tests {
         assert_eq!(strings, LAYERS_BY_PLATFORM_DEF_HASH);
     }
 
-    /// Computed at `OCI_IMAGE_FORMAT_VERSION` 3, which took the deps'
-    /// addresses out of the def hash.
+    /// Computed at `OCI_IMAGE_FORMAT_VERSION` 3.
     const LAYERS_BY_PLATFORM_DEF_HASH: &str = "1b5234cb22b60bb2";
 
-    /// A `base` naming a group of two images used to build on whichever the
-    /// group listed first. The key does not bind that order, so swapping them
-    /// served the old image.
+    /// A `base` that names a group of two images is refused. The key does not
+    /// hold the order of the group. If the first image were the base, a swap of
+    /// the two would serve the old image.
     #[tokio::test]
     async fn run_refuses_a_base_with_two_layouts() {
         use super::super::testfake::{Sandbox, assert_refuses_two_layouts, run_request};
@@ -1715,8 +1711,8 @@ mod tests {
         assert_refuses_two_layouts(&format!("{err:#}"), "`base`", "//app:both");
     }
 
-    /// Two spellings of one platform must not collapse into whichever sorts
-    /// last: the other entry's layers would silently leave the image.
+    /// With two spellings of one platform, the entry that sorts last would
+    /// replace the other, whose layers would silently be missing from the image.
     #[test]
     fn two_spellings_of_one_platform_are_refused() {
         use hcore::htvalue::Value;
@@ -1742,10 +1738,10 @@ mod tests {
         );
     }
 
-    /// Each layer has an id of its own, holding its position: a cache key holds
-    /// no order, so two layers under one id could trade places and be served
-    /// the old image. Two platforms' layers never share an id or a directory,
-    /// however alike the platforms are written.
+    /// Each layer has an id of its own that holds its position. A cache key holds
+    /// no order, so if two layers under one id changed places, a cache hit would
+    /// serve the old image. The layers of two platforms never share an id or a
+    /// directory, however similar the platforms are.
     #[test]
     fn a_layers_id_holds_its_position() {
         use hcore::htvalue::Value;

@@ -309,7 +309,7 @@ mod tests {
 
     const REV: &str = "0123456789abcdef0123456789abcdef01234567";
 
-    /// The spec's table (I7). `REV` in a row stands for a full commit.
+    /// `REV` in a row stands for a full commit.
     #[test]
     fn is_commit_locked_table() {
         let locked = [
@@ -324,7 +324,7 @@ mod tests {
             "git+ssh://git@h/r?rev=REV",
         ];
         let unlocked = [
-            // Left out of the first version.
+            // Forges that heph does not accept as locked.
             "gitlab:o/r/REV",
             "sourcehut:~u/r/REV",
             // A branch or a ref.

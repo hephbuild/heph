@@ -217,7 +217,6 @@ async fn options_place_files() {
     }
 }
 
-/// Each row of the "applies to nothing" table.
 #[tokio::test]
 async fn an_option_that_applies_to_nothing_is_refused() {
     let two = &["a/out/x", "a/output/y"][..];
@@ -235,7 +234,7 @@ async fn an_option_that_applies_to_nothing_is_refused() {
             two,
             "`exclude` leaves no file of: a/out/x, a/output/y",
         ),
-        // Written from the dep's package, as a `group` once took it.
+        // Written from the dep's package, not from the workspace root.
         (
             vec![("exclude", list(&["**/z", "out/*"]))],
             two,
@@ -289,7 +288,7 @@ async fn an_option_that_applies_to_nothing_is_refused() {
     }
 }
 
-/// R5, at parse, for every option that holds a path.
+/// The refusal covers every option that holds a path.
 #[tokio::test]
 async fn a_path_outside_the_sandbox_is_refused_at_parse() {
     for (value, why) in [
@@ -491,8 +490,8 @@ async fn a_case_clash_is_two_files_on_linux() {
     assert_eq!(moved.expect("two files"), ["Lib/x", "lib/x"]);
 }
 
-/// On a Mac a relocate has no such pair, of files or of directories, one the dep
-/// already has included.
+/// On a Mac a relocate refuses such a pair, of files or of directories, even one
+/// that the dep already has.
 #[tokio::test]
 #[cfg_attr(target_os = "linux", ignore = "Linux takes such names")]
 async fn a_case_clash_is_refused_on_a_mac() {
@@ -545,8 +544,8 @@ async fn a_case_clash_is_refused_on_a_mac() {
         .expect("two files everywhere");
 }
 
-/// R4, over all the files of the dep: of one artifact, of two members of a
-/// group, and an output moved onto a support file.
+/// The check covers all the files of the dep: two of one artifact, two of
+/// different members of a group, and an output moved onto a support file.
 #[tokio::test]
 async fn two_files_on_one_path_are_refused() {
     let err = relocate(

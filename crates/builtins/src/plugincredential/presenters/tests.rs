@@ -17,9 +17,9 @@ fn res() -> Reservations {
     Reservations::of(decls.iter().map(|(c, d)| (c.as_str(), d))).expect("reservations")
 }
 
-/// The helper request body is bounded by the host: exactly 64 KiB is
-/// accepted, one byte over or not UTF-8 is refused, saying which. The
-/// presenters' own request grammars are tested in their plugins.
+/// The host bounds the helper request body. Exactly 64 KiB is accepted. One
+/// byte more, or a body that is not UTF-8, is refused, and the error says which.
+/// Each plugin tests the request grammar of its own presenters.
 #[test]
 fn the_helper_request_body_is_bounded() {
     let max = hplugin::credential::HELPER_STDIN_MAX;
@@ -76,7 +76,7 @@ fn template_presenter_renders_files_that_name_each_other() {
     assert_eq!(r.files["b"], b"tok");
     assert_eq!(r.files["a"], b"/s/.heph/auth/c/b");
     assert_eq!(r.env["TOOL_CONFIG"], "/s/.heph/auth/c/a");
-    // Templated: the host checks its names at render instead.
+    // The presenter is templated, so the host checks its names at render.
     check_rendered(TEMPLATE_COMPONENT, &Template.declaration(), &res(), &r).expect("in bounds");
 
     let err = Template
@@ -96,7 +96,7 @@ fn template_presenter_renders_files_that_name_each_other() {
 const TEMPLATE_COMPONENT: &str = hplugin::credential::TEMPLATE_PRESENTER;
 
 // ---------------------------------------------------------------------------
-// Merges. A plugin presenter's merge is its plugin's.
+// Merges. Each plugin tests the merge of its own presenters.
 // ---------------------------------------------------------------------------
 
 fn merge_req(parts: Vec<MergePart>) -> MergeRequest {
@@ -175,7 +175,7 @@ fn netrc_presents_its_own_file_and_refuses_a_bad_token() {
 }
 
 // ---------------------------------------------------------------------------
-// The template renderer, moved from the engine.
+// The template renderer.
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -198,8 +198,8 @@ fn template_rendering_resolves_fields_files_and_the_helper_argv() {
         render("Bearer ${token}", &ctx, &files).expect("render"),
         "Bearer tok"
     );
-    // A deferred value: config whose owner is the infrastructure tool that
-    // created it, resolved by the host before the presentation is rendered.
+    // A deferred value, such as a role an infrastructure tool created. The host
+    // resolves it before the presentation is rendered.
     assert_eq!(
         render("${read://infra:role}", &ctx, &files).expect("render"),
         "role:1/deployer"
@@ -222,14 +222,14 @@ fn template_rendering_resolves_fields_files_and_the_helper_argv() {
         render("${helper:args}", &with_helper, &files).expect("render"),
         r#"["__auth-helper","fixture.helper"]"#
     );
-    // An unknown field names what the source did yield, rather than
-    // substituting an empty string.
+    // An unknown field is an error that names the fields the source yielded.
+    // It does not become an empty string.
     let err = render("${nope}", &with_helper, &files).expect_err("must fail");
     assert!(format!("{err:#}").contains("token"), "{err:#}");
 }
 
-/// 3d: `${netrc:<field>}` renders a field that is one netrc token, and
-/// refuses one that is not, naming the field and never the value.
+/// `${netrc:<field>}` renders a field that is one netrc token and refuses one
+/// that is not. The error names the field and never the value.
 #[test]
 fn a_netrc_token_that_is_not_one_is_refused_by_field_name() {
     let secret = "s3cr3t";
@@ -273,7 +273,7 @@ fn a_netrc_token_that_is_not_one_is_refused_by_field_name() {
         assert!(text.contains(want), "{field}: {text}");
         assert!(!text.contains(secret), "{field} quotes its value: {text}");
     }
-    // A bare `${field}` is unchanged: only the netrc kind holds the rule.
+    // A bare `${field}` renders any value: only the netrc kind has the rule.
     assert_eq!(
         render("${space}", &ctx, &files).expect("render"),
         format!("a {secret}")
@@ -295,8 +295,8 @@ fn shell_join_quotes_what_a_shell_would_otherwise_split() {
     );
 }
 
-/// A netrc presentation claims each machine, lowercased, with the clash
-/// sentence the host puts after "declares both A and B, and".
+/// A netrc presentation claims each machine in lower case. The claim holds the
+/// clash sentence that the host puts after "declares both A and B, and".
 #[test]
 fn netrc_check_claims_each_machine_by_its_lowercased_name() {
     let req = hplugin::credential::CheckRequest {

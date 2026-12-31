@@ -3,7 +3,8 @@ use serde_json::json;
 
 const HELLO: &str = include_str!("../../../../plugins/hello_wasm/hello.wat");
 
-/// The exports that every module needs. `alloc` always gives the start of the memory.
+/// The exports that every module needs, except `describe`. `alloc` always returns the start of the
+/// memory.
 const BASICS: &str = r#"
     (memory (export "memory") 1)
     (func (export "alloc") (param i32) (result i32) (i32.const 0))"#;
@@ -12,7 +13,7 @@ fn load(wat: &str) -> Result<Module> {
     Module::load(wat.as_bytes())
 }
 
-/// A module that starts with `head` and whose `describe` gives `described`, from byte 1024.
+/// A module that starts with `head`. Its `describe` returns `described`, which is at byte 1024.
 fn describing(head: &str, described: &str) -> String {
     let answer = (1024_u64 << 32) | described.len() as u64;
     let text = described.replace('"', "\\\"");
@@ -22,8 +23,8 @@ fn describing(head: &str, described: &str) -> String {
     )
 }
 
-/// A module with a function `f` without parameters, whose code is `body`, and the module's other
-/// parts `head`.
+/// A module with a function `f`, which takes no arguments and has the code `body`. `head` is the rest
+/// of the module.
 fn with_f(head: &str, returns: &str, body: &str) -> Module {
     let f = format!(r#"(func (export "f") (param i32 i32) (result i64) {body})"#);
     let described = format!(r#"{{"f": {{"params": {{}}, "returns": "{returns}"}}}}"#);
@@ -185,7 +186,7 @@ fn a_broken_module_is_the_guests_fault() {
     load(&memory(1024)).expect("64 MiB are allowed");
 }
 
-/// The rest of these messages is the parser's.
+/// This checks only the start of each message, because the rest comes from the parser.
 #[test]
 fn a_file_that_is_no_module_is_refused() {
     let component = wat::parse_str("(component)").expect("a component");
@@ -210,10 +211,10 @@ fn a_file_that_is_no_module_is_refused() {
 
 #[test]
 fn a_failing_call_is_the_guests_fault() {
-    // Each answers `text`, at the start of the memory.
+    // A module that answers `text`, which is at the start of the memory.
     let answers = |returns: &str, text: &str| {
         let data = format!("{BASICS} (data (i32.const 0) \"{text}\")");
-        // Drops the arguments that heph's side wrote there, `{}`.
+        // Moves `alloc` to byte 512. Otherwise the arguments, `{}`, would overwrite `text`.
         let head = data.replace("(i32.const 0))", "(i32.const 512))");
         let len = text.replace("\\ff", "?").replace("\\22", "?").len();
         with_f(&head, returns, &format!("(i64.const {len})"))
@@ -329,8 +330,8 @@ fn a_failing_call_is_the_guests_fault() {
 
 #[test]
 fn the_next_call_works_after_a_failed_one() {
-    // Traps for {"no":true}, which has 11 bytes. For {"no":false} it answers with the 5 bytes from
-    // byte 6, `false`.
+    // `f` traps for `{"no":true}`, which has 11 bytes. For `{"no":false}` it answers with the 5 bytes
+    // from byte 6, which are `false`.
     let f = r#"(func (export "f") (param $ptr i32) (param $len i32) (result i64)
         (if (i32.eq (local.get $len) (i32.const 11)) (then unreachable))
         (i64.const 0x6_00000005))"#;
@@ -359,13 +360,13 @@ fn where_an_answer_may_be() {
         (end, 1, outside(end, 1)),
         (last, 2, outside(last, 2)),
         (0, end + 1, outside(0, end + 1)),
-        // Negative, as the module sees it.
+        // The module sees this pointer as a negative number.
         (u32::MAX, 1, outside(u32::MAX, 1)),
         (0, u32::MAX, outside(0, u32::MAX)),
-        // The sum is more than 32 bits.
+        // The sum of the two does not fit into 32 bits.
         (u32::MAX, u32::MAX, outside(u32::MAX, u32::MAX)),
     ];
-    // The arguments go elsewhere, so the memory is all zeros.
+    // `alloc` puts the arguments at byte 512, so the memory starts with zeros.
     let head = r#"(memory (export "memory") 1)
         (func (export "alloc") (param i32) (result i32) (i32.const 512))"#;
     for (ptr, len, expected) in cases {
@@ -377,7 +378,8 @@ fn where_an_answer_may_be() {
 
 #[test]
 fn an_answer_has_at_most_a_mebibyte() {
-    // A string of as many spaces as fit between its quotes, which start at 0 and end at `last`.
+    // A module that answers a JSON string of `len` bytes: a quote at byte 0, a quote at `last`, and
+    // spaces between them.
     let answers = |len: u32| {
         let last = len - 1;
         let head = r#"(memory (export "memory") 17)
@@ -415,7 +417,7 @@ fn where_the_arguments_may_go() {
             format!("`alloc` gave 2 bytes at {given}, outside its memory of 65536 bytes")
         );
     }
-    // The last two bytes. It answers with them.
+    // The arguments `{}` fit into the last two bytes of the memory. The module answers with them.
     let head = r#"(memory (export "memory") 1)
         (func (export "alloc") (param i32) (result i32) (i32.const 65534))"#;
     let module = with_f(head, "any", "(i64.const 0xfffe_00000002)");
@@ -424,7 +426,7 @@ fn where_the_arguments_may_go() {
 
 #[test]
 fn arguments_are_checked_and_sorted() {
-    // Answers with its arguments.
+    // `f` answers with its arguments.
     let f = r#"(func (export "f") (param $ptr i32) (param $len i32) (result i64)
         (i64.extend_i32_u (local.get $len)))"#;
     let described =
@@ -446,7 +448,7 @@ fn arguments_are_checked_and_sorted() {
 
 #[test]
 fn nothing_is_left_between_two_calls() {
-    // Counts its calls in a global and in the memory, and answers with the sum.
+    // `f` counts its calls in a global and in the memory. Its answer is 1 only if both start at zero.
     let head = format!("{BASICS} (global $calls (mut i32) (i32.const 0))");
     let body = r#"
         (global.set $calls (i32.add (global.get $calls) (i32.const 1)))
@@ -477,7 +479,8 @@ fn two_threads_call_at_once() {
     });
 }
 
-/// Compiling it takes no steps, so these limits alone keep a module from holding heph up.
+/// The limit on steps does not apply to compiling. Without the limits tested here, a module could keep
+/// heph busy with compiling it.
 #[test]
 fn a_module_with_too_much_to_compile_is_refused() {
     let with = |globals: usize| {

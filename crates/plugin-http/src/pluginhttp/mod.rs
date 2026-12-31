@@ -22,10 +22,10 @@
 //! literal one gets at parse. `heph.gh.release_asset` uses it to fetch a
 //! private asset by the API URL its release JSON names.
 //!
-//! Fetching is a side-effect-free, content-addressed step like any other target:
-//! `sha256` (when set) is verified before the target succeeds — a mismatched
-//! file is removed again — so a changed remote asset fails the build closed
-//! instead of poisoning the cache.
+//! Fetching is a side-effect-free, content-addressed step like any other target.
+//! `sha256` (when set) is verified before the target succeeds, and a mismatched
+//! file is removed again. So a changed remote asset fails the build and never
+//! reaches the cache.
 
 use anyhow::Context as _;
 use async_trait::async_trait;
@@ -115,12 +115,12 @@ struct HttpFetchSpec {
     /// `~/.netrc` is not read.
     ///
     /// Not an input: nothing about a credential reaches the cache key. So a
-    /// credential-gated fetch is only as cacheable as it is pinned — without
+    /// credential-gated fetch is only as cacheable as it is pinned: without
     /// `sha256`, two identities served different bytes would share one entry.
     /// Set `sha256`, or `cache = False`, or `unpinned = True` (see there).
     credentials: Vec<String>,
     /// Caching for the fetched file. Defaults to on for both the local and
-    /// remote cache — a fetch is content-addressed (pinned by `sha256`), so it
+    /// remote cache: a fetch is content-addressed (pinned by `sha256`), so it
     /// is safe to share. `cache = False` disables both tiers; the dict form
     /// `{enabled, remote, history}` toggles them independently (e.g.
     /// `cache = {"remote": False}` keeps the fetch local-only).
@@ -165,8 +165,8 @@ impl Hash for HttpFetchDef {
         self.sha256.hash(state);
         self.out.hash(state);
         self.executable.hash(state);
-        // Only when set, so a target without headers keeps the key it had
-        // before they existed.
+        // Only when set, so a target without headers keeps the key that an older
+        // heph, which has no `headers`, gives it.
         if !self.headers.is_empty() {
             self.headers.hash(state);
         }
@@ -649,7 +649,7 @@ fn remove_partial(dest: &std::path::Path) {
 
 /// The file name a URL fetches to: its last path segment, minus any `?query` /
 /// `#fragment`. `None` when that segment is empty (`https://x/`, a bare host, a
-/// path ending in `/`) — there is nothing to name the output after, so the target
+/// path ending in `/`): there is nothing to name the output after, so the target
 /// must say `out` itself.
 fn file_name_of(url: &str) -> Option<String> {
     // Drop the scheme so `https://host` (authority only, no path) has no segment
@@ -667,7 +667,7 @@ fn file_name_of(url: &str) -> Option<String> {
 /// - `${src:}` is a sandbox path, which no URL names.
 /// - `${runtime_read:}` is kept out of the cache key, and a url selects what
 ///   is fetched: a key that does not move with it would serve one url's
-///   download for another (a label, never a selector).
+///   download for another.
 /// - `${resource:}` is this run's allotment, and an output must not depend on
 ///   it (`docs/RESOURCES.md`).
 fn check_deferred_url(raw: &str) -> anyhow::Result<()> {
@@ -711,8 +711,8 @@ fn check_resolved_url(url: &str) -> anyhow::Result<()> {
         "resolved to an empty value: the producer's output file is empty"
     );
     // The value is quoted as a url is everywhere, without its userinfo, query
-    // or fragment (`hfetch::redact_url`); a resolved value is not a secret
-    // otherwise (U20).
+    // or fragment (`hfetch::redact_url`). The rest of a resolved value is not a
+    // secret.
     let shown = hfetch::redact_url(url);
     anyhow::ensure!(
         !url.chars().any(|c| c.is_whitespace() || c.is_control()),
@@ -814,7 +814,7 @@ impl<T> Drop for Feed<'_, T> {
 ///
 /// Every way out (end of body, failure, cancel) drops the sender, which ends
 /// the writer once its last job has finished, and this returns only once the
-/// writer has ended — so the caller can remove what it wrote without racing it.
+/// writer has ended, so the caller can remove what it wrote without racing it.
 /// A transfer that did not receive the whole body marks itself abandoned
 /// first, and the writer starts no further job: the file is about to be
 /// removed, so writing the queued batch or hashing it would only take a
@@ -937,7 +937,7 @@ fn set_executable(_dest: &std::path::Path) -> anyhow::Result<()> {
 /// Compare the fetched bytes' `got` SHA-256 against the `expected` one. An empty
 /// `expected` (no `sha256` on the target) fetches **unverified**:
 /// [`Checked::Unpinned`], which `run` may warn about (see
-/// [`unverified_warning`]). A mismatch fails closed.
+/// [`unverified_warning`]). A mismatch is an error.
 fn verify_checksum(expected: &str, got: &str, url: &str) -> anyhow::Result<Checked> {
     if expected.is_empty() {
         return Ok(Checked::Unpinned {
@@ -958,7 +958,7 @@ fn verify_checksum(expected: &str, got: &str, url: &str) -> anyhow::Result<Check
 ///
 /// - the bytes were not checked against a `sha256` ([`Checked::Unpinned`]);
 /// - the target is cached (`cached`): a cached unverified fetch stores
-///   whatever the server served that day as the target's content. An uncached
+///   whatever the server sent at that time as the target's content. An uncached
 ///   one (`cache = False`) is fetched again on every run, and a warning there
 ///   would fire on every run;
 /// - the target does not say `unpinned = True` (`declared_unpinned`): its
@@ -980,8 +980,6 @@ mod tests {
     use hplugin::provider::TargetSpec;
     use std::collections::HashMap;
 
-    /// `run` warns about an unverified fetch only when it is cached and not
-    /// declared `unpinned`.
     #[test]
     fn warns_about_an_unverified_fetch_only_when_cached_and_not_declared_unpinned() {
         let unpinned = Checked::Unpinned {
@@ -1137,9 +1135,9 @@ mod tests {
     }
 
     /// Cancelling mid-transfer stops the download: the run returns at once,
-    /// the server sees its connection closed, and no partial file is left.
-    /// The download used to run on a blocking thread the token could not
-    /// reach, so it held the connection until the body ended or timed out.
+    /// the server sees its connection closed, and no partial file is left. A
+    /// download on a blocking thread, which the token cannot reach, would hold
+    /// the connection until the body ended or timed out.
     #[tokio::test]
     async fn cancel_mid_transfer_closes_the_connection_and_removes_the_file() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
@@ -1157,7 +1155,7 @@ mod tests {
             let _ = std::io::Write::write_all(&mut sock, head.as_bytes());
             let _ = std::io::Write::write_all(&mut sock, &[0u8; 64 * 1024]);
             let _ = sent_tx.send(());
-            // Blocks until the client closes its end (EOF) — or never.
+            // Blocks until the client closes its end (EOF), or forever.
             let closed = matches!(std::io::Read::read(&mut sock, &mut buf), Ok(0) | Err(_));
             let _ = closed_tx.send(closed);
         });
@@ -1236,7 +1234,7 @@ mod tests {
     }
 
     /// Every byte received reaches the disk while the network stalls. Bytes
-    /// that arrived while the writer was busy used to wait in the transfer for
+    /// that arrive while the writer is busy must not wait in the transfer for
     /// the next chunk, which a stalled network never sends.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_stalled_body_reaches_the_disk_in_full() {
@@ -1273,9 +1271,9 @@ mod tests {
 
     /// A cancelled download starts no further blocking job: its file is about
     /// to be removed, so flushing and hashing it would only take a slot. With
-    /// every slot held, the cancel still returns at once. The writer used to
-    /// queue `finish` for a slot, and the fetch waited for it before removing
-    /// the file.
+    /// every slot held, the cancel still returns at once. If the writer queued
+    /// `finish` for a slot, the fetch would wait for it before removing the
+    /// file.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_cancelled_download_starts_no_blocking_job() {
         let url = serve_endless(0);
@@ -1348,17 +1346,17 @@ mod tests {
             .await
             .expect_err("a cancelled fetch fails");
         assert!(format!("{err:#}").contains("cancelled"), "got: {err:#}");
-        // A job still running after the fetch returned would create the file
-        // now; give it the time to.
+        // Give a job that still runs after the fetch returned the time to
+        // create the file.
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         assert!(!dest.exists(), "a cancelled download must not leave a file");
     }
 
     /// A download waiting on the network holds no blocking slot. With as many
     /// stalled downloads in flight as there are slots, another blocking job
-    /// still runs at once. The writer used to park in its slot for the whole
-    /// transfer, so a few slow downloads starved cache IO, sqlite reads and
-    /// Starlark evaluation of every slot.
+    /// still runs at once. If the writer kept its slot for the whole transfer,
+    /// a few slow downloads would leave no slot for cache IO, sqlite reads and
+    /// Starlark evaluation.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn stalled_downloads_hold_no_blocking_slot() {
         let n = hcore::blocking::concurrency_limit();
@@ -1375,9 +1373,9 @@ mod tests {
                 fetch_until_cancelled(&url, Default::default(), "", false, &dest, &ctoken).await
             });
         }
-        // Every download has created its file and now waits on a body that
-        // never ends. Waiting for the file, not for bytes in it: a writer that
-        // kept its slot for the whole transfer created the file inside that
+        // Every download creates its file, then waits on a body that never
+        // ends. This waits for the file, not for bytes in it: a writer that
+        // keeps its slot for the whole transfer creates the file inside that
         // slot too, so it fails the assertion below rather than this wait.
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
             for dest in &dests {
@@ -1466,8 +1464,8 @@ mod tests {
         assert_eq!(heavy.hash, plain.hash);
     }
 
-    /// `out` defaults to the URL's last segment — the name the server serves the
-    /// file under — and is written under the target's package.
+    /// `out` defaults to the URL's last segment, the name the server serves the
+    /// file under, and is written under the target's package.
     #[tokio::test]
     async fn parse_defaults_out_to_the_urls_last_segment() {
         let config = HashMap::from([(
@@ -1554,10 +1552,12 @@ mod tests {
         assert!(format!("{err:#}").contains("set `out`"), "got: {err:#}");
     }
 
-    /// A literal url's def hash, as a literal: every target that has one must
-    /// keep its key (and its remote-cache entries). The url is what the old `{goos}`/`{{v}}` template rendered to on
-    /// `@goos=linux`, so the pin also shows a target moved off that template
-    /// (onto `${param:goos}`) keeps its key.
+    /// The def hash of a literal url, pinned as a literal: every target that has
+    /// one must keep its key (and its remote-cache entries).
+    ///
+    /// An older heph rendered `{goos}`/`{{v}}` templates in a url. This url is
+    /// what such a template gave on `@goos=linux`, so the pin also shows that a
+    /// target moved from it to `${param:goos}` keeps its key.
     #[tokio::test]
     async fn a_literal_url_keeps_its_def_hash() {
         let config = HashMap::from([
@@ -1582,9 +1582,9 @@ mod tests {
             "https://x/linux/tool_{v}"
         );
 
-        // A def serialized before `url` was deferrable (a cdylib host's
-        // `raw_def` bytes, a cached def) still reads: `Deferred` is
-        // `serde(transparent)`, so the url is the same plain string.
+        // A def serialized by an older heph, whose `url` is not deferrable (a
+        // cdylib host's `raw_def` bytes, a cached def), still reads: `Deferred`
+        // is `serde(transparent)`, so the url is the same plain string.
         let old = TargetDef {
             raw_def: Arc::new(
                 hplugin::driver::targetdef::RawDefBytes::from_json_slice(
@@ -1809,8 +1809,7 @@ mod tests {
 
     /// Parse refuses a URL credentials cannot be sent to safely: one naming
     /// its own user (two identities, the client picking), or plain http to a
-    /// host off this machine. Neither is the target's business without
-    /// `credentials`.
+    /// host off this machine. Without `credentials`, both are accepted.
     #[tokio::test]
     async fn credentials_refuse_userinfo_and_cleartext() {
         for (url, wants) in [
@@ -1993,8 +1992,9 @@ mod tests {
     }
 
     /// Every refusal of a resolved url, with or without credentials, names the
-    /// reference as written and the value it resolved to (not a secret, U20),
-    /// but never a url's password or query (credential material, I7).
+    /// reference as written and the value it resolved to, which is not a
+    /// secret. It never shows a url's password or query, which are credential
+    /// material.
     #[tokio::test]
     async fn http_url_error_quotes_value_without_password() {
         let gated = parse_deferred(
@@ -2271,8 +2271,9 @@ mod tests {
             .target_def)
     }
 
-    /// Headers are part of the target's identity, spelled any case; a target
-    /// without them keeps the key it had before they existed.
+    /// Headers are part of the target's identity, spelled any case. A target
+    /// without them keeps the key that an older heph, which has no `headers`,
+    /// gives it.
     #[tokio::test]
     async fn headers_are_hashed_case_insensitively() {
         let plain = parse_with_headers(&[]).await.expect("parse");
@@ -2289,10 +2290,10 @@ mod tests {
         assert_eq!(a.hash, b.hash, "header names are case-insensitive");
         assert_ne!(a.hash, c.hash, "a header value moves the key");
 
-        // Pinned from before `headers` existed: the url/sha256/out/executable
-        // hash of this target must not move. `unpinned` only silences
-        // warnings, and `refresh` only words an error, so they move no key
-        // either.
+        // The pin comes from a heph without `headers`: the
+        // url/sha256/out/executable hash of this target must not move.
+        // `unpinned` only silences warnings, and `refresh` only words an error,
+        // so they move no key either.
         let mut h = DebugHasher::new(Xxh3Default::new(), || "pin".to_string());
         HttpFetchDef {
             url: Deferred::new("https://x/tool"),
@@ -2381,7 +2382,7 @@ mod tests {
 
     /// A redirect to another origin (here another port) does not carry the
     /// credential, so a CDN a release asset redirects to never sees it; a
-    /// redirect within the origin does. Ours to pin, not only reqwest's: a
+    /// redirect within the origin does. reqwest does this by default, but a
     /// redirect policy set on the client would silently change it.
     #[tokio::test]
     async fn a_cross_origin_redirect_drops_the_credential() {

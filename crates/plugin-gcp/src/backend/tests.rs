@@ -62,9 +62,9 @@ fn store_debug(req: &OpenRequest) -> String {
     format!("{:?}", backend.store())
 }
 
-/// Every variable that would have signed a `gs://` cache before it took only
-/// its credential: the ambient `GOOGLE_*` settings, and an Application
-/// Default Credentials file where gcloud writes it under the handed `HOME`.
+/// Everything in an environment that object_store could sign with: the ambient
+/// `GOOGLE_*` settings, and an Application Default Credentials file where
+/// gcloud writes it under the handed `HOME`.
 /// The home is returned to keep it alive.
 fn ambient_signing(dir: &std::path::Path) -> (Vec<(String, String)>, String) {
     let adc = dir.join("adc.json");
@@ -100,10 +100,10 @@ fn the_declaration_serves_gs_with_bearer_material() {
 }
 
 /// The plugin half of `a_dlopened_backend_round_trips`: every operation
-/// against a GCS XML API, a 0-byte object and one big enough to go up in
-/// parts included, located by the handed `HEPH_GCS_*` namespace and signed
-/// with exactly the cache credential's bearer token, on every request. The
-/// backend is as heph has it over the plugin interface.
+/// against a GCS XML API, including a 0-byte object and one big enough to be
+/// uploaded in parts. The handed `HEPH_GCS_*` namespace locates the store, and
+/// every request is signed with exactly the cache credential's bearer token.
+/// The backend is as heph has it over the plugin interface.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_backend_round_trips_through_the_seam() {
     let host = linked_backend();
@@ -280,9 +280,9 @@ async fn a_private_bucket_refusing_an_unsigned_cache_is_an_auth_failure() {
 }
 
 /// A setting in heph's own namespaces that would choose who signs is refused
-/// on a cache naming no credential, typed and as a refused credential, naming
-/// the variable: it was set for heph on purpose, and only `credential:`
-/// signs.
+/// on a cache naming no credential. The error is typed as a refused credential
+/// and names the variable. Someone set it for heph on purpose, and only
+/// `credential:` signs.
 #[tokio::test]
 async fn a_heph_signing_setting_without_a_credential_is_refused() {
     for name in [
@@ -328,9 +328,9 @@ fn signs_classifies_only_location_as_not_signing() {
     }
 }
 
-/// I14's gcs row: a `gs://` cache takes `bearer` material only. Core checks
-/// the kind first; material without a token is still refused here, as a
-/// refused credential, naming what it lacks.
+/// A `gs://` cache takes `bearer` material only. Core checks the kind first;
+/// material without a token is still refused here, as a refused credential,
+/// naming what it lacks.
 #[tokio::test]
 async fn a_cache_kind_must_fit_its_scheme() {
     let fake = FakeGcs::start(BUCKET).await;
@@ -406,8 +406,8 @@ async fn endpoint_or_region_on_gs_is_rejected() {
     assert!(format!("{e:#}").contains("`region`"), "{e:#}");
 }
 
-/// GCS's https host stays a plain HTTP cache, as it always was: the
-/// backend claims no https host.
+/// The backend claims no https host, so existing configs that use GCS's https
+/// host as a plain HTTP cache keep working.
 #[test]
 fn it_claims_no_https_host() {
     let decl = GcsBackend.declaration();
@@ -619,10 +619,10 @@ async fn no_error_holds_the_login_of_an_endpoint() {
     tells_no_secret(&e.err().expect("refused"), "port");
 }
 
-/// An endpoint's query reaches the store as it always has: ahead of the
-/// object's path, since the client library appends that to the endpoint's
-/// text. A listing has a query of its own, which replaces it. A user part and
-/// a fragment reach nobody.
+/// An endpoint's query reaches the store ahead of the object's path, because
+/// the client library appends the path to the endpoint's text. A listing has a
+/// query of its own, which replaces it. A user part and a fragment are never
+/// sent.
 #[tokio::test]
 async fn an_endpoints_query_is_sent_as_written() {
     let fake = FakeGcs::start(BUCKET).await;
@@ -653,9 +653,10 @@ async fn an_endpoints_query_is_sent_as_written() {
     );
 }
 
-/// The query is sent, and object_store quotes each request's URL, so it is
-/// hidden in the errors of a store that refuses, fails or is not there, and
-/// in the store's debug output. What it stood in stays, and so does the kind.
+/// The query is sent, and object_store quotes each request's URL. So the query
+/// is hidden in the errors of a store that refuses, fails or is not there, and
+/// in the store's debug output. The text around it stays, and so does the
+/// error's kind.
 #[tokio::test]
 async fn no_error_holds_the_query_of_an_endpoint() {
     let fake = FakeGcs::start(BUCKET).await;

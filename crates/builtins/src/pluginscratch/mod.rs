@@ -1,22 +1,21 @@
 //! The `scratch` driver: declares a named, mutable, non-hermetic cache directory
 //! that persists across runs and is shared by every target referencing it.
 //!
-//! A scratch directory is state carried between runs to make a build *faster*,
-//! under one invariant that everything else here follows from:
+//! A scratch directory is state carried between runs to make a build *faster*.
+//! One invariant holds, and everything else here follows from it:
 //!
 //! > A target must produce identical outputs whether its scratch directories are
 //! > warm, cold, or absent. Losing one is always a slowdown and never a wrong
 //! > answer.
 //!
-//! This driver is only the **declaration**. It has no inputs, no outputs, never
-//! executes, and is never cached as a target — `parse` returns a def and `run` is
-//! unreachable. The storage, locking and lineage that make a declaration mean
-//! something live in the engine; see `docs/SCRATCH.md`.
+//! This driver is only the **declaration**. It has no inputs and no outputs, its
+//! `run` does nothing, and it is never cached as a target. The storage, locking
+//! and lineage are in the engine; see `docs/SCRATCH.md`.
 //!
-//! Declaring it as a target rather than inline at each use site is what makes
-//! sharing work: the settings exist in exactly one place, so two consumers cannot
-//! disagree about a slot's `access` or `version`, and the addr gives packages,
-//! visibility and `heph query revdeps` for free.
+//! A scratch is a target, not a setting at each use site, so its settings exist
+//! in exactly one place. Two consumers cannot disagree about a slot's `access` or
+//! `version`. The addr also gives it a package, visibility and
+//! `heph query revdeps`.
 
 use crate::raw_file::hash_field;
 use anyhow::Context as _;
@@ -36,25 +35,25 @@ pub const DRIVER_NAME: &str = "scratch";
 
 /// How concurrent consumers of one slot are ordered.
 ///
-/// The engine holds a keyed cross-process lock per slot; this decides whether a
+/// The engine holds a cross-process lock per slot. This decides whether a
 /// consumer takes it for read or for write.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub enum Access {
-    /// One consumer at a time. The safe default: a read-modify-write cache with
-    /// no concurrency story of its own.
+    /// One consumer at a time. The safe default, for a read-modify-write cache
+    /// that does not handle concurrent access itself.
     Exclusive,
-    /// Concurrent consumers permitted — "trust the tool". Only for caches that are
-    /// safe under concurrent access *by construction*, which heph cannot check.
+    /// Concurrent consumers. Only for caches that are safe under concurrent access
+    /// *by construction*, which heph cannot check.
     ///
-    /// Go's build cache is the motivating case: it is content-addressed and
-    /// self-verifying, and concurrent access is what `go build -p N` already does.
-    /// Forcing it to `Exclusive` would serialize an entire Go build.
+    /// Go's build cache is an example. It is content-addressed and self-verifying,
+    /// and `go build -p N` already accesses it concurrently. `Exclusive` would
+    /// serialize an entire Go build.
     Shared,
 }
 
-/// Decoded by hand rather than `#[derive(SpecEnum)]`, whose generic "expected
-/// one of" would drop what each mode means; the schema still comes from the
-/// same table as the parse.
+/// Decoded by hand rather than with `#[derive(SpecEnum)]`, whose generic
+/// "expected one of" error would not say what each mode means. The schema still
+/// comes from the same table as the parse.
 impl FromSpecValue for Access {
     fn from_spec_value(v: &Value) -> anyhow::Result<Self> {
         Self::parse(&String::from_spec_value(v)?)
@@ -95,42 +94,40 @@ impl Access {
 /// Config for a `scratch` target. `#[derive(Spec)]` provides the parser and the
 /// LSP schema.
 ///
-/// Every field describes **the cache**, never a particular consumer — which is
-/// why referencing a scratch takes no configuration at all.
+/// Every field describes **the cache**, never a particular consumer, so a
+/// reference to a scratch takes no configuration at all.
 #[derive(Spec, Debug)]
 struct ScratchSpec {
     /// Where the directory is mounted in a consuming target's sandbox, relative to
-    /// that target's cwd. The same for every consumer: a cache's location is part
-    /// of what it is, because tools bake absolute paths into their entries.
+    /// that target's cwd. It is the same for every consumer, because tools write
+    /// absolute paths into their cache entries.
     ///
-    /// **Optional.** Omit it when the tool finds the cache through `env` alone —
-    /// which is most of them. Without a mount the directory is never placed in
-    /// the tree at all, so no output can collect it and no dependency can be
-    /// shadowed by it; the two failure modes a mount has to be guarded against
-    /// simply cannot arise. Declare a `path` only when a tool insists on a
-    /// conventional location in its working directory.
+    /// **Optional.** Omit it when the tool finds the cache through `env` alone, as
+    /// most tools do. Without a mount the directory is never placed in the tree, so
+    /// no output can collect it and it can hide no dependency. Declare a `path`
+    /// only when a tool needs a conventional location in its working directory.
     path: String,
     /// Environment variable a consumer reads the directory's path from. Defaults
     /// to `SCRATCH_<NAME>`. Set it to the tool's own variable (`GOCACHE`,
     /// `CCACHE_DIR`) so consumers need no wiring of their own.
     #[spec(ty = ParamType::String)]
     env: Option<String>,
-    /// `"exclusive"` (default) — one consumer at a time. `"shared"` — concurrent,
-    /// for a cache that is safe under concurrent access by construction.
+    /// `"exclusive"` (default): one consumer at a time. `"shared"`: concurrent
+    /// consumers, for a cache that is safe under concurrent access by construction.
     access: Option<Access>,
-    /// Everything the contents depend on, beyond the declaring address —
-    /// **the whole of it**. Two declarations sharing an addr share a directory
-    /// if and only if they agree here.
+    /// **Everything** the contents depend on, beyond the declaring address. Two
+    /// declarations with the same addr share a directory if and only if they
+    /// agree here.
     ///
     /// heph does not guess. If a cache is specific to the host, say so with
-    /// `heph.core.os()` / `heph.core.arch()`; if it is specific to a toolchain
+    /// `heph.core.os()` / `heph.core.arch()`. If it is specific to a toolchain
     /// release, a target triple, or a set of build tags, put those in too. An
     /// empty `version` (the default) declares a cache portable across every
-    /// machine — which is right for a content-addressed blob store or a
+    /// machine. That is right for a content-addressed blob store or a
     /// package-manager download cache, and wrong for a compiler cache.
     ///
-    /// It doubles as the cache-bust handle: changing it yields a fresh, empty
-    /// slot and invalidates no cached result.
+    /// Change it to start from a fresh, empty slot. That invalidates no cached
+    /// result.
     ///
     /// ```python
     /// version = heph.core.os() + "/" + heph.core.arch()   # host-specific
@@ -141,9 +138,8 @@ struct ScratchSpec {
     /// Whether the slot may be pulled from the remote cache automatically and
     /// published to it by `heph tool scratch push`.
     remote: bool,
-    /// Per-slot size cap (e.g. `"10GiB"`). Over it the slot is dropped whole
-    /// rather than trimmed — heph cannot know which of a foreign tool's entries
-    /// are hot, and guessing would degrade the cache while claiming to manage it.
+    /// Per-slot size cap (e.g. `"10GiB"`). A slot over it is dropped whole, not
+    /// trimmed, because heph cannot know which of a tool's entries matter most.
     /// Omit to use the configured default.
     #[spec(ty = ParamType::String)]
     max_size: Option<String>,
@@ -152,9 +148,8 @@ struct ScratchSpec {
 /// A parsed scratch declaration.
 ///
 /// Public because the engine reads these settings when a consumer references the
-/// target — but note it reads them from the *spec config*, not from here: a
-/// `raw_def` is opaque to the host by contract. This type is the driver's own
-/// validated view, and the single place the parsing/validation rules live.
+/// target. It gets them from the *spec config* with [`parse_declaration`], not
+/// from the target's `raw_def`, which is opaque to the host by contract.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct ScratchDef {
     /// Mount point, or empty for an env-var-only cache. See [`ScratchSpec::path`].
@@ -188,10 +183,10 @@ pub fn default_env_name(name: &str) -> String {
 
 /// Reject a mount path that would escape the sandbox or collide with its root.
 ///
-/// Checked on the *declaration* so it is reported once at the source rather than
-/// once per consumer. A scratch mount is a symlink pointing out of the sandbox;
-/// letting it be absolute or `..`-relative would put that symlink anywhere on the
-/// machine, and letting it be `.` would replace the target's whole workspace.
+/// Checked on the *declaration*, so it is reported once at the source rather than
+/// once per consumer. A scratch mount is a symlink that points out of the sandbox.
+/// An absolute or `..`-relative path would put that symlink anywhere on the
+/// machine, and `.` would replace the target's whole workspace.
 fn validate_path(path: &str) -> anyhow::Result<()> {
     if std::path::Path::new(path).is_absolute() {
         anyhow::bail!(
@@ -229,12 +224,11 @@ fn validate_path(path: &str) -> anyhow::Result<()> {
 
 /// Parse and validate a scratch declaration straight from a target spec.
 ///
-/// The engine calls this when a consumer references a scratch: it needs the
+/// The engine calls this when a consumer references a scratch. It needs the
 /// declaration's `path`, `env` and `access` to mount and lock the directory, and
-/// a `raw_def` is opaque to the host by contract. Reading the spec config — which
-/// *is* host-visible — through the same function the driver uses keeps one
-/// implementation of the parsing and validation rules, so the host and the driver
-/// can never disagree about what a declaration means.
+/// a `raw_def` is opaque to the host by contract. The host does see the spec
+/// config. The driver uses this function too, so the host and the driver can
+/// never disagree about what a declaration means.
 pub fn parse_declaration(spec: &hplugin::provider::TargetSpec) -> anyhow::Result<ScratchDef> {
     let parsed = ScratchSpec::from(&spec.config).context("parse scratch config")?;
     ScratchDef::from_spec(parsed, &spec.addr.name)
@@ -255,7 +249,7 @@ impl ScratchDef {
             Some(e) => e,
             None => default_env_name(target_name),
         };
-        // Rejected here rather than ignored at acquisition: a cap that silently
+        // Rejected here rather than ignored at acquisition. A cap that silently
         // does nothing is worse than no cap, because the author believes the
         // cache is bounded.
         if let Some(max) = &spec.max_size {
@@ -299,12 +293,12 @@ impl hplugin::driver::Driver for Driver {
         // The def hash covers the declaration so that `heph inspect` and the
         // graph see a target that changes when its config does. It does NOT reach
         // any consumer's `hashin`: a scratch is referenced with `hashed: false`,
-        // precisely because a target's outputs must be identical whether its
-        // scratch is warm, cold, or absent. Folding this in would mean a `version`
-        // bump rebuilt the world for no correctness gain.
+        // because a target's outputs must be identical whether its scratch is
+        // warm, cold, or absent. Otherwise a `version` bump would rebuild every
+        // consumer, and make no result more correct.
         //
-        // Not the address either, though it says which cache this is: the
-        // engine's store takes it from the target, never from this hash.
+        // The address is not in it, though it says which cache this is. The
+        // engine's store takes the address from the target, never from this hash.
         let mut h = Xxh3::new();
         hash_field(&mut h, def.path.as_bytes());
         hash_field(&mut h, def.env.as_bytes());
@@ -322,9 +316,8 @@ impl hplugin::driver::Driver for Driver {
                 raw_def: Arc::new(def),
                 hash,
                 // Never cached as a target (the default `CacheConfig::off()`):
-                // there is nothing to cache. The directory it names is managed
-                // by the engine's scratch store, which is a different thing
-                // with a different lifetime.
+                // there is nothing to cache. The engine's scratch store manages
+                // the directory it names, with a lifetime of its own.
                 ..Default::default()
             },
         })
@@ -345,15 +338,12 @@ impl hplugin::driver::Driver for Driver {
         _req: RunRequest<'a, 'io>,
         _ctoken: &(dyn Cancellable + Send + Sync),
     ) -> anyhow::Result<RunResponse> {
-        // Reachable, and not an error: resolving a declaration directly
-        // (`heph run //build:gocache`) executes it like any other target. Zero
-        // outputs is a supported shape — it is how a no-output gate target
-        // registers a cache hit — so the right answer is to produce nothing and
-        // succeed, not to fail.
+        // Reachable, and not an error: `heph run //build:gocache` executes a
+        // declaration like any other target. A target may have no outputs, so
+        // this produces nothing and succeeds.
         //
-        // A declaration is inert by construction: no inputs to read, no outputs
-        // to write, no command to spawn. Everything a scratch *does* happens in
-        // the engine, on behalf of the targets that reference it.
+        // Everything a scratch *does* happens in the engine, for the targets
+        // that reference it.
         Ok(RunResponse::default())
     }
 
@@ -398,11 +388,11 @@ mod tests {
     fn defaults_are_the_conservative_ones() {
         let d = parse(&[("path", s(".cache/go-build"))], "gocache").expect("parse");
         assert_eq!(d.path, ".cache/go-build");
-        // Exclusive, because a cache with no stated concurrency story gets the
-        // safe treatment.
+        // Exclusive, because nothing says that the cache is safe under
+        // concurrent access.
         assert_eq!(d.access, Access::Exclusive);
-        // os_arch, because restoring a host-specific cache onto the wrong host is
-        // the one mistake here that is not merely slow.
+        // Not remote, because a host-specific cache restored onto the wrong host
+        // can do worse than slow a build down.
         assert!(!d.remote);
         assert_eq!(d.version, "");
         assert_eq!(d.max_size, None);
@@ -443,9 +433,10 @@ mod tests {
         assert_eq!(default_env_name("gocache"), "SCRATCH_GOCACHE");
         assert_eq!(default_env_name("go-cache"), "SCRATCH_GO_CACHE");
         assert_eq!(default_env_name("go.cache"), "SCRATCH_GO_CACHE");
-        // Non-ASCII collapses rather than leaking bytes into an env var name.
+        // A non-ASCII character becomes `_`: its bytes must not reach the name
+        // of an environment variable.
         assert_eq!(default_env_name("café"), "SCRATCH_CAF_");
-        // The prefix is what keeps a leading digit valid.
+        // The prefix keeps a leading digit valid.
         assert_eq!(default_env_name("2fast"), "SCRATCH_2FAST");
     }
 
@@ -483,14 +474,14 @@ mod tests {
     }
 
     /// `version` is the *whole* of a slot's identity beyond its addr, so the
-    /// default has to be the portable one. heph knowing the host and folding it
-    /// in silently would be a guess about a cache it knows nothing about — and a
-    /// closed set of guesses (os, arch) could never express a toolchain release,
-    /// a target triple, or a set of build tags anyway.
+    /// default has to be the portable one. If heph added the host silently, it
+    /// would guess about a cache it knows nothing about. The os and arch could
+    /// also never express a toolchain release, a target triple, or a set of
+    /// build tags.
     #[test]
     fn version_is_empty_by_default_and_carries_whatever_the_author_puts_there() {
         assert_eq!(parse(&[("path", s("c"))], "n").expect("parse").version, "");
-        // Whatever it is, it is opaque — heph never parses or interprets it.
+        // It is opaque: heph never parses or interprets it.
         let d = parse(
             &[("path", s("c")), ("version", s("linux/amd64/go1.27"))],
             "n",
@@ -508,8 +499,8 @@ mod tests {
         assert!(msg.contains("exclusive") && msg.contains("shared"), "{msg}");
     }
 
-    /// The env-var-only form: no mount, so nothing is placed in the tree and the
-    /// two failure modes a mount must be guarded against cannot arise.
+    /// The env-var-only form has no mount, so nothing is placed in the tree: no
+    /// output can collect the directory, and it can hide no dependency.
     #[test]
     fn a_scratch_without_a_path_is_the_env_var_only_form() {
         let d = parse(&[("env", s("GOMODCACHE"))], "modcache").expect("parse");
@@ -517,8 +508,7 @@ mod tests {
         assert_eq!(d.env, "GOMODCACHE");
     }
 
-    /// A path that *is* given is still validated — omitting one is a choice, a
-    /// malformed one is a mistake.
+    /// To omit the path is a choice, but a malformed path is a mistake.
     #[test]
     fn a_given_path_is_still_validated() {
         for bad in ["/abs", "../escape", "."] {
@@ -548,8 +538,8 @@ mod tests {
         }
     }
 
-    /// `a/../b` never leaves the workspace, so it is allowed — the check is about
-    /// escaping, not about spelling.
+    /// `a/../b` never leaves the workspace, so it is allowed. The check refuses an
+    /// escape, not a spelling.
     #[test]
     fn a_path_that_re_enters_is_allowed() {
         let d = parse(&[("path", s("a/../b"))], "n").expect("parse");
@@ -602,8 +592,8 @@ mod tests {
         Ok(res.target_def)
     }
 
-    /// A declaration is inert: nothing to build, nothing to cache, nothing to
-    /// materialize. Everything a scratch *does* is the engine's job.
+    /// A declaration has nothing to build and nothing to cache. The engine does
+    /// everything that a scratch *does*.
     #[tokio::test]
     async fn a_declaration_has_no_inputs_outputs_or_cache() {
         let def = parse_def(&[("path", s("c"))], "gocache")
@@ -639,8 +629,8 @@ mod tests {
         }
     }
 
-    /// Two declarations whose fields are one text cut in other places are two
-    /// declarations.
+    /// Two declarations whose fields join to the same text, but split it at
+    /// different places, have different def hashes.
     #[tokio::test]
     async fn fields_do_not_run_together_in_the_def_hash() {
         for (a, b) in [
@@ -697,9 +687,8 @@ mod tests {
         assert_eq!(mk("go").await, mk("rust").await);
     }
 
-    /// Resolving a declaration directly is legal — the engine executes any target
-    /// asked for, and zero outputs is a supported shape. It must produce nothing
-    /// and succeed.
+    /// The engine executes any target it is asked for, a declaration too, and a
+    /// target may have no outputs. The run must produce nothing and succeed.
     #[tokio::test]
     async fn running_a_declaration_produces_nothing_and_succeeds() {
         use hplugin::driver::Driver as _;

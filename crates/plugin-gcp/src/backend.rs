@@ -1,8 +1,8 @@
 //! The gcp plugin's remote cache backend: `gs://` caches on Google Cloud
 //! Storage, over the `cache-objstore` kit's object_store backend.
 //!
-//! Core keeps the cache's keys, manifests, codec and breaker (D16); this only
-//! builds the GCS store for a cache URI and hands back the kit's
+//! Core keeps the cache's keys, manifests, codec and circuit breaker. This
+//! module only builds the GCS store for a cache URI and returns the kit's
 //! [`ObjStoreBackend`]. What it decides:
 //!
 //! - **Who signs.** A cache that names a credential signs with that
@@ -85,9 +85,9 @@ impl CacheBackendFactory for GcsBackend {
             accepts: vec!["bearer".to_owned()],
             env_namespace: GCS_ENV_PREFIX.to_owned(),
             kind_label: "gcs".to_owned(),
-            // None: `https://storage.googleapis.com/<bucket>/…` has always
-            // been a plain HTTP cache (a public bucket read unsigned), and
-            // claiming the host would refuse a config that works today.
+            // None: `https://storage.googleapis.com/<bucket>/…` is a plain
+            // HTTP cache (a public bucket read unsigned). Claiming the host
+            // would refuse existing configs that use it.
             https_hosts: Vec::new(),
         }
     }
@@ -162,8 +162,8 @@ fn build_retrying(
         Some(endpoint) => builder.with_base_url(endpoint.url()),
         None => builder,
     };
-    // HTTP/2 (falling back to HTTP/1.1) instead of object_store's
-    // connection-storming HTTP/1.1-only default.
+    // HTTP/2 (falling back to HTTP/1.1). object_store's default is HTTP/1.1
+    // only, which opens a great many connections.
     let builder = builder
         .with_url(bucket.as_str())
         .with_retry(retry)

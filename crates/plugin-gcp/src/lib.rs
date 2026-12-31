@@ -44,9 +44,9 @@ const GCP_ADC_FILE: &str = "gcp-adc.json";
 /// The material spellings accepted, first present wins.
 const GCP_TOKEN: &[&str] = &["id_token", "token", "value"];
 
-/// Variables that pick the project, region or zone a Google tool works on:
-/// content, not material (E7), so no presenter may present one and a
-/// consumer sets them as ordinary hashed inputs.
+/// Variables that pick the project, region or zone a Google tool works on.
+/// They select content and are not credential material, so no presenter may
+/// present one and a consumer sets them as ordinary hashed inputs.
 const GCP_CONTENT_SELECTORS: &[&str] = &[
     "CLOUDSDK_CORE_PROJECT",
     "CLOUDSDK_COMPUTE_REGION",

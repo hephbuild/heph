@@ -1,43 +1,42 @@
 //! The builder-platform probe, as a target.
 //!
 //! `docker_build` with no explicit `platforms` builds whatever the buildx builder
-//! defaults to. Nothing else in the cache key varies by platform — the remote
-//! key is `package/name/hashin` with no arch segment — so that default has to
-//! reach the key, or an arm64 laptop and an amd64 runner compute the same key
-//! for different image bytes and trade wrong-architecture artifacts through the
-//! shared cache.
+//! defaults to. Nothing else in the cache key varies by platform: the remote key
+//! is `package/name/hashin`, with no arch segment. So that default has to reach
+//! the key. Otherwise an arm64 laptop and an amd64 runner compute the same key
+//! for different image bytes, and each gets images of the wrong architecture
+//! from the shared cache.
 //!
 //! This makes the answer a **target**: `//@heph/oci:platform` runs
-//! `docker buildx inspect --bootstrap` and writes the platform it reports. An
-//! `docker_build` that needs it depends on it, so the platform enters the image's
-//! key as an ordinary input hash rather than as a parse-time side effect. It is
-//! visible in `heph inspect deps`, single-flighted across every image target in
-//! a run, and its subprocess is a normal target execution with the cancellation
-//! and log handling every other target gets.
+//! `docker buildx inspect --bootstrap` and writes the platform it reports. A
+//! `docker_build` that needs the platform depends on this target, so the
+//! platform enters the image's key as an ordinary input hash. The probe is
+//! visible in `heph inspect deps` and runs once for all the image targets of a
+//! run. Its subprocess gets the cancellation and log handling of every other
+//! target.
 //!
 //! # Cached locally, never remotely
 //!
-//! `cache = {enabled: True, remote: False}`. Local caching is what makes a warm
-//! run cost nothing — without it the probe re-runs on every invocation, since an
-//! uncached dep must execute to produce the hashout its consumer needs.
+//! `cache = {enabled: True, remote: False}`. Without the local cache, the probe
+//! would run on every invocation, because an uncached dep must execute to
+//! produce the hashout its consumer needs.
 //!
-//! Remote caching would be a bug: this is host state. Publishing it would let one
-//! machine's answer serve another's, which is exactly the cross-machine mix-up
-//! the probe exists to prevent. Each machine keeps its own answer, so each
-//! machine's images key on their own platform — while the *images* themselves
-//! still share the remote cache, correctly keyed.
+//! Remote caching would be a bug, because the answer is host state: one
+//! machine's answer would serve another machine. Each machine keeps its own
+//! answer, so the key of each image holds the platform it was built for. The
+//! *images* themselves still share the remote cache.
 //!
 //! # When it re-probes
 //!
 //! The env vars that select which daemon and which builder answer are hashed
-//! into the def (see [`ENV_KEYS`]), so switching any of them re-probes. So does
-//! naming a different `builder`, which rides the target's address.
+//! into the def (see [`ENV_KEYS`]), so a change to any of them re-probes. So
+//! does a different `builder`, which is part of the target's address.
 //!
-//! What it does **not** notice is `docker buildx use <other>`, which changes the
-//! default builder through docker's own state with no env var moving. The result
-//! is a sticky default, not a wrong artifact: the recorded platform is passed
-//! explicitly as `--platform`, so the image heph builds and the key it files it
-//! under agree. Set `platforms` explicitly to opt out of the probe entirely.
+//! The probe does **not** notice `docker buildx use <other>`, which changes the
+//! default builder in docker's own state and moves no env var. The old default
+//! then stays in use, but no artifact is wrong: the recorded platform is passed
+//! explicitly as `--platform`, so the image and its key agree. Set `platforms`
+//! explicitly to build without the probe.
 
 use anyhow::Context as _;
 use async_trait::async_trait;
@@ -69,15 +68,15 @@ pub const BUILDER_ARG: &str = "builder";
 
 /// The shared registry blob store's target name, in [`PKG`].
 ///
-/// `oci_pull` caches per target, so two images sharing a base layer would
-/// download it once each. Registry blobs are addressed by digest, so one store
-/// serves every pull: an entry is used only if it hashes to its digest.
+/// `oci_pull` caches per target, so without this store two images that share a
+/// base layer would each download it. Registry blobs are addressed by digest, so
+/// one store serves every pull: an entry is used only if it hashes to its digest.
 pub const BLOBS_TARGET: &str = "blobs";
 
 /// Where the blob store mounts in a pulling target's sandbox.
 const BLOBS_MOUNT: &str = ".heph-oci-blobs";
 
-/// Environment variable the blob store's directory is announced through.
+/// Environment variable that holds the path of the blob store's directory.
 pub const BLOBS_ENV: &str = "HEPH_OCI_BLOBS";
 
 /// The blob store's address, as written in a dep.
@@ -87,9 +86,9 @@ pub(crate) fn blobs_addr() -> String {
 
 /// The scratch reference every pulling target carries.
 ///
-/// `hashed: false, runtime: false` — it materializes no artifacts and must not
-/// reach the target's cache key: a pull returns the same image whether the store
-/// was warm or empty.
+/// It is `hashed: false, runtime: false`: it materializes no artifacts, and it
+/// must not reach the target's cache key, because a pull returns the same image
+/// whether the store was warm or empty.
 pub(crate) fn blobs_input() -> hplugin::driver::targetdef::Input {
     hdriver_support::scratch::input(
         hplugin::driver::TargetAddr::parse(&blobs_addr(), &PkgBuf::from(""))
@@ -101,10 +100,9 @@ pub(crate) fn blobs_input() -> hplugin::driver::targetdef::Input {
 /// The file the probe writes, relative to the workspace root.
 const OUT_PATH: &str = "@heph/oci/platform.txt";
 
-/// Host env vars that decide which daemon and builder answer the probe, hashed
-/// into the def so changing any of them re-probes rather than serving a stale
-/// answer. Mirrors what `exec`'s `pass_env` would do for a shell version of this
-/// target.
+/// Host env vars that decide which daemon and builder answer the probe. They are
+/// hashed into the def, so a change to any of them re-probes. The `pass_env` of
+/// `exec` would do the same for a shell version of this target.
 const ENV_KEYS: &[&str] = &[
     "DOCKER_HOST",
     "DOCKER_CONTEXT",
@@ -134,12 +132,13 @@ pub(crate) fn addr_for(builder: Option<&str>) -> String {
     }
 }
 
-/// Declares `//@heph/oci:platform`. Nothing else — the `oci_*` drivers are
-/// selected from BUILD files by the workspace's own provider.
+/// Declares `//@heph/oci:platform` and `//@heph/oci:blobs`. Targets that use the
+/// `oci_*` drivers come from the workspace's own provider.
 pub struct Provider {
     /// The full name the probe target selects [`Driver`] by:
     /// `<plugin>.builder_platform`. The plugin's name is its registration key
-    /// or manifest `name`, not something this crate decides, so it is handed in.
+    /// or its manifest `name`. This crate does not decide it, so the caller
+    /// passes it in.
     driver: String,
 }
 
@@ -172,9 +171,9 @@ impl EProvider for Provider {
         _ctoken: &'a (dyn Cancellable + Send + Sync),
     ) -> BoxFuture<'a, anyhow::Result<Box<dyn Iterator<Item = anyhow::Result<ListResponse>> + Send>>>
     {
-        // Deliberately not listed: the probe is an implementation detail an
-        // `docker_build` depends on, not something a user builds by name, and it
-        // would otherwise show up in every `heph query //...`.
+        // Deliberately not listed: a `docker_build` depends on the probe, and no
+        // user builds it by name. Listed, it would show up in every
+        // `heph query //...`.
         Box::pin(async move {
             Ok(Box::new(std::iter::empty())
                 as Box<
@@ -211,10 +210,10 @@ impl EProvider for Provider {
             if req.addr.package != PKG {
                 return Err(GetError::NotFound);
             }
-            // The shared blob store. A `scratch` declaration, not a buildable
-            // target: the engine resolves, locks and mounts the directory, and
-            // `oci_pull` writes registry blobs into it instead of into a
-            // per-sandbox directory that is thrown away with the sandbox.
+            // The shared blob store. This is a `scratch` declaration, not a
+            // buildable target: the engine resolves, locks and mounts the
+            // directory. `oci_pull` writes registry blobs into it, because a
+            // directory in the sandbox is deleted with the sandbox.
             if req.addr.name == BLOBS_TARGET {
                 return Ok(GetResponse {
                     meta: None,
@@ -230,21 +229,21 @@ impl EProvider for Provider {
                                 "env".to_string(),
                                 hcore::htvalue::Value::String(BLOBS_ENV.to_string()),
                             ),
-                            // Safe under concurrent writers because of how
-                            // `registry::pull_blob` writes: each download has a
+                            // Concurrent writers are safe because of how
+                            // `registry::pull_blob` writes. Each download has a
                             // temp file of its own, is checked against its
                             // digest as it streams, and is renamed into place
-                            // whole. Two pulls racing on one blob both leave
-                            // the same bytes.
+                            // whole. Two concurrent pulls of one blob leave the
+                            // same bytes.
                             (
                                 "access".to_string(),
                                 hcore::htvalue::Value::String("shared".to_string()),
                             ),
                             // The *image* is platform-specific; the *blob store*
-                            // is not. Blobs are opaque digest-named bytes, so one
-                            // store can hold amd64 and arm64 layers side by side
-                            // and travel between machines unchanged — hence no
-                            // `version`, which is what declares a slot portable.
+                            // is not. Blobs are opaque bytes named by digest, so
+                            // one store can hold amd64 and arm64 layers and is
+                            // valid on every machine. So no `version` is set: an
+                            // empty one declares the slot portable.
                             ("remote".to_string(), hcore::htvalue::Value::Bool(false)),
                         ]),
                         ..Default::default()
@@ -327,9 +326,9 @@ impl ManagedDriver for Driver {
         let resources = hplugin::driver::Resources::from_config(&req.target_spec.config)
             .with_context(|| format!("oci builder platform {}", addr.format()))?;
 
-        // The env is read here, not in `run`: it is an *input*, and hashing it is
-        // what makes switching daemon or builder re-probe instead of serving the
-        // previous machine state's answer.
+        // The env is read here, not in `run`, because it is an *input*. It has to
+        // be in the hash, or a switch of daemon or builder would serve the
+        // answer of the previous one.
         let hash = def_hash(builder.as_deref(), |key| std::env::var(key).ok());
 
         Ok(ParseResponse {
@@ -345,7 +344,7 @@ impl ManagedDriver for Driver {
                         collect: true,
                     }],
                 }],
-                // Local yes, remote never — see the module header.
+                // Cached locally, never remotely: see the module docs.
                 cache: CacheConfig::on(false),
                 hash,
                 resources,
@@ -421,14 +420,11 @@ mod tests {
     use hplugin::provider::TargetSpec;
     use std::collections::HashMap;
 
-    /// The `blobs` spec must survive the driver that will actually parse it.
+    /// The `scratch` driver must accept the `blobs` spec.
     ///
-    /// A `scratch` declaration rejects unknown fields, so emitting one is not a
-    /// warning — it is a hard failure of every target that references the cache.
-    /// This crate shipped exactly that: it kept setting `platform` after the
-    /// field was removed from the declaration, and nothing here noticed because
-    /// no test parsed the spec it builds. `oci_docker`'s e2e caught it, which is
-    /// three minutes of CI later than it needed to be.
+    /// A `scratch` declaration refuses unknown fields. Without this test, a field
+    /// that the declaration does not have fails every target that references the
+    /// store, and only the slower `oci_docker` e2e test shows it.
     #[tokio::test]
     async fn the_blobs_spec_parses_as_a_declaration() {
         let addr = hmodel::htaddr::parse_addr(&blobs_addr()).expect("addr");
@@ -499,10 +495,9 @@ mod tests {
             .expect("parse")
     }
 
-    /// Local caching is what makes a warm run free — without it the probe reruns
-    /// on every invocation. Remote caching would be a bug: this is host state,
-    /// and publishing it would let one machine's answer serve another's, which
-    /// is the cross-machine mix-up the probe exists to prevent.
+    /// Without the local cache, the probe runs on every invocation. Remote
+    /// caching would be a bug: the answer is host state, and one machine's
+    /// answer would serve another machine.
     #[tokio::test]
     async fn cached_locally_never_remotely() {
         let cache = parse("//@heph/oci:platform").await.target_def.cache;
@@ -513,12 +508,12 @@ mod tests {
         );
     }
 
-    /// Switching daemon or builder must re-probe rather than serve the previous
-    /// machine state's answer, so the selecting env vars are hashed into the def.
+    /// A switch of daemon or builder must re-probe, so the env vars that select
+    /// them are hashed into the def.
     #[tokio::test]
     async fn the_selecting_env_is_in_the_key() {
-        // The var is restored before returning; `set_var` is unsafe only
-        // because another thread could observe the change mid-flight.
+        // The var is restored before the test returns. `set_var` is unsafe only
+        // because another thread could read the environment during the change.
         let before = std::env::var("DOCKER_HOST").ok();
         unsafe { std::env::set_var("DOCKER_HOST", "unix:///one.sock") };
         let a = parse("//@heph/oci:platform").await.target_def.hash;

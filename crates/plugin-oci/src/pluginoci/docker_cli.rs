@@ -1,39 +1,33 @@
 //! One `docker` client call from async code: off the runtime's workers, and
 //! stopped by a cancellation.
 //!
-//! A `docker` call can hang for as long as its daemon does — a stuck Docker
-//! Desktop VM, a `DOCKER_HOST=ssh://` to a host that went away — and a blocking
-//! `Command::output()` in an async fn then holds a worker thread for that long
-//! and ignores Ctrl-C. Here the child is waited for on a thread of its own, and
-//! the caller's future only waits for that thread's answer or the cancellation,
+//! A `docker` call can hang for as long as its daemon does, for example with a
+//! stuck Docker Desktop VM, or a `DOCKER_HOST=ssh://` to a host that is gone. A
+//! blocking `Command::output()` in an async fn then holds a worker thread for
+//! that long and ignores Ctrl-C. Here a thread of its own waits for the child.
+//! The caller's future only waits for that thread's answer or the cancellation,
 //! whichever comes first.
 //!
 //! # Why a thread and not `tokio::process`
 //!
-//! This code runs inside the oci plugin cdylib, whose futures the host polls
-//! from its own workers with no plugin reactor current: `tokio::process`,
-//! `tokio::time` and `spawn_blocking` panic there. A std thread, a `oneshot`
-//! (wakers only) and the token's own future work under any executor, the
-//! in-process test harness's included.
+//! `tokio::process`, `tokio::time` and `spawn_blocking` panic on a thread where
+//! no tokio runtime is current. A std thread, a `oneshot` (it uses only wakers)
+//! and the token's own future work under any executor.
 //!
 //! # Cancellation
 //!
-//! A cancel arrives one of two ways, and both kill the child: the token
-//! (in-process, and a host that forwards its own), or the future being dropped
-//! (a cdylib's token is its own and is never cancelled; the host stops it by
-//! dropping the future). The kill is `SIGKILL` through [`Child::kill`], which
-//! never signals a pid the waiter has already reaped — `Child` remembers it —
-//! so a reused pid is never hit. The waiter thread reaps the killed child, so
-//! nothing is left behind as a zombie either.
+//! The child is killed when the token is cancelled, and when the future is
+//! dropped. The kill is `SIGKILL` through [`Child::kill`]. `Child` remembers
+//! that the waiter has reaped it, and then sends no signal, so a reused pid is
+//! never hit. The waiter thread reaps the killed child, so no zombie is left.
 //!
 //! # Deadline
 //!
-//! [`docker_output`] has none: a `docker run` may pull its image, which
-//! legitimately takes minutes. A caller whose call is meant to be quick (a
-//! `docker info`) passes one to [`docker_output_within`]. It is measured on a
-//! thread of its own, which no runtime timer is needed for, and races the
-//! answer and the cancellation as a third arm: a client that hangs keeps its
-//! stdout open, so the waiter thread cannot be the one to notice. When it
+//! [`docker_output`] has none: a `docker run` may pull its image, which can
+//! take minutes. A caller whose call must be quick (a `docker info`) passes one
+//! to [`docker_output_within`]. A thread of its own measures it, so it needs no
+//! runtime timer. The waiter thread cannot measure it: a client that hangs
+//! keeps its stdout open, and the waiter blocks on that read. When the deadline
 //! passes, the client is killed as on a cancel, and the call fails with
 //! [`DeadlineExceeded`].
 
@@ -125,8 +119,8 @@ where
     std::thread::Builder::new()
         .name("oci-docker-call".into())
         .spawn(move || {
-            // The receiver is gone when the call was cancelled: nobody wants
-            // the answer, but the child was still reaped above.
+            // After a cancel the receiver is gone and nobody wants the answer,
+            // but `wait` has still reaped the child.
             drop(tx.send(wait(&waited, stdout, stderr)));
         })
         .context("start the thread that waits for `docker`")?;
@@ -152,10 +146,10 @@ where
     }
 }
 
-/// A future that resolves to `deadline` once it has passed, measured on a
-/// thread of its own (a cdylib has no runtime timer), with the sender whose
-/// drop ends that thread at once. Without a deadline, a future that never
-/// resolves and no thread.
+/// Returns a future that resolves to `deadline` once it has passed, and a
+/// sender. A thread of its own measures the time, so no runtime timer is needed.
+/// Dropping the sender ends that thread at once. Without a deadline there is no
+/// thread, and the future never resolves.
 fn deadline_arm(
     deadline: Option<Duration>,
 ) -> anyhow::Result<(
@@ -170,10 +164,10 @@ fn deadline_arm(
     std::thread::Builder::new()
         .name("oci-docker-deadline".into())
         .spawn(move || {
-            // Disconnected is the call ending first: nothing to fire.
+            // `Disconnected` means that the call ended first: nothing to fire.
             if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = stopped.recv_timeout(deadline)
             {
-                // Err is the call already over: nobody is listening.
+                // An error means that the call is over and nobody listens.
                 let _ignored = fire.send(());
             }
         })
@@ -181,8 +175,8 @@ fn deadline_arm(
     let passed = async move {
         match fired.await {
             Ok(()) => deadline,
-            // The thread ended without firing: the call is over, or the
-            // thread died; either way the deadline never passes.
+            // The thread ended without firing, because the call is over or the
+            // thread died. In both cases the deadline never passes.
             Err(_closed) => futures::future::pending().await,
         }
     };
@@ -193,8 +187,8 @@ fn deadline_arm(
 ///
 /// stdout is read here and stderr on a thread of its own, so a client that
 /// fills one pipe while the other is unread cannot deadlock. The exit is
-/// polled with `try_wait` rather than waited for, so the lock is only ever
-/// held for a non-blocking call: the killer takes it from async code.
+/// polled with `try_wait`, so the lock is only held for a non-blocking call:
+/// [`KillOnDrop`] takes the same lock from async code.
 fn wait(
     child: &Mutex<Child>,
     stdout: Option<std::process::ChildStdout>,
@@ -235,8 +229,8 @@ fn wait(
     })
 }
 
-/// Kills the child unless [`disarm`](Self::disarm)ed: the one place a cancel,
-/// a dropped future and an early return all end up.
+/// Kills the child when dropped, unless [`disarm`](Self::disarm) was called. A
+/// cancel, a dropped future and an early return all kill the child here.
 struct KillOnDrop(Option<Arc<Mutex<Child>>>);
 
 impl KillOnDrop {
@@ -251,7 +245,7 @@ impl Drop for KillOnDrop {
             return;
         };
         // The waiter holds the lock only across a `try_wait`, so this does not
-        // block. Already exited is fine: `kill` then does nothing.
+        // block. If the child has already exited, `kill` does nothing.
         if let Ok(mut c) = child.lock() {
             drop(c.kill());
         }

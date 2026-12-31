@@ -3,15 +3,14 @@
 //!
 //! # What it is for
 //!
-//! `docker_build(platforms = [...])` is **one** buildx invocation. One
-//! Dockerfile, one context, one set of build args, one `--target` stage, for
-//! every platform at once. `context_by_platform` lets the *deps* differ, and
-//! `TARGETPLATFORM` lets the Dockerfile branch — but the build is still one
-//! recipe, and when the platforms need genuinely different ones (a different
-//! base, a different package manager, a stage that only exists on one arch)
-//! there is nowhere to put the difference.
+//! `docker_build(platforms = [...])` is **one** buildx invocation: one
+//! Dockerfile, one context, one set of build args and one `--target` stage for
+//! every platform. `context_by_platform` lets the *deps* differ, and
+//! `TARGETPLATFORM` lets the Dockerfile branch, but the build is still one
+//! recipe. It does not fit platforms that need different recipes: a different
+//! base, a different package manager, or a stage that exists on one arch only.
 //!
-//! So build them separately and group them here:
+//! Build those platforms separately and group them here:
 //!
 //! ```python
 //! docker_build(name = "amd64", dockerfile = ":Dockerfile.amd64",
@@ -25,29 +24,25 @@
 //! `//pkg:img` is then one image everywhere downstream: `oci_push` sends the
 //! whole manifest list under one tag, `oci_load` picks the instance for the
 //! host, and `docker_build`'s `bases` resolves the right platform out of it.
-//! The split is a build-time detail that does not leak into what the repo
-//! refers to.
+//! Other targets do not see that the platforms were built separately.
 //!
 //! # Why a separate rule
 //!
-//! It could have been an attribute on `docker_build` — and then a
-//! single-Dockerfile multi-platform build and an N-Dockerfile one would be the
-//! same rule in two modes, with half the attributes inert in each. Grouping is
-//! also not a *build*: nothing is compiled, nothing is executed, no daemon is
-//! touched. This rule reads the layouts its deps produced, writes one index
-//! over them, and copies blobs by reference.
+//! As an attribute of `docker_build`, this would give one rule two modes, one
+//! Dockerfile or several, and half the attributes would do nothing in each.
+//! Grouping is also not a *build*: it compiles nothing, executes nothing and
+//! uses no daemon. This rule reads the layouts its deps produced, writes one
+//! index over them, and copies blobs by reference.
 //!
-//! It takes anything that produces a layout, not just `docker_build` —
-//! `oci_image`, `oci_pull`, or another `oci_index`. Restricting it would be
-//! arbitrary, and mixing is useful: a hand-assembled `oci_image` for one
-//! architecture beside a Dockerfile build for another is exactly the case that
-//! has nowhere else to go.
+//! It takes anything that produces a layout: `docker_build`, `oci_image`,
+//! `oci_pull`, or another `oci_index`. They can be mixed, for example an
+//! `oci_image` for one architecture and a Dockerfile build for another.
 //!
 //! # What it does not do
 //!
 //! Nothing is rebuilt or re-hashed. The per-platform images keep their own
-//! digests, so pushing the index pushes blobs the registry may already have,
-//! and each input target caches on its own inputs — changing the arm64
+//! digests, so the registry may already have some of the blobs when the index
+//! is pushed. Each input target caches on its own inputs: changing the arm64
 //! Dockerfile does not rebuild amd64.
 
 use anyhow::Context as _;
@@ -82,23 +77,22 @@ fn image_origin(i: usize) -> String {
 /// use it when the platforms need different `docker_build` recipes.
 #[derive(Spec)]
 struct OciIndexSpec {
-    /// The images to group, one per platform — `docker_build`, `oci_image`,
+    /// The images to group, one per platform: `docker_build`, `oci_image`,
     /// `oci_pull` or another `oci_index` target.
     ///
-    /// Each contributes every instance it holds, so grouping two single-platform
-    /// builds is the common case but a multi-platform input is merged rather
-    /// than rejected. Two inputs claiming the same platform is an error: one
-    /// would silently shadow the other, and which one won would depend on the
-    /// order they happen to be written in.
+    /// Each contributes every instance it holds. Grouping single-platform builds
+    /// is the common case, and a multi-platform input is merged, not rejected.
+    /// Two inputs with the same platform are an error: one would silently shadow
+    /// the other, and which one won would depend on the order of this list.
     #[spec(required)]
     images: Vec<String>,
-    /// Archive format: `oci`, the default and the only one an index takes — a
-    /// docker-format archive holds a single image, which is the one thing this
-    /// rule does not produce.
+    /// Archive format: `oci`, the default and the only one an index takes. A
+    /// docker-format archive holds a single image, and this rule produces
+    /// several.
     ///
-    /// Decoded as any [`ImageFormat`], so `"docker"` reaches `parse` and is
-    /// refused there with the reason and the way out; the schema narrows to
-    /// `"oci"` so the LSP flags it before that.
+    /// Decoded as any [`ImageFormat`], so `"docker"` reaches `parse`, which
+    /// refuses it with the reason and what to do instead. The schema offers only
+    /// `"oci"`, so the LSP flags `"docker"` before that.
     #[spec(ty = hcore::htvalue::signature::ParamType::literal("oci"))]
     format: ImageFormat,
     /// Write an OCI **layout directory** instead of a single archive file. This
@@ -136,7 +130,7 @@ struct OciIndexDef {
 
 /// Bump to invalidate cached indexes when the emitted bytes change shape.
 ///
-/// 2: the def hash no longer holds the images' addresses.
+/// Before 2, the def hash held the images' addresses.
 const OCI_INDEX_FORMAT_VERSION: u32 = 2;
 
 impl Hash for OciIndexDef {
@@ -160,11 +154,10 @@ impl Hash for OciIndexDef {
 
 /// The platform an image manifest is for.
 ///
-/// The index entry's annotation is preferred when it has one, but it often does
-/// not: a single-platform `--output type=oci` build writes an index whose entry
-/// carries no platform at all. The image **config** always does — `architecture`
-/// and `os` are required fields — so that is the fallback, and it is the
-/// authoritative answer either way since it is what a runtime reads.
+/// The platform on the index entry is preferred, but it is often missing: a
+/// single-platform `--output type=oci` build writes an index whose entry has no
+/// platform. The fallback is the image **config**, where `architecture` and `os`
+/// are required fields. A runtime reads the config.
 fn platform_of(
     layout: &Layout,
     manifest: &OciImageManifest,
@@ -398,8 +391,8 @@ impl ManagedDriver for Driver {
                     .with_context(|| format!("determine the platform of {addr}"))?;
                 let label = platform_label(&platform);
                 if let Some(other) = seen.insert(label.clone(), addr.clone()) {
-                    // Silently keeping one would make which image ships depend
-                    // on the order `images` happens to be written in.
+                    // If one were kept silently, the order of `images` would
+                    // decide which image ships.
                     anyhow::bail!(
                         "{other} and {addr} both provide {label}. An index holds one image per \
                          platform, so one would shadow the other. Drop one, or narrow its \
@@ -407,10 +400,9 @@ impl ManagedDriver for Driver {
                     );
                 }
 
-                // Carried by reference: with the blobs located rather than
-                // loaded, grouping N images copies no layer bytes into memory.
-                // Deduped by digest, so a base layer shared between platforms is
-                // stored once.
+                // The blobs are located, not loaded, so grouping N images copies
+                // no layer bytes into memory. The map is keyed by digest, so a
+                // base layer shared between platforms is stored once.
                 let raw = layout.blob(&digest)?.clone();
                 let size = raw.len()? as i64;
                 blobs.insert(digest.clone(), raw);
@@ -447,8 +439,8 @@ impl ManagedDriver for Driver {
         }
         .with_context(|| format!("write the grouped image to {out_path:?}"))?;
 
-        // The list's digest, which is what a registry files the tag under — even
-        // when only one image was grouped, since the shape is still a list.
+        // The list's digest, which is what a registry files the tag under. With
+        // only one image grouped, the output is still a list.
         let raw = serde_json::to_vec(&index).context("encode the manifest list")?;
         let digest = archive::sha256_digest(&raw);
         std::fs::write(
@@ -519,9 +511,9 @@ mod tests {
         }
     }
 
-    /// Each grouped image is a dep, and both output groups are declared — the
-    /// digest without unpacking the archive, exactly as `docker_build` and
-    /// `oci_image` offer.
+    /// Each grouped image is a dep, and both output groups are declared. As with
+    /// `docker_build` and `oci_image`, a consumer gets the digest without
+    /// unpacking the archive.
     #[tokio::test]
     async fn parse_declares_a_dep_per_image_and_two_outputs() {
         let resp = parse_at(
@@ -573,9 +565,9 @@ mod tests {
         assert_ne!(def_hash(&bare()), def_hash(&as_layout));
     }
 
-    /// A docker-format archive holds one image, which is the one thing this
-    /// rule does not produce — so the mismatch is refused where it is written,
-    /// not discovered by whatever tries to read the result.
+    /// A docker-format archive holds one image, and this rule produces several.
+    /// `parse` refuses it, so the mistake does not reach the reader of the
+    /// result.
     #[tokio::test]
     async fn docker_format_is_refused() {
         let err = parse_at(
@@ -615,10 +607,10 @@ mod tests {
         .expect("the listed format parses");
     }
 
-    /// An `images` entry naming a group of two images used to index whichever
-    /// the group listed first, and leave the other out without a word. The key
-    /// does not bind the order inside one entry, so swapping them served the
-    /// old index.
+    /// An `images` entry that names a group of two images is refused. Otherwise
+    /// the index would hold the first one the group lists and silently leave the
+    /// other out. The key does not bind the order inside one entry, so swapping
+    /// the two would serve the old index.
     #[tokio::test]
     async fn run_refuses_an_entry_with_two_layouts() {
         use super::super::testfake::{Sandbox, assert_refuses_two_layouts, run_request};
@@ -648,9 +640,8 @@ mod tests {
         assert!(format!("{err:#}").contains("at least one"), "got: {err:#}");
     }
 
-    /// A platform is read off the image config when the index entry carries no
-    /// annotation — which is the normal case for a single-platform build, so
-    /// this is the path that runs most of the time, not the fallback.
+    /// The platform comes from the image config when the index entry has none.
+    /// That is the normal case for a single-platform build.
     #[test]
     fn the_platform_comes_from_the_config_when_the_entry_omits_it() {
         let config = serde_json::json!({

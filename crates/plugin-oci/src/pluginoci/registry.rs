@@ -1,19 +1,18 @@
 //! Registry transport, in-process.
 //!
-//! `oci_push` and `oci_pull` used to shell out to `skopeo`. This speaks the OCI
-//! distribution protocol directly ([`oci_client`], maintained by the ORAS
-//! project), which removes a host binary that is standard on Linux CI and absent
-//! from a stock Mac — the reason the default `format = "oci"` was awkward to
-//! recommend.
+//! `oci_push` and `oci_pull` speak the OCI distribution protocol directly
+//! ([`oci_client`], maintained by the ORAS project). They do not run `skopeo`,
+//! because a stock Mac does not have it.
 //!
-//! What skopeo did for free and is done here instead: resolving credentials —
-//! from a target's declared `credentials`, or from `~/.docker/config.json` and
-//! the `docker-credential-*` helpers when it declares none (see [`super::auth`])
-//! — and pushing a manifest list rather than a single image when the layout
-//! holds more than one platform.
+//! So this module also does two things that `skopeo` would do:
+//! - It resolves credentials: from a target's declared `credentials`, or from
+//!   `~/.docker/config.json` and the `docker-credential-*` helpers when the
+//!   target declares none (see [`super::auth`]).
+//! - It pushes a manifest list instead of a single image when the layout holds
+//!   more than one platform.
 //!
-//! Also the manifest-only operations on an image already in a registry: a
-//! lookup ([`manifest_ref`], for `oci_exists`) and a retag ([`tag`], for
+//! It also has the manifest-only operations on an image already in a registry:
+//! a lookup ([`manifest_ref`], for `oci_exists`) and a retag ([`tag`], for
 //! `oci_tag`).
 
 use anyhow::Context as _;
@@ -29,10 +28,10 @@ use hcore::hasync::retry::Retry;
 
 /// A blob as one request body, without copying a file-backed blob onto the heap.
 ///
-/// A file is memory-mapped rather than read: a layer can be gigabytes, and a
-/// mapping is backed by the page cache — pages are faulted in as the request
-/// body is written and can be dropped again under pressure — so a layer's size
-/// does not become the driver's resident heap.
+/// A file is memory-mapped, not read, because a layer can be gigabytes. The page
+/// cache backs a mapping: pages are loaded as the request body is written, and
+/// the kernel can drop them again when memory is short. So a layer's size does
+/// not become the driver's resident heap.
 pub(super) fn blob_body(blob: &Blob) -> anyhow::Result<bytes::Bytes> {
     let (path, offset, len) = match blob {
         // Manifests and configs: kilobytes, already in memory.
@@ -47,10 +46,10 @@ pub(super) fn blob_body(blob: &Blob) -> anyhow::Result<bytes::Bytes> {
     let len = usize::try_from(len).with_context(|| format!("blob {path:?} is {len} bytes"))?;
     // SAFETY: a mapping is only sound while nothing truncates or rewrites the
     // file under it. This file is a content-addressed blob in the sandbox this
-    // driver owns — a layer staged by `oci_image`, a pulled blob renamed into
-    // place once complete, an `oci-archive` input, or the docker-format archive
-    // `oci_load` wrote and closed before handing it to the daemon — and nothing
-    // writes to it for the length of the push or the load.
+    // driver owns. It is a layer staged by `oci_image`, a pulled blob renamed
+    // into place once complete, an `oci-archive` input, or the docker-format
+    // archive that `oci_load` wrote and closed before handing it to the daemon.
+    // Nothing writes to it for the length of the push or the load.
     let map = unsafe {
         memmap2::MmapOptions::new()
             .offset(offset)
@@ -64,10 +63,10 @@ pub(super) fn blob_body(blob: &Blob) -> anyhow::Result<bytes::Bytes> {
 /// Upload one blob in a single request: POST to open the upload, then one PUT
 /// carrying the whole body.
 ///
-/// Not the chunked upload (a PATCH per chunk, then PUT): Google Artifact
+/// This is not the chunked upload (a PATCH per chunk, then PUT). Google Artifact
 /// Registry answers a PATCH with a `Location` that refuses the next PATCH with
-/// 405, so every blob over one chunk failed to push. A monolithic upload never
-/// sends a second PATCH, and every registry must accept it.
+/// 405, so a chunked push of a blob over one chunk fails there. A monolithic
+/// upload sends no PATCH, and every registry must accept it.
 ///
 /// A retry starts the upload over, POST included: the body is mapped once and
 /// shared by every attempt.
@@ -85,8 +84,8 @@ async fn push_blob(
             // `push_blob` refuses an empty body (`PushNoDataError`). An empty
             // stream with a declared size of 0 is the same POST and the
             // closing PUT, with `Content-Length: 0` and nothing in between.
-            // The size is mandatory since oci-client 0.18: with
-            // `use_monolithic_push` it is the header.
+            // `oci-client` needs the size: with `use_monolithic_push` it is the
+            // value of that header.
             client
                 .push_blob_stream(reference, futures::stream::empty(), digest, Some(0))
                 .await
@@ -107,7 +106,8 @@ fn client(insecure: bool) -> Client {
             ClientProtocol::Https
         },
         accept_invalid_certificates: insecure,
-        // See `push_blob`: `push_blob` with this set is POST + one PUT.
+        // With this set, the client's `push_blob` is a POST and one PUT. See
+        // `push_blob` in this module for why.
         use_monolithic_push: true,
         ..Default::default()
     })
@@ -116,8 +116,8 @@ fn client(insecure: bool) -> Client {
 /// Push every image in `layout` to `reference`, and a manifest list when there
 /// is more than one.
 ///
-/// Returns the digest the registry filed it under — the same value `docker_build`'s
-/// `digest` output group carries, so a caller can compare them.
+/// Returns the digest the registry stored it under. The `digest` output group of
+/// `docker_build` holds the same value, so a caller can compare them.
 ///
 /// Every request a registry turns away for now (a rate limit, an unavailable
 /// gateway) is retried as `retry` says; see [`super::retry`].
@@ -150,15 +150,15 @@ pub(crate) async fn push_layout(
     let mut entries = Vec::new();
     for (manifest, platform, digest) in &manifests {
         // Blobs first: a manifest naming a blob the registry does not have is
-        // rejected. `blob_exists` is what makes a re-push of an unchanged image
-        // cheap — the registry already has every layer.
+        // rejected. `blob_exists` makes a re-push of an unchanged image cheap,
+        // because the registry already has every layer.
         let mut blobs = vec![manifest.config.digest.clone()];
         blobs.extend(manifest.layers.iter().map(|l| l.digest.clone()));
         for digest in blobs {
-            // Present: nothing to upload. Not there, or an answer that does
-            // not settle it: upload, and let that answer speak. Rate-limited on
-            // every attempt: an error, since the upload would be turned away
-            // the same way.
+            // Present: there is nothing to upload. Not there, or the check
+            // failed: upload, and report what the upload answers. Rate-limited
+            // on every attempt: an error, because the registry would refuse the
+            // upload the same way.
             let exists = with_retry(retry, ctoken, "check blob", || {
                 client.blob_exists(&reference, &digest)
             })
@@ -226,12 +226,6 @@ pub(crate) async fn push_layout(
     .context("push manifest list")
 }
 
-/// `<registry>/<repository>@<digest>` — the ref with its tag replaced by what
-/// the registry actually served.
-///
-/// Built from the *resolved* registry and repository rather than by editing the
-/// user's string: `alpine:3.20` and `docker.io/library/alpine:3.20` name one
-/// image, and only the expanded form is unambiguous to paste back into `src`.
 /// `reference` in full, the way the push addressed it: registry, repository and
 /// tag, with the tag the registry assumed (`latest`) written out when none was
 /// given, Docker Hub shorthand expanded, and a digest kept when there was one.
@@ -242,12 +236,16 @@ pub(crate) fn full_ref(reference: &str) -> anyhow::Result<String> {
     Ok(reference.whole())
 }
 
+/// `<registry>/<repository>@<digest>`: the ref with its tag replaced by the
+/// digest that the registry served.
+///
+/// Built from the parsed registry and repository, not by editing the user's
+/// string. `alpine:3.20` and `docker.io/library/alpine:3.20` name one image, and
+/// only the expanded form is unambiguous to paste back into `src`.
 fn pinned_ref(reference: &Reference, digest: &str) -> String {
-    // `registry()`, not `resolve_registry()`: the former keeps the spelling the
-    // BUILD file used and already normalizes Docker Hub shorthand to
-    // `docker.io`, while the latter reports the *API endpoint*
-    // (`index.docker.io`) — correct to connect to, needlessly surprising to
-    // paste back.
+    // `registry()` keeps the spelling the BUILD file used, and expands Docker
+    // Hub shorthand to `docker.io`. `resolve_registry()` gives the API endpoint
+    // (`index.docker.io`), which a user does not expect in a reference.
     format!(
         "{}/{}@{}",
         reference.registry().trim_end_matches('/'),
@@ -273,15 +271,16 @@ const MANIFEST_TYPES: &[&str] = &[
 /// Whether `e` is the registry saying the manifest or the repository is not
 /// there, as opposed to any other failure.
 ///
-/// Narrow on purpose. A 401 or 403 is not "missing": many registries answer an
-/// identity that cannot read a repository that way whether it exists or not, and
-/// reading that as absence would let an expired credential report a published
-/// image as missing.
+/// A 401 or 403 is not "missing". Many registries answer an identity that cannot
+/// read a repository that way, whether the repository exists or not. If that
+/// counted as missing, an expired credential would report a published image as
+/// missing.
 ///
-/// Two shapes count. A bare 404 (`ServerError`, a body that is no error
-/// envelope). And an error envelope whose every code says "unknown": the client
-/// turns any failed response with an envelope into `RegistryError`, which does
-/// not carry the HTTP status, so an envelope is classified by its codes alone.
+/// Two answers count:
+/// - A bare 404 (`ServerError`, a body that is not an error envelope).
+/// - An error envelope in which every code says "unknown". The client turns any
+///   failed response with an envelope into `RegistryError`, which does not carry
+///   the HTTP status, so only the codes classify an envelope.
 fn is_not_found(e: &oci_client::errors::OciDistributionError) -> bool {
     use oci_client::errors::{OciDistributionError as E, OciErrorCode as C};
     match e {
@@ -297,12 +296,13 @@ fn is_not_found(e: &oci_client::errors::OciDistributionError) -> bool {
 }
 
 /// Whether the registry refused the request's identity, anywhere in `err`'s
-/// chain: a 401 or 403 the client typed (`UnauthorizedError`, a
-/// `ServerError` or HTTP status of 401 or 403), an error envelope whose codes
-/// say `UNAUTHORIZED` or `DENIED` (the client keeps no status beside an
-/// envelope, so its codes are the typed fact), or a token exchange the auth
-/// endpoint refused (`AuthenticationFailure`, which the client raises for
-/// that answer alone). Never read off the error's text.
+/// chain. It never reads the error's text. These count:
+/// - A 401 or 403 the client typed (`UnauthorizedError`, a `ServerError` or an
+///   HTTP status of 401 or 403).
+/// - An error envelope whose codes say `UNAUTHORIZED` or `DENIED`. The client
+///   keeps no status beside an envelope, so only the codes are typed.
+/// - A token exchange the auth endpoint refused (`AuthenticationFailure`, which
+///   the client raises for that answer alone).
 pub(crate) fn is_refused(err: &anyhow::Error) -> bool {
     use oci_client::errors::{OciDistributionError as E, OciErrorCode as C};
     err.chain().any(|e| match e.downcast_ref::<E>() {
@@ -320,17 +320,17 @@ pub(crate) fn is_refused(err: &anyhow::Error) -> bool {
 /// Authenticate `client` for each of `ops` on `reference`'s repository, up
 /// front, and return the credential resolved for its registry.
 ///
-/// The manifest calls would authenticate on their own, but they swallow a
-/// failed token exchange and go on anonymously, so a rejected credential comes
-/// back as a 401 — or, from a registry that hides private repositories, as a
-/// 404 that [`manifest_ref`] would report as a missing image. Exchanging first
-/// makes a token request the registry refuses an error that says so. A
-/// registry that challenges with Basic has no exchange to make: it checks the
-/// credential on the request itself, which then fails with a 401.
+/// The manifest calls authenticate on their own, but they ignore a failed token
+/// exchange and go on anonymously. A rejected credential then comes back as a
+/// 401. From a registry that hides private repositories it comes back as a 404,
+/// which [`manifest_ref`] would report as a missing image. With the exchange
+/// done first, a refused token request is an error that says so. A registry that
+/// challenges with Basic has no exchange: it checks the credential on the
+/// request itself, which then fails with a 401.
 ///
-/// Every op a caller makes a request for is named: the client caches a token
-/// per operation, and one it was not handed here is fetched lazily, with the
-/// failure swallowed.
+/// A caller names every operation it makes a request for. The client caches a
+/// token per operation. It fetches the token of an operation not named here
+/// when it needs it, and ignores a failure.
 async fn authenticate(
     client: &Client,
     reference: &Reference,
@@ -413,17 +413,16 @@ fn manifest_media_type(raw: &[u8]) -> anyhow::Result<String> {
 /// names, and return its pinned reference (see [`pinned_ref`]).
 ///
 /// The manifest's own bytes are pushed back under each tag, unchanged, so every
-/// tag resolves to the same digest — a re-serialized manifest would get a new
-/// one. Nothing else moves: the blobs and, for a list, the per-platform
-/// manifests are already in the repository, which is why a tag can only be
-/// added in the repository the image is in.
+/// tag resolves to the same digest. A re-serialized manifest would get a new
+/// one. Nothing else is sent: the blobs and, for a list, the per-platform
+/// manifests are already in the repository. So a tag can only be added in the
+/// repository the image is in.
 ///
-/// A tag that already exists is moved, silently, and one that already points
-/// at the manifest is left alone: `oci_tag` runs every time, and the writes are
-/// what a registry rate-limits hardest (ECR's `PutImage`), so a re-run writes
-/// only what changed. The tags move one `PUT` at a time, so a failure partway
-/// leaves the earlier ones moved: the error names them, and a re-run moves the
-/// rest.
+/// A tag that already exists is moved, with no message. A tag that already
+/// points at the manifest is not written: `oci_tag` runs every time, and
+/// registries rate-limit writes the most (ECR's `PutImage`). The tags move one
+/// `PUT` at a time, so a failure partway leaves the earlier ones moved. The error
+/// names them, and a re-run moves the rest.
 ///
 /// Every request a registry turns away for now (a rate limit, an unavailable
 /// gateway) is retried as `retry` says; see [`super::retry`].
@@ -439,8 +438,8 @@ pub(crate) async fn tag(
         .parse()
         .with_context(|| format!("parse image reference {reference:?}"))?;
     let client = client(insecure);
-    // Pull for the manifest fetch, push for the tags: both up front, or the
-    // fetch's token is exchanged lazily and a refusal is swallowed.
+    // Pull is for the manifest fetch, push for the tags. Both are named here,
+    // because the client ignores a refused token for an operation not named.
     let auth = authenticate(
         &client,
         &reference,
@@ -503,11 +502,13 @@ pub(crate) async fn tag(
     Ok(pinned_ref(&reference, &digest))
 }
 
-/// Whether `dest` already resolves to `digest`, read off the registry's
-/// `Docker-Content-Digest` (a `HEAD`, which registries meter far more loosely
-/// than a write). Not there, or an answer that does not settle it: `false`, and
-/// the write goes ahead and speaks for itself. Rate-limited on every attempt:
-/// an error, since the write would only be turned away the same way.
+/// Whether `dest` already resolves to `digest`, from the registry's
+/// `Docker-Content-Digest`. The request is a `HEAD`, which registries limit far
+/// less than a write.
+///
+/// `false` when the tag is not there or the check failed: the caller then
+/// writes, and reports what the write answers. Rate-limited on every attempt is
+/// an error, because the registry would refuse the write the same way.
 async fn points_at(
     client: &Client,
     dest: &Reference,
@@ -536,12 +537,11 @@ async fn points_at(
 pub(crate) struct Pulled {
     pub index: OciImageIndex,
     pub blobs: super::archive::Blobs,
-    /// See [`pinned_ref`] — e.g. `cgr.dev/chainguard/static@sha256:…`.
+    /// See [`pinned_ref`], e.g. `cgr.dev/chainguard/static@sha256:…`.
     ///
-    /// A tag is a pointer, and heph keys a pull on the *string* — so a caller
-    /// who wants the pull to stay reproducible needs the thing the pointer
-    /// pointed at, at the moment it was followed. This is that, spelled so it
-    /// can be pasted straight back into `src`.
+    /// A tag can move, and heph keys a pull on the reference string. For a
+    /// reproducible pull, a caller needs the digest the tag pointed at during
+    /// this pull. This string can be pasted into `src` as it is.
     pub pinned_ref: String,
 }
 
@@ -559,10 +559,10 @@ pub(crate) async fn until_cancelled<T>(
 
 /// Pull the selected platforms of `reference` into an in-memory layout.
 ///
-/// Goes through the raw manifest rather than `Client::pull`, which resolves a
-/// multi-platform index against the *client's own* default platform — on an
-/// arm64 mac that matches nothing in a `linux/*` index, and it gives the caller
-/// no way to ask for a platform, let alone several.
+/// It reads the raw manifest and does not use `Client::pull`, which resolves a
+/// multi-platform index against the client's own default platform. On an arm64
+/// Mac that matches nothing in a `linux/*` index, and the caller cannot ask for
+/// a platform, or for several.
 pub(crate) async fn pull_layout(
     reference: &str,
     platforms: &super::pull::PlatformSelect,
@@ -589,7 +589,7 @@ pub(crate) async fn pull_layout(
     let mut blobs = super::archive::Blobs::new();
 
     // An index: choose among its instances. A bare manifest: there is nothing to
-    // choose, and asking for a platform it does not advertise would be pedantry.
+    // choose, and it does not say which platform it is for, so do not check.
     let entries = match serde_json::from_slice::<OciImageIndex>(&raw) {
         Ok(index) if !index.manifests.is_empty() => {
             blobs.insert(digest.clone(), Blob::Bytes(raw.to_vec()));
@@ -669,8 +669,8 @@ fn select_entries(
         });
         match hit {
             Some(entry) => out.push(entry.clone()),
-            // Loud: a silently-missing platform produces a layout that fails
-            // much later, inside someone else's build.
+            // An error, because a layout without the platform fails much later,
+            // in the build of a consumer.
             None => anyhow::bail!(
                 "{want} is not published for this image (it has: {}). Pick one of those, or set \
                  `all_platforms = True` to take whatever the registry has.",
@@ -681,17 +681,17 @@ fn select_entries(
     Ok(out)
 }
 
-/// Blobs one pull downloads at a time, over all its platforms. What dockerd
-/// and containerd default to: enough that one large layer does not hold up the
-/// rest, few enough not to look like abuse to a registry that rate-limits.
+/// Blobs one pull downloads at a time, over all its platforms. It is the default
+/// of dockerd and containerd: enough that one large layer does not hold up the
+/// rest, and few enough for a registry that rate-limits.
 const BLOB_DOWNLOADS: usize = 3;
 
 /// The write buffer of one blob download. Every write to a `tokio::fs::File`
-/// is a trip through the blocking pool, so chunks are batched up to this.
+/// goes through the blocking pool, so chunks are batched up to this size.
 const BLOB_WRITE_BUFFER: usize = 1024 * 1024;
 
-/// Age past which a `.partial` in the blob store is no live download's: one
-/// that makes progress keeps advancing its mtime.
+/// A `.partial` in the blob store older than this belongs to no live download: a
+/// download that makes progress keeps advancing the file's mtime.
 const PARTIAL_SWEEP_AGE: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
 
 /// Remove the temp files of pulls killed before they could remove their own.
@@ -748,11 +748,11 @@ async fn pull_blobs(
 /// Hashed every time: a name in the store is not proof (see [`pull_blob`]). A
 /// file that fails, or cannot be read, is downloaded again and replaced.
 ///
-/// So the store never changes a pull's bytes. It can make one succeed where an
-/// empty store fails: when the registry still serves the manifest, but no longer
-/// a layer this machine has.
+/// So the store never changes a pull's bytes. It can make a pull succeed where an
+/// empty store fails: when the registry serves the manifest, but has deleted a
+/// layer that this machine has.
 async fn holds_blob(path: &std::path::Path, digest: &str) -> bool {
-    // The digest is the registry's word, and names the file: one that is not
+    // The digest comes from the registry and names the file: one that is not
     // plain hex could point outside the store.
     let Some(want) = digest.strip_prefix("sha256:") else {
         return false;
@@ -777,10 +777,8 @@ async fn holds_blob(path: &std::path::Path, digest: &str) -> bool {
 
 /// Put one blob in `blob_dir`, and return its digest and where it is.
 ///
-/// Streamed rather than pulled into a `Vec<u8>`: a pull's whole job is to
-/// produce an artifact on disk, and buffering every layer first meant a
-/// multi-gigabyte base image was resident in the plugin before a single byte of
-/// it was written.
+/// Streamed, not pulled into a `Vec<u8>`, which would hold a multi-gigabyte base
+/// image in the plugin's memory before the first byte is written to disk.
 async fn pull_blob(
     client: &Client,
     reference: &Reference,
@@ -798,17 +796,18 @@ async fn pull_blob(
     }
     // Written to a temp name and renamed, so an interrupted pull leaves no
     // truncated blob under a digest's name. It is not synced, so after a power
-    // loss a name can still lie, which is why `holds_blob` hashes.
+    // loss a file may not match its name, which is why `holds_blob` hashes.
     //
-    // The temp name is this download's own. `blob_dir` is shared by every pull
-    // on the machine, and two that want one layer write it at the same time:
-    // under one temp name, the first to finish renames the file the other is
-    // still writing. Dropped before the rename, the file is removed.
+    // The temp name belongs to this download only. Every pull on the machine
+    // shares `blob_dir`, and two pulls can write one layer at the same time.
+    // With one temp name, the first to finish would rename the file that the
+    // other is still writing. If `tmp` is dropped before the rename, the file is
+    // removed.
     let (file, tmp) = tempfile::Builder::new()
         .prefix("pull-")
         .suffix(".partial")
-        // What `File::create` asks for, the umask applied; tempfile's own
-        // default is 0600.
+        // The mode `File::create` asks for, before the umask. The default of
+        // `tempfile` is 0600.
         .permissions(std::fs::Permissions::from_mode(0o666))
         .tempfile_in(blob_dir)
         .with_context(|| format!("create a blob file in {blob_dir:?}"))?
@@ -829,7 +828,7 @@ async fn pull_blob(
             .with_context(|| format!("write blob {digest} to {:?}", &*tmp))?;
     }
     // A `tokio::fs::File` reports a failed write on the next call: without
-    // this, a full disk would pass for a finished blob.
+    // this, a blob cut short by a full disk would look finished.
     file.flush()
         .await
         .with_context(|| format!("flush blob {digest} to {:?}", &*tmp))?;
@@ -1228,8 +1227,8 @@ pub(crate) mod testreg {
 mod tests {
     use super::*;
 
-    /// The remedy the warning offers has to be pasteable: a ref the user can
-    /// drop straight into `src`, naming the digest the tag pointed at.
+    /// The warning offers a ref that the user can paste into `src` as it is. It
+    /// names the digest the tag pointed at.
     #[test]
     fn a_resolved_ref_pins_the_digest_and_keeps_the_spelling() {
         let d = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -1247,12 +1246,12 @@ mod tests {
             format!("docker.io/library/alpine@{d}"),
             "shorthand expands: `alpine@sha256:…` is not a ref every tool agrees on"
         );
-        // Already pinned: the digest is simply restated, never doubled up.
+        // Already pinned: the digest appears once, not twice.
         assert_eq!(
             pin(&format!("cgr.dev/chainguard/static@{d}")),
             format!("cgr.dev/chainguard/static@{d}")
         );
-        // The result is a ref again — the whole point is that it round-trips.
+        // The result parses as a ref again, so it can be used as `src`.
         assert!(
             pin("cgr.dev/chainguard/static:latest-glibc")
                 .parse::<Reference>()
@@ -1260,8 +1259,8 @@ mod tests {
         );
     }
 
-    /// What `oci_push` writes as its output: the reference it pushed to, never
-    /// missing the tag the registry filed it under.
+    /// `oci_push` writes the reference it pushed to as its output, always with
+    /// the tag the registry stored it under.
     #[test]
     fn full_ref_always_names_registry_repository_and_tag() {
         let d = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -1382,12 +1381,11 @@ mod tests {
     }
 
     /// A blob larger than one upload chunk reaches a registry whose post-PATCH
-    /// `Location` refuses another PATCH — Artifact Registry, observed with curl.
+    /// `Location` refuses another PATCH, as Google Artifact Registry does.
     ///
-    /// The chunked upload (POST, a PATCH per 512 KiB, PUT) followed that
-    /// `Location` into a 405 on the second PATCH, so every layer over one chunk
-    /// failed to push. One request carrying the whole body never asks the
-    /// registry for a second.
+    /// A chunked upload (POST, a PATCH per 512 KiB, PUT) gets a 405 from that
+    /// `Location` on the second PATCH, so every layer over one chunk fails to
+    /// push. One request with the whole body needs no PATCH.
     #[tokio::test]
     async fn a_blob_larger_than_a_chunk_pushes_in_one_request() {
         use sha2::Digest as _;
@@ -1396,7 +1394,7 @@ mod tests {
         let client = client(true);
         let reference: Reference = format!("127.0.0.1:{port}/p/r/img:t").parse().expect("ref");
 
-        // Past two of the old 512 KiB chunks, and not a multiple of one.
+        // More than two 512 KiB chunks, and not a multiple of one.
         let len: usize = 1024 * 1024 + 7;
         let data: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
         let digest = format!("sha256:{}", hex::encode(sha2::Sha256::digest(&data)));
@@ -1453,9 +1451,8 @@ mod tests {
         }
     }
 
-    /// An empty blob still pushes. A monolithic upload refuses an empty body
-    /// (`PushNoDataError`), so this has to take another route — POST then the
-    /// closing PUT, which is what an empty upload is anyway.
+    /// An empty blob can be pushed. The client's monolithic upload refuses an
+    /// empty body (`PushNoDataError`), so the push is a POST and the closing PUT.
     #[tokio::test]
     async fn an_empty_blob_pushes() {
         use sha2::Digest as _;
@@ -1490,9 +1487,9 @@ mod tests {
         }
     }
 
-    /// Only the registry saying "unknown" is missing. Anything an identity
-    /// problem or an outage looks like is an error, so an expired credential
-    /// never reports a published image as absent.
+    /// An image is missing only when the registry says "unknown". An identity
+    /// problem or an outage is an error, so an expired credential never reports
+    /// a published image as absent.
     #[test]
     fn only_an_unknown_answer_counts_as_not_found() {
         use oci_client::errors::{OciDistributionError as E, OciEnvelope, OciError, OciErrorCode};
@@ -1542,10 +1539,9 @@ mod tests {
         }
     }
 
-    /// A refusal is the registry typing a 401 or 403 (status, `UNAUTHORIZED`
-    /// or `DENIED`, a refused token exchange), wherever in the chain; a
-    /// missing image, an outage or a bare message is not one, whatever its
-    /// text says.
+    /// A refusal is a typed 401 or 403 anywhere in the chain: a status,
+    /// `UNAUTHORIZED` or `DENIED`, or a refused token exchange. A missing image,
+    /// an outage or a bare message is not one, whatever its text says.
     #[test]
     fn only_a_typed_401_or_403_is_a_refusal() {
         use oci_client::errors::{OciDistributionError as E, OciEnvelope, OciError, OciErrorCode};
@@ -1779,8 +1775,8 @@ mod tests {
     }
 
     /// A registry serving fixed manifests and blobs, which answers no blob
-    /// until `hold` of them have been asked for. So a test knows downloads
-    /// overlap, rather than hoping they do.
+    /// until `hold` of them have been asked for. So a test knows that downloads
+    /// overlap.
     struct BlobRegistry {
         port: u16,
         traffic: std::sync::Arc<(std::sync::Mutex<BlobTraffic>, std::sync::Condvar)>,
@@ -1788,7 +1784,7 @@ mod tests {
 
     impl BlobRegistry {
         /// `manifests` by tag or digest; `blobs` by the digest they are asked
-        /// for under, which a test may make a lie.
+        /// for under, which a test may make wrong on purpose.
         fn start(
             hold: usize,
             manifests: std::collections::BTreeMap<String, Vec<u8>>,
@@ -1954,8 +1950,8 @@ mod tests {
         let layers: Vec<Vec<u8>> = (0..8u8).map(|i| vec![i; 1000 + usize::from(i)]).collect();
         let mut all = layers.clone();
         all.push(config.clone());
-        // Held for one more than the bound: only a pull that breaks it gets
-        // there, and the timeout releases one that does not.
+        // Held for one more than the bound. Only a pull that breaks the bound
+        // reaches that count, and the timeout releases a pull that does not.
         let reg = BlobRegistry::start(
             BLOB_DOWNLOADS + 1,
             [("1".to_string(), image_manifest(&config, &layers))].into(),
@@ -1973,8 +1969,8 @@ mod tests {
         }
     }
 
-    /// Ctrl-C with downloads in flight ends the pull, and drops them and their
-    /// temp files, as one failed layer does its siblings.
+    /// Ctrl-C with downloads in flight ends the pull, and drops the downloads and
+    /// their temp files.
     #[tokio::test]
     async fn a_cancelled_pull_leaves_no_temp_file() {
         let config = b"{}".to_vec();
@@ -2002,8 +1998,8 @@ mod tests {
         assert_eq!(file_names(store.path()), Vec::<String>::new());
     }
 
-    /// What a killed pull left goes at the next one; a live pull's temp file,
-    /// and a finished blob however old, stay.
+    /// The next pull removes what a killed pull left. The temp file of a live
+    /// pull stays, and so does a finished blob of any age.
     #[test]
     fn only_stale_partials_are_swept() {
         let store = tempfile::tempdir().expect("tempdir");

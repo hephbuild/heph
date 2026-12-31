@@ -1,13 +1,13 @@
 //! `aws.sso_account`: an IAM Identity Center account, signed in to by heph
 //! itself, with no profile in the user's `~/.aws/config`.
 //!
-//! The source keeps per-user state (the host's `~/.heph/auth-state/<digest>`,
-//! keyed by the start URL, the SSO region and the session name) and runs the
-//! declared AWS CLI with `HOME=<state>/home` and `AWS_CONFIG_FILE` at a config
-//! it generates there, so the CLI's SSO token cache (`~/.aws/sso/cache`) and
-//! role-credential cache (`~/.aws/cli/cache`) land in the state, and deleting
-//! the state signs out. heph speaks no AWS protocol: every token comes from
-//! the CLI.
+//! The source keeps per-user state in the host's `~/.heph/auth-state/<digest>`,
+//! keyed by the start URL, the SSO region and the session name. It runs the
+//! declared AWS CLI with `HOME=<state>/home`, and with `AWS_CONFIG_FILE` at a
+//! config it generates in the state. The CLI's SSO token cache
+//! (`~/.aws/sso/cache`) and role-credential cache (`~/.aws/cli/cache`) are
+//! then in the state, so deleting the state signs out. heph speaks no AWS
+//! protocol: every token comes from the CLI.
 //!
 //! - **Login** (`heph auth login` only): `aws sso login --sso-session <s>
 //!   --use-device-code` unless the cached access token has more than ten
@@ -18,17 +18,18 @@
 //!   process` against that config, mapped onto kind `aws`.
 //! - **Probe**: no command. Signed out, a session that ended, or no role
 //!   chosen skips with a reason the sign-in repairs.
-//! - **Status** (`heph auth status`): no command. This account and its role
-//!   (declared, else the account's stored choice), and the shared session as
-//!   the token file says now: the access token's `expiresAt`, and whether its
-//!   refresh token can renew it. The session's end is never reported: the
-//!   token file holds the access token's expiry and the client registration's
-//!   (`registrationExpiresAt`), and neither is when the IAM Identity Center
-//!   session ends, which the CLI is not told.
+//! - **Status** (`heph auth status`): no command. It reports this account and
+//!   its role (declared, else the account's stored choice), and the shared
+//!   session as the token file has it: the access token's `expiresAt`, and
+//!   whether its refresh token can renew it. It never reports when the IAM
+//!   Identity Center session ends, because the CLI is not told. The token
+//!   file holds only the expiry of the access token and of the client
+//!   registration (`registrationExpiresAt`).
 //!
-//! The CLI owns the token file and writes it in place, so a reader can see it
-//! torn: the probe reads an unparsable one as "not signed in", and login,
-//! which needs the token, fails on one rather than read it as no roles.
+//! The CLI owns the token file and writes it in place, so a reader can see a
+//! partly written file. The probe reads a file it cannot parse as "not signed
+//! in". Login needs the token, so it fails on such a file and does not read it
+//! as "no roles".
 
 use anyhow::Context as _;
 use hplugin::credential::source::{
@@ -280,8 +281,8 @@ impl SsoAccount {
                 self.session.clone(),
             ],
             pass_env: PASS_ENV.iter().map(|s| (*s).to_owned()).collect(),
-            // The role is chosen per account: a login re-keys this account's
-            // credentials, not the other accounts' on the same session.
+            // The role is chosen per account: a login re-keys the credentials
+            // of this account, and not those of other accounts on the session.
             scopes: vec![self.account_id.clone()],
         }
     }
@@ -591,7 +592,7 @@ pub fn parse_process_credentials(stdout: &[u8], ttl: Option<&str>) -> anyhow::Re
     Ok(material)
 }
 
-/// The source.
+/// The `sso_account` credential source.
 #[derive(Debug)]
 pub struct SsoAccountSource {
     /// The plugin's configured name, for the messages that name the BUILD
@@ -610,8 +611,8 @@ impl SsoAccountSource {
         format!("heph.{}.{NAME}(...)", self.plugin)
     }
 
-    /// Sign in to the session unless its token is good for ten more
-    /// minutes (and `reauth` is not asked); the token afterwards.
+    /// Sign in to the session, unless its token is good for ten more minutes
+    /// and `reauth` is false. Returns the token the session then has.
     async fn sign_in(
         &self,
         ctx: &dyn LoginContext,
@@ -660,11 +661,13 @@ impl SsoAccountSource {
             ),
             CommandExit::Code(code) => anyhow::bail!("{shown} failed (exit {code})"),
         }
-        // The CLI's role cache is keyed by role, account and session, not
-        // by person: whoever signed in before must not be served from it.
-        // An acquire overlapping this login runs without the state's lock
-        // and can write the old identity back after this clear; that window
-        // is accepted (X9 in docs/CREDENTIALS.md).
+        // The CLI's role cache is keyed by role, account and session, not by
+        // person. Without this clear, the CLI could serve the credentials of
+        // whoever signed in before.
+        // An acquire runs without the state's lock, so one that overlaps this
+        // login can write the old identity back after the clear. This is a
+        // deliberate limitation: a lock on every acquire would make each
+        // build on this state wait for an interactive login.
         ctx.state_remove(ROLE_CACHE).await?;
         let token = ctx.state_read(&token_rel).await?.ok_or_else(|| {
             anyhow::anyhow!(

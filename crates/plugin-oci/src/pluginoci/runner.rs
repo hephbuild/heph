@@ -1,40 +1,31 @@
-//! `oci_runner` — a target that describes a container, so other targets can run
+//! `oci_runner`: a target that describes a container, so other targets can run
 //! inside it.
 //!
-//! Same contract as every other runner: the output is a `runner.json`, and
-//! consumers name this target with `runner = "//svc:runner"`.
+//! It has the same contract as every other runner: the output is a
+//! `runner.json`, and consumers name this target with `runner = "//svc:runner"`.
 //!
-//! # Why the image digest is the point
+//! # The fingerprint is the image digest
 //!
-//! "Which container did this build run in" is otherwise recorded nowhere. The
-//! fingerprint here is the image's content digest, resolved from the daemon at
-//! runner-build time — the one runner where the fingerprint already exists and
-//! needs no invention. Retagging `:latest` moves the digest, which moves this
-//! target's hashout, which re-keys every consumer. Nothing else in the tree
-//! makes that happen.
+//! The fingerprint is the image's content digest, resolved from the daemon when
+//! the runner target is built. When `:latest` points at a new image, the digest
+//! moves. That moves this target's hashout, which re-keys every consumer.
+//! Nothing else records which container a build ran in.
 //!
-//! # Session, not per-exec `docker run`
+//! # One container, not one `docker run` per target
 //!
-//! One container is held open for the build and targets run inside it via the
-//! agent protocol, rather than a fresh `docker run` per exec.
+//! The `oci` exec runner (`pluginoci::exec_runner`) holds one container open for
+//! the build and runs each target in it with `docker exec`.
 //!
-//! That is partly the obvious performance argument, but mostly a structural
-//! one: a per-exec `docker run` needs the *target's* sandbox directory and
-//! working directory in its argv, and a wrap runner's prefix is static by
-//! construction — it is the same argv for every target that uses it. Bending
-//! the wrap config into a template language to carry per-target paths would
-//! make every runner's config harder to read for one runner's benefit. The
-//! session's launch argv is static (the mounts are per *workspace*), and the
-//! per-target cwd travels in the agent request where it already belongs.
+//! A `docker run` per target would be slower. It would also need the target's
+//! sandbox directory and working directory in its argv, and the prefix of a
+//! `wrap` runner is the same argv for every target that uses it.
 //!
-//! # Mount policy is correctness, not preference
+//! # Mounts have the same paths as on the host
 //!
-//! Every absolute path the driver computed — tool symlinks, `$OUT`, `SRC_*` —
-//! is a host path. The workspace root and heph's home are therefore bind-mounted
-//! **at the same paths inside the container**. A remapped mount would leave the
-//! target resolving paths that do not exist, and it would do so silently. The
-//! heph binary is mounted read-only at its own path for the same reason: the
-//! agent inside the container is that binary.
+//! Every absolute path the driver computed (tool symlinks, `$OUT`, `SRC_*`) is a
+//! host path. The workspace root and heph's home are therefore bind-mounted
+//! **at the same paths inside the container**. With a mount at another path, the
+//! target would get paths that do not exist, and nothing would report it.
 
 use anyhow::Context as _;
 use async_trait::async_trait;
@@ -58,12 +49,12 @@ const OUT_FILE: &str = "runner.json";
 /// Where an `image` given as a target address is read from in the sandbox.
 const IMAGE_ORIGIN: &str = "image";
 
-/// Longest ref read out of an `image` target's output. A docker reference is
-/// well under this; anything longer is not a ref (an image archive named by
-/// mistake), and is refused before it is read into memory.
+/// Longest ref read from an `image` target's output. A docker reference is much
+/// shorter. Anything longer is not a ref (an image archive named by mistake),
+/// and is refused before it is read into memory.
 const MAX_REF_LEN: u64 = 4096;
 
-/// What a target `image` must be, said wherever one turns out not to be.
+/// What a target `image` must be, for every error about one that is not.
 const NOT_A_REF: &str =
     "`image` must name a target whose output is one image ref, such as an `oci.load`";
 
@@ -74,8 +65,8 @@ pub(crate) struct TargetSpec {
     /// (`"myimage:dev"`).
     ///
     /// A target is the usual form. The runner depends on it and reads the ref
-    /// it loaded from its output, so the ref is written once, on the load, and
-    /// whatever tag the load settled on — derived or fixed — is the one used.
+    /// it loaded from its output. So the ref is written once, on the load, and
+    /// the runner uses the load's tag, whether it is derived or fixed.
     ///
     /// A reference must already be in the daemon, put there from outside the
     /// build: the runner depends on nothing. An image the build loads is named
@@ -151,8 +142,8 @@ impl ManagedDriver for Driver {
         req: ParseRequest,
         _ctoken: &(dyn Cancellable + Send + Sync),
     ) -> anyhow::Result<ParseResponse> {
-        // Refused by name rather than as an unknown key: `deps` was how a
-        // reference runner waited for its load, and the fix is one line.
+        // Refused by name, not as an unknown key. Older BUILD files use `deps` to
+        // make a reference runner wait for its load, and the error gives the fix.
         if req.target_spec.config.contains_key("deps") {
             anyhow::bail!(
                 "oci.runner takes no `deps`: name the `oci.load` target as `image` \
@@ -212,18 +203,17 @@ impl ManagedDriver for Driver {
             })
             .collect();
 
-        // Never cached, whichever way `image` is given. The answer is a fact
-        // about *this* daemon's image store, and nothing in this target's key
-        // follows it: a load's output is its ref, and a fixed `tag` makes that
-        // the same bytes whichever image it loaded. A target `image` therefore
-        // keeps its key across a reload, and a cached runner would keep
-        // describing the old image.
-        // Remotely it would be worse still: one machine's resolution keying
-        // another's builds.
+        // Never cached, whichever way `image` is given. The digest depends on
+        // this daemon's image store, and nothing in this target's key follows
+        // it. A load's output is its ref, and with a fixed `tag` those bytes are
+        // the same for every image it loads. So a target `image` keeps its key
+        // across a reload, and a cached runner would describe the old image.
+        // From a remote cache, the digest one machine found would also key the
+        // builds of another.
         //
-        // The cost is one `docker image inspect` per build. Consumers still key
-        // on `runner.json`'s bytes, which move exactly when the digest does, so
-        // they stay cache hits until the image really changes.
+        // The cost is one `docker image inspect` per build. Consumers key on the
+        // bytes of `runner.json`, which move when the digest does, so they stay
+        // cache hits until the image changes.
 
         let out_path = hmodel::htpkg::join_rel_checked(pkg.as_str(), OUT_FILE)
             .with_context(|| format!("resolving {OUT_FILE} in package {pkg}"))?;
@@ -276,9 +266,8 @@ impl ManagedDriver for Driver {
             }
         };
 
-        // The digest, from the daemon. Resolved rather than trusted: a tag is a
-        // moving pointer, and a fingerprint that recorded the tag would not move
-        // when the image it names was rebuilt.
+        // The digest, from the daemon. A tag can point at a new image, and a
+        // fingerprint that held the tag would not move when that happens.
         let digest = {
             let argv = vec![
                 self.docker_bin.clone(),
@@ -321,22 +310,16 @@ impl ManagedDriver for Driver {
             );
         }
 
-        // No heph binary is mounted any more. The `session` form needed one —
-        // it worked by running `heph __runner-agent` inside the environment —
-        // and that is exactly what stopped a container check from working on a
-        // macOS host, where the binary is Darwin and the image is Linux.
-        // `docker exec` needs nothing of heph inside the image.
+        // The runner is this plugin's own `oci`, not the builtin `session`. A
+        // `session` runs `heph __runner-agent` inside the image, which fails on
+        // a macOS host: the binary is Darwin and the image is Linux. Its launch
+        // argv also cannot carry a cwd per exec. `docker exec` needs nothing of
+        // heph inside the image. See `pluginoci::exec_runner`.
         //
-        // Named `oci`, not `session`: this plugin implements the runner. See
-        // `pluginoci::exec_runner` for why a held `docker run` was the wrong
-        // shape — it needed heph's own binary runnable inside the image, which
-        // on a macOS host it is not, and a session launch argv cannot carry a
-        // per-exec cwd.
-        //
-        // Mounts are not declared here, because they are a property of *this
-        // machine*, and these bytes are in the key of every target that runs
-        // there. heph tells the runner the workspace root and its home at run
-        // (`RunnerCtx::visible_dirs`), and it mounts them.
+        // Mounts are not declared here, because they depend on this machine, and
+        // these bytes are in the key of every target that runs there. heph tells
+        // the runner the workspace root and its home at run
+        // (`RunnerCtx::visible_dirs`), and the runner mounts them.
         let doc = serde_json::json!({
             "version": 1,
             "fingerprint": format!("oci:{digest}"),
@@ -363,10 +346,10 @@ impl ManagedDriver for Driver {
 /// The image ref an `image` target wrote: one line, surrounding whitespace
 /// dropped (`oci.load` writes none; a hand-written `echo` adds a newline).
 ///
-/// Strict on everything else: a ref that came out empty, or as more than one
-/// line, is a producer that did not write a ref, and inspecting a guess at one
-/// would fingerprint the wrong image or fail with a message about the guess.
-/// A leading `-` is refused too: docker would read the ref as a flag.
+/// Everything else is refused. An empty output, or one of more than one line, is
+/// not a ref. Inspecting a guess would fingerprint the wrong image, or fail with
+/// a message about the guess. A leading `-` is refused too: docker would read
+/// the ref as a flag.
 ///
 /// `addr` is the `image` target's address, named in every error.
 fn read_image_ref(path: &std::path::Path, addr: &str) -> anyhow::Result<String> {
@@ -513,8 +496,8 @@ mod tests {
         Ok(())
     }
 
-    /// `deps` is refused with the one-line migration, in either form, rather
-    /// than as an anonymous unknown key.
+    /// `deps` is refused with a message that gives the migration, for both forms
+    /// of `image`, not as an unknown key.
     #[tokio::test]
     async fn deps_is_refused_with_the_migration() {
         for image in [":load", "app:dev"] {
@@ -603,8 +586,8 @@ mod tests {
         Ok(())
     }
 
-    /// Each way a producer can fail to have written a ref is refused, naming
-    /// what `image` expects, rather than inspecting a guess.
+    /// An output that is not a ref is refused with a message that says what
+    /// `image` expects. The runner never inspects a guess.
     #[test]
     fn what_is_not_a_ref_is_refused() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;

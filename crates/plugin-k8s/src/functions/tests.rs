@@ -36,8 +36,8 @@ fn presenter_config(got: &serde_json::Value) -> serde_json::Value {
     cfg
 }
 
-/// The presentation: the `k8s.kubernetes` helper naming the user, and
-/// nothing else — the presenter writes the kubeconfig and sets `KUBECONFIG`.
+/// The presentation holds only the `k8s.kubernetes` helper naming the user. The
+/// presenter writes the kubeconfig and sets `KUBECONFIG`.
 #[test]
 fn exec_credential_presents_the_user_through_the_helper() -> anyhow::Result<()> {
     let got = expand(&[("user", s("oidc"))])?;

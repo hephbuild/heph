@@ -1,22 +1,25 @@
 //! The OCI/container rules, and the pieces they share.
 //!
-//! Five drivers, split by what they need from the host:
+//! The drivers differ in what they need from the host:
 //!
-//! - [`docker_build`] — builds an image from a **Dockerfile**, by shelling out to
-//!   `docker buildx`. Needs a daemon, can `RUN`, and is not fully hermetic (see
-//!   its module docs for the list of what is deliberately not an input).
-//! - [`platform`] — probes the buildx builder's default platform, so
-//!   [`docker_build`] can fold it into the cache key. Exists only for that.
-//! - [`pull`] / [`push`] — speak the OCI distribution protocol in-process (see
-//!   [`registry`]). No docker, on any host.
-//! - [`exists`] / [`tag`] — the same protocol, on an image already in a
+//! - [`image`], [`layer`] and [`index`] assemble target outputs into images
+//!   in-process. They need no daemon.
+//! - [`docker_build`] builds an image from a **Dockerfile** with
+//!   `docker buildx`. It needs a daemon, can `RUN`, and is not fully hermetic
+//!   (its module docs list what is deliberately not an input).
+//! - [`platform`] probes the buildx builder's default platform, so that
+//!   [`docker_build`] can fold it into the cache key. It exists only for that.
+//! - [`pull`] and [`push`] speak the OCI distribution protocol in-process (see
+//!   [`registry`]). They need no docker, on any host.
+//! - [`exists`] and [`tag`] use the same protocol on an image already in a
 //!   registry: check that a reference resolves, or point more tags at it.
-//! - [`load`] — hands an image to a local docker daemon, which is the whole
-//!   point of it, so it talks to one by definition (through the API, not the CLI).
+//! - [`load`] hands an image to a local docker daemon, through the API and not
+//!   the CLI.
+//! - [`runner`] describes a container that other targets run inside.
 //!
-//! What lives here rather than in one of those: the pieces more than one of them
-//! needs — the archive format enum, platform-string handling, and the helpers
-//! for reading what a dep materialized into the sandbox.
+//! This module holds the pieces that more than one driver needs: the archive
+//! format enum, platform-string handling, and the helpers that read what a dep
+//! materialized into the sandbox.
 
 use anyhow::Context as _;
 use hdriver_support::driver_managed::{ManagedRunInput, ManagedRunRequest};
@@ -45,7 +48,7 @@ pub mod tag;
 
 /// Every driver the oci plugin exports, each under the local name its
 /// `config()` reports. The cdylib exports exactly this list, and in-process
-/// tests that stand the plugin up take it from here rather than from a copy.
+/// tests that register the plugin use it too.
 pub fn managed_drivers() -> Vec<Box<dyn hdriver_support::driver_managed::ManagedDriver>> {
     vec![
         // Assembles target outputs into an image. No daemon, no execution.
@@ -57,19 +60,19 @@ pub fn managed_drivers() -> Vec<Box<dyn hdriver_support::driver_managed::Managed
         Box::new(docker_build::Driver::new()),
         // Pulls a base image into a cacheable archive (or OCI layout).
         Box::new(pull::Driver::new()),
-        // Actions — uncached, they mutate a registry or the local daemon.
+        // Actions: uncached, because they change a registry or the local daemon.
         Box::new(push::Driver::new()),
         Box::new(load::Driver::new()),
         Box::new(tag::Driver::new()),
         // A check on a registry's current state, so uncached as well.
         Box::new(exists::Driver::new()),
-        // Asks buildx which platform it would build by default. Depended on,
-        // never named by a user.
+        // Asks buildx which platform it would build by default. Other targets
+        // depend on it; a user never names it.
         Box::new(platform::Driver::new()),
-        // Describes a container other targets run inside. Emits a
-        // `runner.json` naming the builtin `session` runner: the container is
-        // held open for the build and targets run in it over the agent
-        // protocol, so this plugin needs no runner implementation of its own.
+        // Describes a container other targets run inside. Its `runner.json`
+        // names the builtin `session` runner, which holds the container open
+        // for the build and runs targets in it over the agent protocol. So
+        // this plugin needs no runner implementation of its own.
         Box::new(runner::Driver::new()),
     ]
 }
@@ -77,10 +80,10 @@ pub fn managed_drivers() -> Vec<Box<dyn hdriver_support::driver_managed::Managed
 /// Refuse, at parse, a `${…}` in a registry reference that nothing would
 /// substitute, for a driver whose `ref` takes only `${read://…}`.
 ///
-/// The host resolves a `${read://pkg:name}` before the driver runs; anything
+/// The host resolves a `${read://pkg:name}` before the driver runs. Anything
 /// else would reach the registry as part of the reference, or fail at run with
-/// a reference-parse error naming neither the field nor what it accepts. A `$$`
-/// is refused as well: no image reference contains a `$`.
+/// a parse error that names neither the field nor what it accepts. A `$$` is
+/// refused as well: no image reference contains a `$`.
 pub(crate) fn check_ref_reads(driver: &str, raw: &str) -> anyhow::Result<()> {
     check_reads(driver, "ref", raw).map(|_| ())
 }
@@ -115,9 +118,8 @@ pub(crate) fn check_reads(driver: &str, field: &str, raw: &str) -> anyhow::Resul
 /// Refuse a `${runtime_read://…}` in `field`, naming it.
 ///
 /// An image reference or a tag selects what is read or written in a registry,
-/// and a runtime read is kept out of the cache key: a hit would serve the
-/// result for one reference to a run naming another. A runtime read is a
-/// label, never a selector.
+/// and a runtime read is kept out of the cache key. A hit would serve the
+/// result for one reference to a run that names another.
 pub(crate) fn refuse_runtime_read(
     driver: &str,
     field: &str,
@@ -222,9 +224,9 @@ fn hash_dep_count<H: std::hash::Hasher>(deps: &[String], state: &mut H) {
 }
 
 /// Pin an image dep to the archive output group (`""`). An explicit group is
-/// rejected rather than honoured: every other group on a `docker_build` target
-/// (`digest`) is a text file, and handing the archive reader a text file where
-/// it expects a layout fails deep inside the parse.
+/// refused. The only other group on a `docker_build` target (`digest`) is a
+/// text file, and the archive reader would fail on it with an error from deep
+/// inside the parse.
 pub(crate) fn pin_archive_group(
     image_ref: &mut TargetAddr,
     spec_value: &str,
@@ -247,9 +249,8 @@ pub(crate) fn pin_archive_group(
 /// because a buildx multi-platform image nests one index inside another and
 /// records the platform on the *inner* entry.
 ///
-/// A single-image layout has nothing to choose and is returned as-is — asking a
-/// one-platform archive for `linux/amd64` and failing because its index carries
-/// no platform annotation would be pedantry, not safety.
+/// The image of a single-image layout is returned without a check, because its
+/// index may carry no platform annotation to compare with.
 pub(crate) fn select_platform(
     layout: &archive::Layout,
     platform: &str,
@@ -283,9 +284,9 @@ pub(crate) fn select_platform(
 
 /// Whether an attribute value names a target rather than a path.
 ///
-/// The same two prefixes every other target-valued attribute here accepts
-/// (`context`, `bases`, `image`): `//pkg:name` absolute, `:name` in this
-/// package. No path worth writing starts with either.
+/// Every other target-valued attribute here (`context`, `bases`, `image`)
+/// accepts the same two prefixes: `//pkg:name` is absolute, `:name` is in this
+/// package. A real path starts with neither.
 pub(crate) fn is_addr(value: &str) -> bool {
     value.starts_with("//") || value.starts_with(':')
 }
@@ -303,10 +304,10 @@ pub(crate) fn ws_path(pkg: &str, rel: &str) -> String {
 /// The platform a pull or load resolves to when the BUILD file does not name
 /// one: Linux on the host's own architecture.
 ///
-/// The OS is pinned to `linux` rather than taken from the host because container
-/// images are Linux images: on macOS, asking a manifest list for a `darwin`
-/// instance finds nothing, while the daemon's own default would quietly be
-/// `linux` from inside its VM. Same target, two different answers, one an error.
+/// The OS is always `linux`, not the host's, because container images are Linux
+/// images. On macOS, a manifest list has no `darwin` instance, while the
+/// daemon's own default is `linux`, from inside its VM. With the host's OS, a
+/// pull would fail where the daemon succeeds.
 pub(crate) fn default_platform() -> String {
     let arch = match std::env::consts::ARCH {
         "x86_64" => "amd64",
@@ -316,22 +317,19 @@ pub(crate) fn default_platform() -> String {
     format!("linux/{arch}")
 }
 
-/// Split `os/arch` into its parts.
 /// Normalize a platform string to the spelling BuildKit and containerd use.
 ///
-/// The same platform has several accepted spellings — `linux/x86_64` and
-/// `linux/amd64` are the same machine, `linux/arm64/v8` and `linux/arm64` the
-/// same CPU — and every one of them was previously carried verbatim into
-/// `--platform`, into the cache key, and (once `context_by_platform` stages by
-/// platform) into a directory name. Two spellings therefore meant two cache
-/// entries for one image, and a staged directory a Dockerfile expanding
-/// `TARGETPLATFORM` could never find.
+/// One platform has several accepted spellings: `linux/x86_64` and
+/// `linux/amd64`, or `linux/arm64/v8` and `linux/arm64`. The string goes into
+/// `--platform`, into the cache key, and into the directory name that
+/// `context_by_platform` stages. Without this, two spellings give one image two
+/// cache entries, and a Dockerfile that expands `TARGETPLATFORM` does not find
+/// the staged directory.
 ///
-/// This is a deliberate subset of containerd's rules — the aliases people
-/// actually type, plus the redundant default variant — not a reimplementation
-/// of its full table. An unknown os/arch passes through lowercased rather than
-/// being rejected: BuildKit accepts platforms heph has never heard of, and
-/// guessing wrong here would be worse than carrying the user's own word.
+/// This is a deliberate subset of containerd's rules: the common aliases and
+/// the redundant default variant. An unknown os/arch is lowercased and passed
+/// through, not refused, because BuildKit accepts platforms that heph does not
+/// know.
 pub(crate) fn normalize_platform(platform: &str) -> anyhow::Result<String> {
     let lower = platform.to_ascii_lowercase();
     let (os, arch) = split_platform(&lower)?;
@@ -343,7 +341,7 @@ pub(crate) fn normalize_platform(platform: &str) -> anyhow::Result<String> {
         "i386" | "i686" | "x86" => "386",
         other => other,
     };
-    // containerd treats v8 as arm64's default and drops it; keeping it would
+    // containerd treats v8 as arm64's default and drops it. Keeping it would
     // make `linux/arm64` and `linux/arm64/v8` two keys for one CPU.
     let variant = if arch == "arm64" && variant == "v8" {
         ""
@@ -358,6 +356,7 @@ pub(crate) fn normalize_platform(platform: &str) -> anyhow::Result<String> {
     })
 }
 
+/// Split `os/arch` into its parts.
 pub(crate) fn split_platform(platform: &str) -> anyhow::Result<(&str, &str)> {
     // A platform may carry a variant (`linux/arm/v7`); only os and arch select
     // an instance out of a manifest list.
@@ -378,11 +377,11 @@ pub(crate) fn is_os_arch(platform: &oci_client::manifest::Platform, os: &str, ar
 /// All paths a Dep input materialized into the sandbox, read from its list
 /// ([`ManagedRunInput::listed_paths`]).
 ///
-/// The list covers the whole origin. A dep that produces several artifacts (a
-/// `glob()` or a `group`, one per file) reaches the driver as several inputs
-/// sharing that origin, so call this once per origin the driver declared in
-/// `parse`, never once per input: per input, every file comes back once per
-/// artifact.
+/// Call this once per origin the driver declared in `parse`, never once per
+/// input. The list covers the whole origin, and a dep that produces several
+/// artifacts (a `glob()` or a `group`, one per file) reaches the driver as
+/// several inputs with that origin. A call per input would return every file
+/// once per artifact.
 fn dep_files(req: &ManagedRunRequest<'_, '_>, origin_id: &str) -> anyhow::Result<Vec<PathBuf>> {
     match find_dep_input(req, origin_id) {
         Some(m) => m.listed_paths(),
@@ -390,16 +389,16 @@ fn dep_files(req: &ManagedRunRequest<'_, '_>, origin_id: &str) -> anyhow::Result
     }
 }
 
-/// Absolute path of the OCI layout a dep materialized — a layout *directory*,
-/// or the single archive file that is the other shape this plugin writes.
+/// Absolute path of the OCI layout a dep materialized: a layout *directory*, or
+/// a single archive file. This plugin writes both shapes.
 ///
 /// A dep's list names *files*, never the directories holding them, so the root
-/// cannot be found by looking for a directory entry. It is found by its marker
-/// instead: an OCI layout is exactly a tree with an `oci-layout` file at its
-/// root, which is also what buildx's `oci-layout://` wants pointed at.
+/// has no entry of its own. It is found by its marker: an OCI layout has an
+/// `oci-layout` file at its root. That root is also the path buildx's
+/// `oci-layout://` needs.
 ///
 /// `attr` and `dep` name the BUILD-file attribute and its entry in the error,
-/// since the same shape is consumed by `base` and `images`.
+/// because both `base` and `images` take this shape.
 pub(crate) fn layout_path(
     req: &ManagedRunRequest<'_, '_>,
     origin: &str,
@@ -461,7 +460,7 @@ pub(crate) fn dep_input<'r>(
     req: &'r ManagedRunRequest<'_, '_>,
     origin_id: &str,
 ) -> anyhow::Result<&'r ManagedRunInput> {
-    // The origin id is internal correlation: never said (O1).
+    // The origin id is internal, so the error never names it.
     find_dep_input(req, origin_id).context("no such dep input in the sandbox")
 }
 
@@ -480,8 +479,7 @@ fn find_dep_input<'r>(
 }
 
 /// Absolute path to the single file a Dep input materialized into the sandbox.
-/// Errors unless exactly one file was produced, so a caller expecting one
-/// archive fails loudly on a mis-declared dep.
+/// Errors unless the dep produced exactly one file.
 pub(crate) fn dep_single_file(
     req: &ManagedRunRequest<'_, '_>,
     origin_id: &str,
@@ -507,10 +505,9 @@ fn basename(path: &str) -> anyhow::Result<&std::ffi::OsStr> {
 }
 /// Fake-binary scaffolding shared by every driver's `run()` tests.
 ///
-/// The drivers' whole job is to assemble a command and interpret its result, so
-/// the interesting behaviour only shows up once something is actually executed.
-/// These helpers stand a shell script in for `docker`, record what it
-/// was called with, and let a test dictate how it behaves.
+/// A driver assembles a command and interprets its result, so a test has to
+/// execute something. These helpers put a shell script in the place of
+/// `docker`, record its arguments, and let a test choose its behaviour.
 #[cfg(test)]
 pub(crate) mod testfake {
     use hdriver_support::driver_managed::{ManagedRunInput, ManagedRunRequest};
@@ -544,10 +541,8 @@ pub(crate) mod testfake {
         /// Install an executable fake at `name`. `body` runs after the call has
         /// been recorded; `$@` is the argv and `$LOG` the record file.
         ///
-        /// The log path is derived from `$0` rather than an environment
-        /// variable, because the driver clears the child's environment — which
-        /// is the point, and which a fake depending on an inherited var would
-        /// quietly defeat.
+        /// The log path is derived from `$0`, not from an environment variable,
+        /// because the driver clears the child's environment.
         pub(crate) fn fake(&self, name: &str, body: &str) -> String {
             let path = self.dir.path().join(name);
             let script = format!(
@@ -598,12 +593,12 @@ pub(crate) mod testfake {
         }
     }
 
-    /// Build a `ManagedRunRequest` over `sandbox` for `def`, with one Dep input
-    /// per (origin_id, materialized paths) pair.
-    /// What the seeded probe dep reports. Tests asserting on `--platform` match
-    /// this; a test that needs another platform passes its own probe dep.
+    /// What the probe dep that [`run_request`] adds reports. Tests that assert on
+    /// `--platform` match this.
     pub(crate) const PROBED_PLATFORM: &str = "linux/arm64";
 
+    /// Build a `ManagedRunRequest` over `sandbox` for `def`, with one Dep input
+    /// per (origin_id, materialized paths) pair.
     pub(crate) fn run_request<'a>(
         request_id: &'a String,
         hashin: &'a str,
@@ -615,10 +610,8 @@ pub(crate) mod testfake {
         std::fs::create_dir_all(&list_dir).expect("mkdir lists");
 
         // Every `docker_build` without explicit `platforms` depends on the probe
-        // target, so a runnable request needs its output. Seeded here rather
-        // than in each test: it is a precondition of running at all, not
-        // something an individual test is making a statement about. A test that
-        // wants a specific platform passes its own.
+        // target, so a request cannot run without the probe's output. A test
+        // that needs a specific platform passes its own probe dep.
         let mut deps: Vec<(&str, Vec<PathBuf>)> = deps.to_vec();
         if !deps
             .iter()
@@ -717,9 +710,8 @@ mod tests {
     }
 
     /// The IO-bound drivers (pull, push, load, uncompressed layer, index,
-    /// image) cost 0.1 cpu when the target declares none; a declared `cpu`
-    /// replaces it, and
-    /// neither moves the def hash.
+    /// image) cost 0.1 cpu when the target declares none. A declared `cpu`
+    /// replaces it, and neither moves the def hash.
     #[tokio::test]
     async fn io_drivers_default_to_a_tenth_of_a_cpu_unhashed() {
         use hcore::hasync::StdCancellationToken;
@@ -849,8 +841,8 @@ mod tests {
         let err = format!("{:#}", dep_single_file(&req, "two").expect_err("two"));
         assert!(err.contains("more than one file"), "got: {err}");
 
-        // O1: the origin is internal correlation; an error names the dep's
-        // producer when it has one, and nothing otherwise.
+        // The origin id is internal, so an error never names it. It names the
+        // dep's producer when there is one.
         for origin in ["o1-origin", "empty", "two"] {
             let err = format!("{:#}", dep_single_file(&req, origin).expect_err(origin));
             assert!(!err.contains(&format!("{origin:?}")), "got: {err}");

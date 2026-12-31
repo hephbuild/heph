@@ -1,12 +1,14 @@
 //! `heph.relocate.files(...)`: the files of many deps at other paths, under one
 //! name.
 //!
-//! It puts the deps in buckets, and declares one `relocate` per bucket: what is
-//! in a bucket is one set of files, so a file two of its deps reach is one
-//! file. There is a bucket per name of `deps`, and, only if an option uses
-//! `{package}`, one per package. The package is spelled out in what is
-//! declared, so the driver never sees `{package}`: where it puts a file stays a
-//! function of the paths and the options alone.
+//! It puts the deps in buckets, and declares one `relocate` per bucket. A bucket
+//! is one set of files, so a file that two of its deps reach is one file. There
+//! is a bucket per name of `deps`, and, only if an option uses `{package}`, one
+//! per package.
+//!
+//! The declared targets hold the package itself, so the driver never sees
+//! `{package}`. Where it puts a file stays a function of the paths and the
+//! options alone.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -281,8 +283,8 @@ fn relocate(
 }
 
 /// `options`, checked, with `{package}` replaced by `package`. A directory that
-/// is then empty is not set. A pattern is refused: dropped, an `include` would
-/// keep every file.
+/// is then empty is not set. A pattern that is then empty is refused: without
+/// it, an `include` would keep every file.
 fn for_package(options: &Options, package: &str) -> anyhow::Result<Options> {
     let in_glob = escape_fs_literal(package);
     let patterns = |option: &str, patterns: &[String]| -> anyhow::Result<Vec<String>> {
@@ -617,7 +619,7 @@ mod tests {
         }
     }
 
-    /// Whatever the order of the dict, which arrives as a `HashMap`.
+    /// The dict arrives as a `HashMap`, so its order is random.
     #[tokio::test]
     async fn what_is_declared_does_not_depend_on_map_order() {
         let names = ["h", "c", "a", "j", "e", "b", "i", "d", "g", "f"];

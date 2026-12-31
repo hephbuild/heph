@@ -11,11 +11,9 @@ use std::sync::OnceLock;
 
 const MAX_ARG_STRLEN: usize = 131072;
 
-/// This system's `ARG_MAX`, straight from `sysconf(3)` — the same value
-/// `getconf ARG_MAX` prints, without forking a process to read it (which cost
-/// a fork+exec on the first exec target of every run). `None` when the limit is
-/// indeterminate (`-1`), which leaves `env` unfiltered exactly as a failed
-/// `getconf` did.
+/// This system's `ARG_MAX` from `sysconf(3)`. `getconf ARG_MAX` prints the same
+/// value, but would cost a fork+exec on the first exec target of every run.
+/// `None` when the limit is indeterminate (`-1`), which leaves `env` unfiltered.
 fn detect_max_args() -> Option<i64> {
     // SAFETY: sysconf has no preconditions; it reads a system constant.
     let v = unsafe { libc::sysconf(libc::_SC_ARG_MAX) };
@@ -71,9 +69,9 @@ fn filter_impl(
         .filter(|(k, _)| protected.contains(k))
         .map(|(k, _)| k.as_str())
         .collect();
-    // Only a *credential* that cannot fit is worth failing for. With nothing
-    // protected left, the pre-existing behaviour stands: evict everything and let
-    // `execve` decide, which is what a target with a huge argv has always got.
+    // Only a *credential* that cannot fit fails the target here. With nothing
+    // protected left, everything is evicted and `execve` decides, as for a target
+    // with a huge argv.
     if !names.is_empty() && env_byte_length(env) + args_len >= maxl {
         names.sort_unstable();
         anyhow::bail!(
@@ -90,21 +88,19 @@ fn filter_impl(
 /// Fit `env` under this system's `ARG_MAX`, evicting the longest entries first.
 ///
 /// `protected` names entries the limiter may **never** evict: credential values.
-/// Without that exemption the eviction order — longest first — picks precisely a
-/// session token, and because `ARG_MAX` differs by operating system the same
-/// BUILD file would keep the credential on Linux and drop it on macOS, then run
-/// unauthenticated or against whatever ambient identity the host had. That is a
-/// silent per-platform divergence in *who the build acts as*, which is the one
-/// class of difference this must never produce.
+/// Without that exemption, longest-first eviction would pick a session token.
+/// `ARG_MAX` differs by operating system, so the same BUILD file would keep the
+/// credential on Linux and drop it on macOS. The target would then run
+/// unauthenticated, or as whatever identity the host has. *Who the build acts
+/// as* must never differ by platform without an error.
 ///
 /// If the protected set alone does not fit, the target fails rather than
 /// spawning.
 ///
-/// Which non-protected entries get evicted depends on the host's `ARG_MAX`,
-/// and that value is not part of any cache key: two hosts with different
-/// limits can run the same target with different environments under the same
-/// key. This predates reading the limit from `sysconf` and is documented here,
-/// not fixed.
+/// Known limit: which non-protected entries get evicted depends on the host's
+/// `ARG_MAX`, and that value is not part of any cache key. Two hosts with
+/// different limits can run the same target with different environments under the
+/// same key.
 ///
 /// `args_len` is the argv's total length in bytes, program included.
 pub fn filter_long_env(
@@ -135,8 +131,8 @@ mod tests {
     }
 
     /// The limit comes from `sysconf`, and it is the one `getconf ARG_MAX`
-    /// reports — the source this replaced. A `None` or a value that disagrees
-    /// would silently change which env entries a target keeps.
+    /// reports. A `None` or a value that disagrees would silently change which
+    /// env entries a target keeps.
     #[test]
     fn arg_max_is_read_from_sysconf_and_matches_getconf() {
         let got = detect_max_args().expect("ARG_MAX is determinate on every supported target");
@@ -200,7 +196,7 @@ mod tests {
         assert!(env.is_empty());
     }
 
-    /// The eviction order is longest-first, which is precisely a session token.
+    /// The longest entry is evicted first, and that is often a session token.
     #[test]
     fn a_credential_is_never_the_entry_that_gets_evicted() {
         let mut env = vec![
@@ -224,10 +220,9 @@ mod tests {
         assert!(msg.contains("unauthenticated"), "{msg}");
     }
 
-    /// `MAX_ARG_STRLEN` is a per-entry cap, and dropping a protected entry for it
-    /// would be the same silent de-authentication by another route. Keeping it
-    /// makes `execve` fail with `E2BIG`, which is a visible failure rather than a
-    /// build that quietly ran as nobody.
+    /// `MAX_ARG_STRLEN` is a cap on each entry. If a protected entry over it were
+    /// dropped, the target would run unauthenticated with no error. Keeping it
+    /// makes `execve` fail with `E2BIG`, which is visible.
     #[test]
     fn an_overlong_credential_is_kept_so_the_spawn_fails_visibly() {
         let mut env = vec![("TOKEN".to_string(), "x".repeat(MAX_ARG_STRLEN + 10))];
@@ -235,9 +230,8 @@ mod tests {
         assert_eq!(env.len(), 1, "a credential is never silently dropped");
     }
 
-    /// The pre-credential behaviour is untouched: a target whose argv alone
-    /// blows past ARG_MAX still gets an empty env and a spawn attempt, not a new
-    /// hard failure.
+    /// Without credentials, a target whose argv alone exceeds `ARG_MAX` gets an
+    /// empty env and a spawn attempt, not a failure here.
     #[test]
     fn a_target_with_no_credentials_still_just_gets_everything_evicted() {
         let mut env = vec![("A".to_string(), "x".repeat(100))];

@@ -27,13 +27,13 @@ pub struct Target {
     /// shorthand or `{enabled, remote, history}` dict). `None` lets the driver
     /// default it (exec: local+remote on).
     pub cache: Option<Value>,
-    /// Sandbox this target contributes to whoever depends on it — the deps/tools
-    /// the engine folds into a dependent's def when transitives are applied.
+    /// Sandbox this target contributes to whoever depends on it: the deps and
+    /// tools the engine adds to a dependent's def when it applies transitives.
     pub transitive: Sandbox,
-    /// Extra config entries merged verbatim after the derived ones — for
-    /// drivers whose schema the fields above don't model (e.g. `group`, whose
-    /// `deps` is a flat list where this provider's `deps` field derives a
-    /// per-group map).
+    /// Extra config entries, merged verbatim after the derived ones. They are for
+    /// drivers whose schema the fields above do not model. For example, `group`
+    /// takes a flat list as `deps`, but the `deps` field here gives a map per
+    /// group.
     pub raw_config: HashMap<String, Value>,
 }
 

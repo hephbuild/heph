@@ -53,8 +53,8 @@ fn a_token_answers_under_the_configured_username() {
     assert_eq!(doc["Secret"], "ya29.t");
 }
 
-/// The material's own username is the identity's: the configured one only
-/// stands in for a username the material lacks.
+/// The material's own username belongs to the identity. The configured one is
+/// used only when the material has none.
 #[test]
 fn the_materials_username_wins_over_the_configured_one() {
     let out = respond(
@@ -68,9 +68,9 @@ fn the_materials_username_wins_over_the_configured_one() {
     assert_eq!(doc["Secret"], "p");
 }
 
-/// Neither a material nor a configured username: refused, never answered
-/// under a made-up name (the kind check refuses it earlier; this is the
-/// answer's own guard), and the refusal says what to set.
+/// With no username in the material or the config, the request is refused,
+/// never answered under an invented name, and the error says what to set. The
+/// kind check refuses it earlier; this is the check in the answer itself.
 #[test]
 fn a_token_without_any_username_is_refused() {
     let err = respond(
@@ -86,10 +86,10 @@ fn a_token_without_any_username_is_refused() {
     assert!(!msg.contains("secret-material"), "{msg}");
 }
 
-/// The parse-time half: without a configured `username`, the presenter
-/// needs one in the material, so the kind check refuses a bearer source and
-/// says what to set; with one, a bearer source passes. Basic material passes
-/// either way.
+/// The check at parse: without a configured `username`, the presenter needs
+/// one in the material, so the kind check refuses a bearer source and says
+/// what to set. With one, a bearer source passes. Basic material passes in
+/// both cases.
 #[test]
 fn a_bearer_source_needs_a_configured_username() {
     use hplugin::credential::source::{Yield, check_kind};
@@ -115,7 +115,6 @@ fn a_bearer_source_needs_a_configured_username() {
     check_kind(&basic, &named).expect("basic still");
 }
 
-/// An empty configured username is refused at parse.
 #[test]
 fn the_check_refuses_an_empty_username() {
     let err = testing::check(
@@ -131,7 +130,8 @@ fn the_check_refuses_an_empty_username() {
     );
 }
 
-/// T-P, the docker half (git's is the auth plugin's).
+/// The helper answers only for a declared registry. The host is compared
+/// without case, after one scheme and one trailing slash are stripped.
 #[test]
 fn printer_matches_requests() {
     let m = material(&[("token", "t"), ("username", "u")], None);
@@ -199,8 +199,8 @@ fn an_unmatched_helper_request_fails_naming_the_declared_ones() {
     assert!(!msg.contains("secret-material"), "{msg}");
 }
 
-/// A credential renders a section per registry naming its own helper, and
-/// its own shim; the config is the merge's.
+/// A credential renders its own shim, and a section per registry that names
+/// its own helper. The merge writes the config.
 #[test]
 fn docker_presents_its_registries_and_its_own_shim() {
     let m = material(&[("token", "t")], None);
@@ -272,9 +272,10 @@ fn merge(parts: &[(&str, &[&str])]) -> anyhow::Result<Merged> {
     })
 }
 
-/// Two credentials' registries merge into one config, each registry naming
-/// its own credential's helper, in registry order whatever the credentials'
-/// order; `DOCKER_CONFIG` names the directory it is merged into.
+/// The registries of two credentials merge into one config, where each
+/// registry names its own credential's helper. They are in registry order,
+/// whatever the order of the credentials. `DOCKER_CONFIG` names the directory
+/// of the merged config.
 #[test]
 fn docker_merges_every_credentials_registries_into_one_config() {
     let ghcr = credential_shim("heph", "//auth:ghcr");
@@ -307,8 +308,9 @@ fn docker_merges_every_credentials_registries_into_one_config() {
     assert_eq!(merge(&[]).expect("nothing"), Merged::default());
 }
 
-/// One registry from two credentials is refused at the merge too, naming
-/// both and the registry: the check's claims refuse it first, at parse.
+/// The claims of the check refuse one registry from two credentials first, at
+/// parse. The merge refuses it too, and names both credentials and the
+/// registry.
 #[test]
 fn docker_refuses_one_registry_from_two_credentials() {
     let err = merge(&[
@@ -323,8 +325,8 @@ fn docker_refuses_one_registry_from_two_credentials() {
     );
 }
 
-/// The host holds the presenter to its declaration (D20): the declaration
-/// itself, and what a render writes.
+/// The host checks the presenter's declaration, and checks that a render and a
+/// merge write only what it declares.
 #[test]
 fn the_declaration_and_a_render_pass_the_host_check() {
     let ps = presenters();
@@ -355,8 +357,8 @@ fn the_declaration_and_a_render_pass_the_host_check() {
     }
 }
 
-/// The `docker` subdirectory is the presenter's own: another presenter
-/// naming it, in any case, is refused at registration.
+/// The `docker` subdirectory belongs to this presenter. Another presenter that
+/// names it, in upper or lower case, is refused at registration.
 #[test]
 fn the_docker_subdirectory_is_owned() {
     let decl = Docker.declaration();
@@ -370,7 +372,7 @@ fn the_docker_subdirectory_is_owned() {
     assert!(format!("{err:#}").contains(COMPONENT), "{err:#}");
 }
 
-/// A presentation with no registry is refused at parse; one with registries
+/// A presentation with no registry is refused at parse. One with registries
 /// claims each, as compared (no scheme, no trailing slash, lowercased).
 #[test]
 fn the_check_needs_a_registry() {
@@ -398,8 +400,6 @@ fn the_check_needs_a_registry() {
     );
 }
 
-/// What the auth plugin's helper derive used to refuse for docker: an unknown
-/// key, and a deferred value anywhere in the config.
 #[test]
 fn the_check_refuses_an_unknown_key_and_a_deferred_value() {
     let err = testing::check(
@@ -422,9 +422,8 @@ fn the_check_refuses_an_unknown_key_and_a_deferred_value() {
     assert!(format!("{err:#}").contains("`registries`"), "{err:#}");
 }
 
-/// Moved here from `heph.auth.docker` (G7), unchanged but for the name: the
-/// `oci.docker` helper for the registries, which the presenter's own check
-/// takes.
+/// `heph.oci.docker` returns the `oci.docker` helper for the registries, and
+/// the presenter's own check accepts it.
 #[test]
 fn docker_function_is_the_helper_for_its_registries() {
     use hcore::htvalue::Value;
@@ -461,9 +460,9 @@ fn docker_function_is_the_helper_for_its_registries() {
     );
 }
 
-/// `username` reaches the helper only when passed, so a declaration without
-/// it keeps the helper dict, and so the resolution key, it had; with it, the
-/// presenter's own check takes the helper.
+/// `username` reaches the helper only when passed. Otherwise a declaration
+/// without it would get another helper dict, and so another resolution key.
+/// With it, the presenter's own check accepts the helper.
 #[test]
 fn docker_function_sets_username_only_when_passed() {
     use hcore::htvalue::Value;

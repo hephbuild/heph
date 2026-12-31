@@ -1,29 +1,26 @@
 //! Build-status aggregation for the GitHub Actions hook.
 //!
-//! Folds the engine's [`BuildEvent`] stream into the handful of facts the two
-//! renderers need. The shape is driven by one constraint: **a CI run has ~20k
-//! targets**, so nothing retained here may be proportional to the graph and
-//! nothing rendered from it may be a per-target list.
+//! Folds the engine's [`BuildEvent`] stream into the few facts that the two
+//! renderers need. **A CI run has ~20k targets**, so nothing retained here may
+//! be proportional to the graph, and nothing rendered from it may be a
+//! per-target list.
 //!
-//! The rules that follow from that, and the reasons they are not negotiable:
+//! The rules that follow from that:
 //!
-//! - **One record per *in-flight* target**, dropped at `ResultEnd`. The previous
-//!   design kept `finished` and `cache_hit` as graph-wide `BTreeSet<String>`s but
-//!   only ever read them as `matched ∩ …`, retaining ~16 MB at 100k targets of
-//!   which ~90% was never read. The TUI reached the same conclusion after
-//!   measuring (`crates/tui/src/tui/progress.rs:668`): fold at both edges, keep
-//!   no history.
+//! - **One record per *in-flight* target**, dropped at `ResultEnd`. A
+//!   graph-wide set of finished targets and one of cache hits would retain
+//!   ~16 MB at 100k targets, and ~90% of it would never be read.
 //! - **Counters, not sets**, for everything whose only use is a number.
 //! - **Failures are tracked by *root*.** One broken leaf under 20k dependents
-//!   produces 20k `ResultEnd`s carrying `dependency failed (root: …)`; counting
-//!   them individually renders `failed: 20001` and buries the actual cause. Each
-//!   collateral failure increments its root's `blocked` count and a per-package
-//!   tally instead of allocating a row.
-//! - **Slowest-completed is a bounded top-N heap**, never a map. Retaining a
-//!   duration per completed target costs ~118 B each — ~2.4 MB at 20k, ~12 MB at
-//!   100k — for a list that only ever shows 20 rows.
+//!   produces 20k `ResultEnd`s that name it as their root. Counting each one
+//!   would render `failed: 20001` and hide the cause. Each collateral failure
+//!   increments its root's `blocked` count and a per-package tally instead of
+//!   allocating a row.
+//! - **The slowest completed targets are a bounded top-N heap**, never a map. A
+//!   duration per completed target costs ~118 B each (~2.4 MB at 20k, ~12 MB at
+//!   100k), for a list that shows only 20 rows.
 //! - **The addr `String` is allocated once**, into a `Box<str>` key on first
-//!   sight; every later event for that target is a lookup and a field write.
+//!   sight. Every later event for that target is a lookup and a field write.
 
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
@@ -38,13 +35,12 @@ use std::borrow::Cow;
 /// capped at this, so the memory is constant regardless of graph size.
 pub(crate) const SLOWEST_KEPT: usize = 20;
 
-/// A completed target shorter than this is left out of the "slowest" table: a
-/// build of quick targets would otherwise fill it with rows nobody can act on.
+/// A completed target shorter than this is left out of the "slowest" table.
+/// Otherwise a build of quick targets fills it with rows nobody can act on.
 pub(crate) const SLOWEST_MIN_MS: u64 = 1_000;
 
-/// Root failures retained with full detail. Beyond this only the count is kept —
-/// a build with 200 independent breakages is a catastrophe whose report is the
-/// count, not the list.
+/// Root failures retained with full detail. Beyond this only the count is kept:
+/// for a build with 200 independent failures, the count says more than a list.
 pub(crate) const ROOTS_KEPT: usize = 10;
 
 /// One long-running phase a target can be in. A target is slow because of a
@@ -52,10 +48,10 @@ pub(crate) const ROOTS_KEPT: usize = 10;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Phase {
     Execute,
-    /// Warming a scratch cache before the target can run — seeding a lineage or
-    /// pulling a snapshot from the remote. On the critical path (it holds the
-    /// slot guard and precedes the worker permit), so unlike a background upload
-    /// it belongs in "running longest".
+    /// Warming a scratch cache before the target can run: seeding a lineage or
+    /// pulling a snapshot from the remote. It holds the slot guard and precedes
+    /// the worker permit, so it is on the critical path. Unlike a background
+    /// upload, it belongs in "running longest".
     ScratchPrepare,
     /// Waiting for a remote cache's credential before the lookup. Not
     /// execution: it moves no counter, only names what the target is on.
@@ -86,9 +82,10 @@ struct TargetRec {
     phase: Option<(Phase, u64)>,
     driver: Option<Box<str>>,
     /// When this target's first `ExecuteStart` arrived, or `None` if it never
-    /// ran. The slowest table counts from here, never from `started_ms`: a
-    /// target is requested before its deps resolve, so `started_ms` would
-    /// bill a millisecond `group` for the 47s Go link it waited on.
+    /// ran. The slowest table counts from here, never from `started_ms`. A
+    /// target is requested before its deps resolve, so with `started_ms` a
+    /// `group` that takes a millisecond would show the 47s of the Go link it
+    /// waited on.
     exec_started_ms: Option<u64>,
 }
 
@@ -115,8 +112,8 @@ impl PartialOrd for Completed {
     }
 }
 
-/// A failure that is *not* downstream of another failure — the thing a human has
-/// to fix. Collateral failures are folded into `blocked` / `blocked_by_pkg`.
+/// A failure that is *not* downstream of another failure: what a person has to
+/// fix. Collateral failures are folded into `blocked` / `blocked_by_pkg`.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct RootFailure {
     /// The culprit target; for a file culprit, the address that led into it.
@@ -128,12 +125,12 @@ pub(crate) struct RootFailure {
     pub message: String,
     /// The subprocess's exit status, when the failure was a subprocess.
     pub exit_status: Option<String>,
-    /// The last lines of the target's log, as an older host's `ResultEnd`
-    /// carried them. A current host sends none (P13): [`log`](Self::log)
-    /// names the log instead.
+    /// The last lines of the target's log, from the `ResultEnd` of an older
+    /// host. A current host sends none: [`log`](Self::log) names the log
+    /// instead.
     pub log_tail: Option<LogTailData>,
-    /// Where the target's log is (the record's reference, never its text):
-    /// read when a report is rendered ([`tail`](Self::tail)), never held.
+    /// Where the target's log is, never its text. [`tail`](Self::tail) reads
+    /// the log each time a report renders.
     pub log: Option<LogRef>,
     pub driver: Option<String>,
     pub duration_ms: Option<u64>,
@@ -151,18 +148,18 @@ impl RootFailure {
         self.file.as_deref().unwrap_or(&self.addr)
     }
 
-    /// The last lines of the target's log, at most `max_bytes` of them — the
-    /// part that actually says what went wrong, which makes a red build
-    /// diagnosable from the report rather than only from the job log. Read
-    /// from the failure slot each time a report renders
+    /// The last lines of the target's log, at most `max_bytes` of them. They
+    /// say what went wrong, so a reader can diagnose a red build from the
+    /// report without the job log.
+    ///
+    /// Read from the failure slot each time a report renders
     /// ([`hcore::failure_log::read_tail`]), so the tally holds a path per
-    /// root, never the text; an older host's tail as it sent it. `None` when
-    /// there is none, or the slot now holds another run's log.
+    /// root, never the text. A tail that an older host sent is returned as it
+    /// is. `None` when there is no log, or when the slot holds another run's.
     pub(crate) fn tail(&self, max_bytes: usize) -> Option<Cow<'_, str>> {
-        // An event's own tail comes only from a host that predates
-        // `failure.log`: this one sends none, and the tail is read from the
-        // log file below. Kept so a plugin-gh newer than the heph running it
-        // still renders that heph's tails.
+        // Only a host that predates `failure.log` sends a tail in the event.
+        // This branch lets a plugin-gh that is newer than its heph still
+        // render that heph's tails.
         if let Some(t) = &self.log_tail {
             return Some(Cow::Borrowed(t.text.as_str()));
         }
@@ -184,8 +181,8 @@ pub(crate) struct AdmissionWait {
     pub free: u64,
     /// On a `sandbox` wait: finished runs whose sandbox was not removed yet.
     pub removals_pending: Option<u64>,
-    /// The oldest waiter's need this one is held back for, when it is, with
-    /// its pool's unit as announced when the wait started.
+    /// Set when this waiter is held back for the oldest one: the need of the
+    /// oldest waiter, and its pool's unit as announced when the wait started.
     pub yielding_to: Option<(hcore::events::YieldingToData, hcore::capacity::Unit)>,
     pub since_ms: u64,
 }
@@ -214,7 +211,8 @@ impl AdmissionWait {
     }
 }
 
-/// A target waiting on the per-addr result lock — the "is it stuck?" signal.
+/// A target waiting on the per-addr result lock. It tells a reader whether the
+/// build is stuck.
 #[derive(Debug, Clone)]
 pub(crate) struct LockWait {
     pub addr: String,
@@ -262,8 +260,8 @@ impl Counters {
         count(self.cache.rebuilt())
     }
 
-    /// Hit rate over targets the cache was actually consulted for. `None` when it
-    /// was never consulted — rendering `0%` there would be a lie.
+    /// Hit rate over the targets that the cache was consulted for. `None` when it
+    /// was never consulted, because `0%` would be wrong there.
     pub(crate) fn hit_rate(&self) -> Option<f64> {
         self.cache.hit_rate()
     }
@@ -292,13 +290,15 @@ pub(crate) struct Tally {
     /// Remote cache uploads started and ended, rendered as one aggregate bar
     /// rather than thousands of per-target rows.
     ///
-    /// Counted from the events alone, never from a target's live record: an
+    /// Counted from the events alone, never from a target's live record. An
     /// upload is a background task that runs *after* the build's critical
     /// path, so its target's `ResultEnd` (which drops the record) can arrive
-    /// between its Start and End. And `RemoteCacheWriteStart` is emitted
-    /// *before* the upload takes one of the engine's 16 upload slots, so at
-    /// 20k targets ~20k are started with 16 actually uploading: a per-target
-    /// row would list targets that are queued, not slow.
+    /// between its Start and End.
+    ///
+    /// `RemoteCacheWriteStart` is emitted *before* the upload takes one of the
+    /// engine's 16 upload slots. At 20k targets, ~20k are started and 16 are
+    /// uploading, so per-target rows would list targets that are queued, not
+    /// slow.
     uploads_started: usize,
     uploads_done: usize,
 
@@ -306,9 +306,9 @@ pub(crate) struct Tally {
     /// Folded from `CacheOutcome` / `CacheHitRebuilt` only.
     cache: CacheCounts,
 
-    /// Roots in first-seen order — never re-sorted, so consecutive renders differ
-    /// by appends only and an agent diffing two fetches sees "one new root"
-    /// rather than a reshuffled list.
+    /// Roots in first-seen order, never sorted again. Consecutive renders then
+    /// differ by appends only, and an agent that diffs two fetches sees one new
+    /// root rather than a reordered list.
     roots: Vec<RootFailure>,
     root_index: FxHashMap<Box<str>, usize>,
 
@@ -322,38 +322,37 @@ pub(crate) struct Tally {
     /// amounts the way the pool's are written.
     pool_units: std::collections::BTreeMap<String, String>,
     /// Whether this invocation stops at the first failure. Reported by the
-    /// engine, never inferred here — see `BuildEventKind::RequestConfig`.
+    /// engine in `BuildEventKind::RequestConfig`, never inferred here.
     fail_fast: bool,
     scratch_disabled: bool,
     /// Open scratch waits: consumer -> (cache, started at). Drained into
     /// `scratch_waits` when the wait ends.
     scratch_wait_since: FxHashMap<Box<str>, (Box<str>, u64)>,
     /// Finished scratch waits per cache: `(waiters, total ms)`. The total is the
-    /// number worth reporting — one target blocked briefly is noise, dozens
-    /// blocked between them is why the job was slow.
+    /// number to report: one short wait does not matter, but the sum of dozens
+    /// can be why the job was slow.
     scratch_waits: FxHashMap<Box<str>, (u64, u64)>,
     /// Caches restored at a path they were not produced at, so they are present
-    /// and inert. Named because nothing else distinguishes this from a hit.
+    /// but have no effect. Nothing else distinguishes this from a hit.
     scratch_inert: FxHashSet<Box<str>>,
-    /// Caches dropped for exceeding `max_size` — the targets using them ran cold.
+    /// Caches dropped for exceeding `max_size`. The targets that use them ran
+    /// cold.
     scratch_dropped: FxHashSet<Box<str>>,
     first_event_ms: Option<u64>,
     last_event_ms: u64,
 
-    /// Set once the event stream closes. The build is over, so the status must
-    /// settle: progress counts are not a reliable "finished" signal because a
-    /// matched transparent group emits no `ResultEnd`.
+    /// Set once the event stream closes, which is the only reliable sign that the
+    /// build is over. Progress counts are not one, because a matched transparent
+    /// group emits no `ResultEnd`.
     closed: bool,
 }
 
 /// A failing `ResultEnd`, borrowed from the event.
 ///
-/// The engine extracts this structure once at the emit site, so the reporter
-/// never has to re-derive it from prose. It previously told collateral damage
-/// from a root failure by searching the flattened message for
-/// `"dependency failed (root: …)"` — a sniff of a `Display` impl that would
-/// break silently the moment that wording changed, taking the root/collateral
-/// split with it.
+/// The engine extracts this structure once, where it emits the event. The
+/// reporter must not search the message for `"dependency failed (root: …)"` to
+/// tell a collateral failure from a root one: a change to that wording would
+/// break the split without an error.
 #[derive(Clone, Copy)]
 pub(crate) struct Failure<'a> {
     /// The file that did not evaluate, for a file culprit.
@@ -377,21 +376,20 @@ fn package_of(addr: &str) -> &str {
 impl Tally {
     /// Fold one event.
     ///
-    /// This runs on the plugin's event-drain thread for every event — ~160k times
-    /// on a 20k-target build — so it must stay allocation-light. In particular it
-    /// must never `format!`, and must never allocate a package `String` per
-    /// event (hence `get_mut`-then-`insert` on the package maps).
+    /// This runs on the plugin's event-drain thread for every event, ~160k times
+    /// on a 20k-target build, so it must allocate little. It must never
+    /// `format!`, and must never allocate a package `String` per event. That is
+    /// why the package maps use `get_mut` and then `insert`.
     pub(crate) fn apply(&mut self, ev: &BuildEvent) {
         self.first_event_ms.get_or_insert(ev.at_unix_ms);
         self.last_event_ms = self.last_event_ms.max(ev.at_unix_ms);
 
         // Exhaustive on purpose: a new `BuildEventKind` must be a compile error
-        // here, not a silent drop. The previous `_ => {}` swallowed six kinds,
-        // four of which this renderer wants.
+        // here. A `_ => {}` arm would silently drop kinds this renderer needs.
         match &ev.kind {
             BuildEventKind::RequestConfig {
-                // Not rendered: a busy-worker count did not tell a reader
-                // anything the progress bar and the wait rows do not.
+                // Not rendered: a busy-worker count tells a reader nothing that
+                // the progress bar and the wait rows do not.
                 max_workers: _,
                 fail_fast,
                 scratch_disabled,
@@ -406,8 +404,8 @@ impl Tally {
 
             BuildEventKind::Matched { addrs, complete } => {
                 for a in addrs {
-                    // Allocate the key only for genuinely new addrs — `Matched`
-                    // arrives incrementally and can repeat an addr.
+                    // Allocate the key only for new addrs: `Matched` arrives
+                    // incrementally and can repeat an addr.
                     if !self.matched.contains_key(a.as_str()) {
                         self.matched.insert(a.as_str().into(), false);
                     }
@@ -425,8 +423,8 @@ impl Tally {
                 addr,
                 error,
                 upstream_of,
-                // The report keys roots by address; the file and the path
-                // reach it in a later change.
+                // The report keys roots by address, and does not show the file
+                // or the path yet.
                 upstream_file: _,
                 path: _,
                 exit_status,
@@ -436,23 +434,22 @@ impl Tally {
                 // The message already says it timed out; the report has no
                 // separate place for it.
                 timed_out: _,
-                // CI output is unchanged (two-mode TUI I8): a stop still
-                // reports as the failure it did before the field existed.
+                // The report shows a stopped target as a failure.
                 cancelled: _,
-                // The job summary names the failure; where its log is
-                // stays in the step's own output.
+                // The job summary names the failure. Where its log is stays in
+                // the step's own output.
                 left_behind: _,
-                // The summary names the failure by its message; the record's
-                // box is the job log's. Its log reference is where the
-                // report reads the tail from.
+                // The summary names the failure by its message, and only the
+                // job log draws the record's box. The report reads the tail
+                // through the record's log reference.
                 failure,
                 duplicate,
             } => {
                 // Rows are keyed by `ResultStart`'s string, the same
                 // canonical form.
                 let addr = &addr.format();
-                // Another end announced this culprit: close the row, count
-                // nothing (one root per culprit).
+                // Another end announced this culprit, and a culprit is one
+                // root: close the row and count nothing.
                 if *duplicate {
                     self.close(addr);
                     return;
@@ -475,11 +472,11 @@ impl Tally {
                 let at = ev.at_unix_ms;
                 self.ensure(addr, at);
                 // A target that executes is no longer waiting at admission. The
-                // engine sends `AdmissionWaitEnd` first; this keeps a lost End
-                // from leaving a stale `⧗` row in the live comment.
+                // engine sends `AdmissionWaitEnd` first. Without this, a lost End
+                // leaves a stale `⧗` row in the live comment.
                 self.admission_waits.remove(addr.as_str());
-                // A hit that rebuilds is taken back by its `CacheHitRebuilt`;
-                // nothing to infer here.
+                // `CacheHitRebuilt` takes back a hit that rebuilds, so nothing
+                // is inferred here.
                 if let Some(rec) = self.live.get_mut(addr.as_str()) {
                     rec.phase = Some((Phase::Execute, at));
                     rec.exec_started_ms.get_or_insert(at);
@@ -535,8 +532,8 @@ impl Tally {
                 self.clear_phase(addr);
             }
 
-            // Tier events are per tier, not per target — a remote hit is a
-            // local miss first — so they count nothing.
+            // Tier events are per tier, not per target: a remote hit is a local
+            // miss first. So they count nothing.
             BuildEventKind::LocalCacheHit { addr }
             | BuildEventKind::RemoteCacheHit { addr, .. } => {
                 self.ensure(addr, ev.at_unix_ms);
@@ -552,8 +549,8 @@ impl Tally {
                 }
             }
             BuildEventKind::CacheHitRebuilt { addr, .. } => {
-                // Only a rebuild the fold counts moves the rollup: one whose
-                // `was` this build does not know moves nothing in either.
+                // Only a rebuild that the fold counts moves the rollup. One whose
+                // `was` this build does not know changes neither.
                 if CacheCounts::delta(&ev.kind).is_some() {
                     self.cache.apply(&ev.kind);
                     self.bump_pkg_miss(addr);
@@ -621,8 +618,8 @@ impl Tally {
                 }
             }
 
-            // Emitted only by `heph tool gc` / `clean`, which this hook does not
-            // report on — those commands have their own output.
+            // Emitted only by `heph tool gc` / `clean`. This hook does not report
+            // on them, because those commands have their own output.
             BuildEventKind::GcTargetSwept { .. }
             | BuildEventKind::GcFailureLogsSwept { .. }
             | BuildEventKind::GcReplacedBlobsSwept { .. }
@@ -662,15 +659,14 @@ impl Tally {
             // summary lists no outputs.
             BuildEventKind::ResultOutputs { .. } => {}
 
-            // An event kind from a host newer than this plugin. Skipping it keeps
-            // the rest of the stream flowing; the alternative is a decode failure,
-            // which the SDK treats as end-of-stream and would silently truncate
-            // everything after it.
+            // An event kind from a host newer than this plugin. It must not be a
+            // decode failure: the SDK treats one as the end of the stream, which
+            // would silently drop every later event.
             BuildEventKind::Unknown => {}
 
-            // A source file that did not evaluate: one root however many
-            // targets reached it, keyed by the address that led into it,
-            // which is what the targets it took down name as `upstream_of`.
+            // A source file that did not evaluate is one root, however many
+            // targets reached it. Its key is the address that led into it: the
+            // targets that failed because of it name that as `upstream_of`.
             BuildEventKind::FileFailed {
                 entry,
                 error,
@@ -697,11 +693,11 @@ impl Tally {
     /// Ensure a record exists for `addr`, allocating the `Box<str>` key only on
     /// first sight.
     ///
-    /// Deliberately does *not* return `&mut TargetRec`: doing so needs either a
-    /// conditional-return borrow that current borrowck rejects, or `entry()`,
-    /// which takes an owned key and would therefore allocate on every one of
-    /// ~160k events. Callers pair this with `live.get_mut`. Two hashes on the hit
-    /// path is far cheaper than one allocation.
+    /// Does *not* return `&mut TargetRec`. That needs either a conditional-return
+    /// borrow, which the borrow checker rejects, or `entry()`, which takes an
+    /// owned key and would allocate on every one of ~160k events. Callers pair
+    /// this with `live.get_mut`: two hashes on the hit path are far cheaper than
+    /// one allocation.
     fn ensure(&mut self, addr: &str, at: u64) {
         if !self.live.contains_key(addr) {
             self.live.insert(
@@ -729,8 +725,8 @@ impl Tally {
 
     fn bump_pkg_miss(&mut self, addr: &str) {
         let pkg = package_of(addr);
-        // `get_mut` first so the package key is allocated only on first sight —
-        // otherwise this allocates a `String` on every one of ~160k events.
+        // `get_mut` first, so the package key is allocated only on first sight
+        // and not on every one of ~160k events.
         if let Some(n) = self.misses_by_pkg.get_mut(pkg) {
             *n = n.saturating_add(1);
             return;
@@ -742,9 +738,8 @@ impl Tally {
     fn close(&mut self, addr: &str) -> Option<TargetRec> {
         let rec = self.live.remove(addr);
 
-        // Progress is over the matched top-level set, deduped: the memoizer can
-        // emit several `ResultEnd`s for one addr, and `done` must never exceed
-        // `total`.
+        // Count each matched target once: the memoizer can emit several
+        // `ResultEnd`s for one addr, and `done` must never exceed `total`.
         if let Some(done) = self.matched.get_mut(addr)
             && !*done
         {
@@ -757,8 +752,9 @@ impl Tally {
     fn finish(&mut self, addr: &str, error: Option<Failure<'_>>, at: u64) {
         let rec = self.close(addr);
 
-        // From its own `ExecuteStart` to its `ResultEnd`: the run and its cache
-        // write, none of the wait for its deps or for admission.
+        // The duration runs from the target's own `ExecuteStart` to its
+        // `ResultEnd`. It holds the run and its cache write, but not the wait
+        // for its deps or for admission.
         if let Some(rec) = &rec
             && error.is_none()
             && let Some(exec_started_ms) = rec.exec_started_ms
@@ -782,10 +778,10 @@ impl Tally {
         self.record_root(addr, failure, rec.as_ref(), at);
     }
 
-    /// Add the row `row` builds to the "slowest" table if a completed target
-    /// of `duration_ms` earns one: at least [`SLOWEST_MIN_MS`], and either the
-    /// table has room or it is strictly longer than the shortest row kept,
-    /// which it then replaces. `row` runs only for a target that gets in.
+    /// Add a completed target to the "slowest" table if `duration_ms` is long
+    /// enough. It must be at least [`SLOWEST_MIN_MS`]. When the table is full, it
+    /// must also be strictly longer than the shortest row, which it then
+    /// replaces. `row` runs only for a target that gets in.
     fn admit_slowest(&mut self, duration_ms: u64, row: impl FnOnce() -> Completed) {
         if duration_ms < SLOWEST_MIN_MS {
             return;
@@ -878,8 +874,8 @@ impl Tally {
         self.scratch_disabled
     }
 
-    /// Caches that were restored but are inert — present, unused, and
-    /// indistinguishable from a hit anywhere else in the report.
+    /// Caches that were restored but have no effect. Everywhere else in the
+    /// report they look like a hit.
     pub(crate) fn scratch_inert(&self) -> Vec<&str> {
         let mut v: Vec<&str> = self.scratch_inert.iter().map(|s| &**s).collect();
         v.sort_unstable();
@@ -887,7 +883,7 @@ impl Tally {
     }
 
     /// Caches dropped for exceeding their cap. Every target using one ran cold,
-    /// which is otherwise indistinguishable from a first build.
+    /// which otherwise looks like a first build.
     pub(crate) fn scratch_dropped(&self) -> Vec<&str> {
         let mut v: Vec<&str> = self.scratch_dropped.iter().map(|s| &**s).collect();
         v.sort_unstable();
@@ -917,9 +913,9 @@ impl Tally {
         (self.matched_done, self.matched.len(), self.matched_complete)
     }
 
-    /// Elapsed across the observed event stream. Named "build time" rather than
-    /// wall time: the first event is not process start, so this excludes startup
-    /// and matcher resolution before the first emit.
+    /// Elapsed across the observed event stream. This is not wall time: it
+    /// excludes the startup and the matcher resolution that come before the
+    /// first event.
     pub(crate) fn elapsed_ms(&self, now_ms: u64) -> u64 {
         let Some(first) = self.first_event_ms else {
             return 0;
@@ -934,11 +930,11 @@ impl Tally {
 
     /// Foreground targets past `threshold_ms` in their current phase, longest
     /// first, capped at `limit`. Returns `(rows, total_over_threshold)` so the
-    /// renderer can show a sample and an honest count.
+    /// renderer can show a sample and the true count.
     ///
-    /// Scans only the in-flight map and never sorts more than `limit` rows: at
-    /// 20k targets the previous implementation cloned and sorted every entry past
-    /// the threshold on every 30-second render.
+    /// This runs on every 30-second render of a build that can have 20k targets.
+    /// So it scans only the in-flight map, and never sorts more than `limit`
+    /// rows.
     pub(crate) fn running_longest(
         &self,
         now_ms: u64,
@@ -1023,10 +1019,10 @@ impl Tally {
         (v, total)
     }
 
-    /// ⏳ until the stream closes, then ✅ or ❌. Progress counts do not drive
-    /// this: a matched transparent group emits no `ResultEnd`, so `done == total`
-    /// is unreliable as a "finished" signal — the stream closing is the
-    /// authoritative one.
+    /// ❌ as soon as a root failure lands. Otherwise ⏳ until the stream closes,
+    /// then ✅. Progress counts do not drive this: a matched transparent group
+    /// emits no `ResultEnd`, so `done == total` does not say that the build is
+    /// over.
     pub(crate) fn status_emoji(&self) -> &'static str {
         if !self.closed {
             if self.counters.roots_total > 0 {
@@ -1126,8 +1122,8 @@ mod tests {
 
     #[test]
     fn collateral_failures_fold_into_their_root() {
-        // One broken leaf under 4k dependents must render as ONE failure with a
-        // blocked count — not 4001 failures. This is the 20k-scale case.
+        // One broken leaf under 4k dependents must render as one failure with a
+        // blocked count, not as 4001 failures.
         let mut t = Tally::default();
         t.apply(&ev(
             10,
@@ -1223,13 +1219,14 @@ mod tests {
         assert_eq!(doc["failures"].as_array().map(Vec::len), Some(1));
     }
 
-    /// A broken source file is one root however many requested targets live in
-    /// it: its `FileFailed` is the root, keyed by the address that led into
-    /// it, the targets it took down count against that root, and a
-    /// non-announcing end closes its row without a second root. That end
-    /// carries the file in `upstream_file` with no `upstream_of`, as the
-    /// engine sends it, and the entry's own duplicate end (its `FileFailed`
-    /// first) counts nothing either.
+    /// A broken source file is one root, however many requested targets live in
+    /// it. Its `FileFailed` is the root, keyed by the address that led into it,
+    /// and the targets that failed because of it count against that root.
+    ///
+    /// A duplicate end closes its row without a second root. The engine sends
+    /// that end with the file in `upstream_file` and no `upstream_of`. The
+    /// entry's own duplicate end, after its `FileFailed`, counts nothing
+    /// either.
     #[test]
     fn tally_counts_file_culprit_once() {
         let mut t = Tally::default();
@@ -1320,8 +1317,8 @@ mod tests {
         assert_eq!(doc["failures"][0]["addr"], "//d:t1");
     }
 
-    /// A target only a query's look started ends `cancelled` and `duplicate`:
-    /// no failure, though a stop alone is one here.
+    /// A target that only a query's look started ends `cancelled` and
+    /// `duplicate`. That is no failure here, but `cancelled` alone is one.
     #[test]
     fn a_duplicate_stop_is_no_failure() {
         for (duplicate, roots) in [(false, 1), (true, 0)] {
@@ -1436,8 +1433,9 @@ mod tests {
         assert_eq!(c.cached(), 2);
     }
 
-    /// The shared stream every consumer folds: same hits, misses and rate as
-    /// `CacheCounts` itself, the remote hit included.
+    /// Over the stream that the tests of every consumer share, the tally has the
+    /// same hits, misses and rate as `CacheCounts` itself, the remote hit
+    /// included.
     #[test]
     fn cache_counts_agree_across_consumers() {
         let mut t = Tally::default();
@@ -1457,9 +1455,9 @@ mod tests {
         );
         assert_eq!(c.hit_rate(), fold.hit_rate());
         // The package rollup counts the same misses: cold, solo and both
-        // rebuilds, nothing for the remote hit's package `//q` beyond its
-        // one cold target, and nothing for `//t:odd`, whose rebuild names a
-        // hit kind this build does not know.
+        // rebuilds. The remote hit's package `//q` has only its one cold
+        // target. `//t:odd` counts nothing, because its rebuild names a hit
+        // kind that this build does not know.
         let (rows, _) = t.misses_by_package(10);
         let total: usize = rows.iter().map(|(_, n)| n).sum();
         assert_eq!(total, c.misses());
@@ -1498,7 +1496,7 @@ mod tests {
     #[test]
     fn queued_uploads_never_appear_as_slow_targets() {
         // `RemoteCacheWriteStart` fires before the upload semaphore is acquired,
-        // so at 20k targets ~20k are "in flight" with 16 uploading. They must be
+        // so at 20k targets ~20k are started and 16 are uploading. They must be
         // one aggregate number, never per-target rows.
         let mut t = Tally::default();
         for i in 0..5_000 {
@@ -1516,8 +1514,8 @@ mod tests {
     }
 
     /// The upload is a background task: the target's `ResultEnd` can arrive
-    /// between its upload's Start and End. The count must still come back
-    /// down when the upload ends.
+    /// between its upload's Start and End. The upload must still count as done
+    /// when it ends.
     #[test]
     fn an_upload_that_outlives_its_target_is_still_counted_done() {
         let mut t = Tally::default();
@@ -1598,16 +1596,16 @@ mod tests {
     }
 
     /// A target is requested (`ResultStart`) before its deps resolve, so its
-    /// wait on them must not count toward its duration. The production case: a
-    /// `relocate` of a Go binary was listed at 47s, the time the Go
-    /// link took, while its own run took milliseconds.
+    /// wait on them must not count toward its duration. Otherwise a `relocate`
+    /// of a Go binary is listed at 47s, the time of the Go link, while its own
+    /// run takes milliseconds.
     #[test]
     fn slowest_counts_from_execute_start_not_from_the_wait_on_deps() {
         let mut t = Tally::default();
         let start = |t: &mut Tally, addr: &str, at: u64| {
             t.apply(&ev(at, BuildEventKind::ResultStart { addr: addr.into() }));
         };
-        // Both requested at 0; the group waits on the binary for 47s.
+        // Both are requested at 0. The image waits on the binary for 47s.
         start(&mut t, "//svc:image_bin", 0);
         start(&mut t, "//svc:bin", 0);
         exec(&mut t, "//svc:bin", 100, 47_000);
@@ -1678,7 +1676,7 @@ mod tests {
     fn progress_counts_only_matched_targets() {
         let mut t = Tally::default();
         matched(&mut t, &["//a:x", "//a:y"], true);
-        // A dependency finishes — not matched, so it moves no progress.
+        // A dependency that finishes is not matched, so it moves no progress.
         exec(&mut t, "//dep:d", 0, 5);
         let (done, total, complete) = t.progress();
         assert_eq!((done, total, complete), (0, 2, true));
@@ -1705,8 +1703,8 @@ mod tests {
         ));
     }
 
-    /// Waits aggregate per cache, and the report orders by what the contention
-    /// actually cost rather than by who waited most recently.
+    /// Waits aggregate per cache. The report orders them by their total time,
+    /// not by which wait was the most recent.
     #[test]
     fn scratch_waits_aggregate_per_cache_worst_first() {
         let mut t = Tally::default();
@@ -1724,8 +1722,8 @@ mod tests {
     }
 
     /// An `End` with no `Start` is ignored rather than counted as a zero-length
-    /// wait. Reachable two ways: a host older than these events, and a budgeted
-    /// stream that dropped the `Start`.
+    /// wait. It happens with a host older than these events, and when a stream
+    /// with a budget dropped the `Start`.
     #[test]
     fn an_unmatched_scratch_wait_end_is_ignored() {
         let mut t = Tally::default();
@@ -1760,8 +1758,8 @@ mod tests {
         ));
     }
 
-    /// An inert restore is collected and deduped by cache — 50 consumers of one
-    /// inert cache is one problem, not 50 identical warnings.
+    /// An inert restore is reported once per cache: 50 consumers of one inert
+    /// cache are one problem, not 50 identical warnings.
     #[test]
     fn an_inert_restore_is_reported_once_per_cache() {
         let mut t = Tally::default();
@@ -1797,7 +1795,7 @@ mod tests {
         );
     }
 
-    /// An ordinary outcome is not a problem — otherwise every cold CI run would
+    /// An ordinary outcome is not a problem. Otherwise every cold CI run would
     /// raise a warning.
     #[test]
     fn a_normal_prepare_reports_no_problem() {
@@ -1808,8 +1806,8 @@ mod tests {
     }
 
     /// A target warming its cache shows as in-flight under its own phase label.
-    /// It is on the critical path — it holds the slot guard and runs before the
-    /// worker permit — so unlike a background upload it belongs in "running
+    /// It holds the slot guard and runs before the worker permit, so it is on the
+    /// critical path. Unlike a background upload, it belongs in "running
     /// longest".
     #[test]
     fn a_scratch_prepare_is_a_foreground_phase() {
@@ -1844,9 +1842,8 @@ mod tests {
 
     #[test]
     fn counters_are_graph_wide() {
-        // Decision recorded in docs/GHA_REPORTING.md §13.4: `executed` and
-        // `cached` both count the whole graph, so the two are reconcilable
-        // against each other even though progress is matched-only.
+        // `executed` and `cached` both count the whole graph, so a reader can
+        // compare the two. Progress counts only the matched targets.
         let mut t = Tally::default();
         matched(&mut t, &["//a:top"], true);
         exec(&mut t, "//dep:one", 0, 1);
@@ -1891,8 +1888,8 @@ mod tests {
         assert_eq!(t.counters().hit_rate(), Some(0.5));
     }
 
-    /// The wait for a cache credential is what the target is on, never an
-    /// execution; it and the skip leave every count and the hit rate alone.
+    /// The wait for a cache credential is a phase of the target, never an
+    /// execution. The wait and the skip change no count and no hit rate.
     #[test]
     fn a_credential_wait_and_skip_count_nothing() {
         let mut t = Tally::default();
@@ -2031,8 +2028,9 @@ mod tests {
         );
     }
 
-    /// A wait held back for the oldest waiter names that waiter's need, in
-    /// the unit announced for the pool it yields, not the pool it waits on.
+    /// A wait held back for the oldest waiter names that waiter's need. The need
+    /// is in the unit announced for the pool it yields, not for the pool it
+    /// waits on.
     #[test]
     fn an_admission_wait_names_what_it_yields_to_in_that_pools_unit() {
         let mut t = Tally::default();
@@ -2072,7 +2070,7 @@ mod tests {
     fn status_settles_when_the_stream_closes() {
         let mut t = Tally::default();
         // A matched transparent group emits no `ResultEnd`, so `done == total`
-        // can never be reached; the stream closing is the authoritative signal.
+        // is never true here. Only the close of the stream ends the build.
         matched(&mut t, &["//a:grp"], false);
         assert_eq!(t.status_emoji(), "⏳");
         t.set_closed();
@@ -2081,8 +2079,8 @@ mod tests {
 
     #[test]
     fn a_failure_shows_as_failed_while_still_running() {
-        // Diagnosing before the end is the point: the status must go red the
-        // moment a root failure lands, not at close.
+        // The status must go red when a root failure lands, not at close, so
+        // that a reader can diagnose the failure before the build ends.
         let mut t = Tally::default();
         matched(&mut t, &["//a:x", "//a:y"], true);
         assert_eq!(t.status_emoji(), "⏳");
@@ -2136,8 +2134,8 @@ mod tests {
 
     #[test]
     fn roots_keep_first_seen_order() {
-        // Consecutive renders must differ by appends only, so an agent diffing
-        // two fetches sees "one new root" rather than a reshuffle.
+        // Consecutive renders must differ by appends only, so that an agent that
+        // diffs two fetches sees one new root rather than a reordered list.
         let mut t = Tally::default();
         for addr in ["//c:z", "//a:x", "//b:y"] {
             t.apply(&ev(
@@ -2165,8 +2163,8 @@ mod tests {
 
     #[test]
     fn a_root_failure_carries_its_exit_status_and_log_tail() {
-        // The whole point of the structured event: the report can show what
-        // actually went wrong instead of one line of a flattened cause chain.
+        // With the structured event, the report can show what went wrong instead
+        // of one line of a flattened cause chain.
         let mut t = Tally::default();
         t.apply(&ev(
             10,
@@ -2201,7 +2199,7 @@ mod tests {
     }
 
     /// Protocol number 1 names the log and not the run that wrote it. The report then shows the log
-    /// that is there, a newer run's too; with the id it shows none rather than another run's.
+    /// that is there, even a newer run's. With the id, it shows no log rather than another run's.
     #[test]
     fn a_log_without_the_id_of_its_run_is_shown_as_it_is() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -2260,7 +2258,7 @@ mod tests {
     fn package_derivation() {
         assert_eq!(package_of("//services/api:test"), "//services/api");
         assert_eq!(package_of("//:root"), "//");
-        // No colon at all — the whole thing is the package rather than a panic.
+        // Without a colon, the whole string is the package.
         assert_eq!(package_of("//services/api"), "//services/api");
     }
 

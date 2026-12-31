@@ -1,12 +1,12 @@
-//! Always-on built-in providers/drivers, depending only on the `heph-plugin`
-//! contract (never on the concrete engine). The engine wires these in
-//! `Engine::new`; keeping them below the engine avoids the engine↔plugin cycle.
+//! The builtin providers and drivers, which are always on. They depend only on
+//! the contract in the `plugin` crate, never on the engine: `Engine::new`
+//! registers them, so a dependency on the engine would be a cycle.
 //!
 //! - `pluginfs` — the `fs` provider + driver (filesystem targets).
 //! - `plugingroup` — the `group` driver (aggregate targets).
 //! - `pluginrelocate` — the `relocate` driver (one dep's files at other paths).
-//! - `plugincredential` — the `credential` driver (identity declarations) and the
-//!   `auth` provider that exposes the `heph.auth.*` constructors.
+//! - `plugincredential` — the `auth.credential` driver (identity declarations) and
+//!   the `heph.auth.*` functions.
 //! - `pluginscratch` — the `scratch` driver (persistent cache-directory declarations).
 //! - `pluginstatictarget` — in-memory static target provider (tests/wiring).
 //! - `plugintextfile` — the `textfile` driver.
@@ -25,7 +25,6 @@ pub mod plugintextfile;
 mod raw_file;
 
 // The `htspec` derive macros expand to code referencing `crate::htvalue` and
-// `crate::htspec`; alias them here so those expansions resolve in this crate,
-// the same way they did in the monolith.
+// `crate::htspec`. These aliases make those expansions resolve in this crate.
 pub(crate) use hcore::htvalue;
 pub(crate) use hplugin::htspec;

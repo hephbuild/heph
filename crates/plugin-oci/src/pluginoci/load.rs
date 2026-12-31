@@ -1,17 +1,16 @@
 //! The `oci_load` driver: loads an image archive (produced by a `docker_build`
 //! target) into the local docker daemon.
 //!
-//! An *action*, not an artifact: it mutates the host daemon's image store and is
-//! therefore **not cached** — it runs every time. A run first asks the daemon
-//! what the ref names, and when that is already this image (by content, not by
-//! name) it loads nothing: only the ref file is written.
+//! It is an *action*, not an artifact: it changes the host daemon's image store,
+//! so it is **not cached** and runs every time. A run first asks the daemon what
+//! the ref names. When that is already this image (by content, not by name), it
+//! loads nothing and only writes the ref file.
 //!
-//! Talks to the daemon's API directly (`bollard`, `/images/load`), so there is
-//! no skopeo and no `docker` CLI on the path. What skopeo used to do invisibly
-//! and is done here instead is the *conversion*: `docker load` accepts an OCI
-//! archive only on a daemon with the containerd image store, which is still not
-//! the default everywhere, so the image is rewritten into a docker-format
-//! archive first, its layers still compressed (see
+//! It talks to the daemon's API directly (`bollard`, `/images/load`), so it
+//! needs neither skopeo nor the `docker` CLI. It converts the image first:
+//! `docker load` accepts an OCI archive only on a daemon with the containerd
+//! image store, which is not the default everywhere. So the image is rewritten
+//! into a docker-format archive, its layers still compressed (see
 //! [`super::archive::write_docker_archive`]).
 //!
 //! # Tagging
@@ -19,9 +18,8 @@
 //! With no `tag`, the image is tagged by **content**: the image target's address
 //! as the repository, this load's input hash as the tag.
 //!
-//! The ref it settled on is the target's **output**, so nothing downstream has
-//! to reconstruct it — a derived tag holds an input hash, which is knowable from
-//! the graph but not by hand:
+//! The ref is the target's **output**, so a consumer reads it. A derived tag
+//! holds an input hash, which nobody can work out by hand:
 //!
 //! ```console
 //! $ heph run --cat-out //app:load
@@ -29,21 +27,19 @@
 //! $ docker run --rm "$(heph run --cat-out //app:load)"
 //! ```
 //!
-//! The ref rather than a digest-pinned `repo@sha256:…`: a `docker load` fills in
-//! `RepoDigests` only under the containerd image store, so on the classic one a
-//! digest ref sends `docker run` to a registry for an image that is already
-//! sitting in the daemon. The ref was just handed to that daemon and resolves on
-//! either — and with no explicit `tag` it is content-addressed anyway.
+//! The output is not a digest-pinned `repo@sha256:…`, because `docker load` fills
+//! in `RepoDigests` only under the containerd image store. On the classic store,
+//! a digest ref sends `docker run` to a registry for an image the daemon already
+//! holds. The tag ref resolves on both stores, and with no explicit `tag` it is
+//! content-addressed too.
 //!
-//! A default is possible here at all because the useful property is not a name,
-//! it is *which image is this*. A tag written in a BUILD file is a moving
-//! target — it says which image was loaded last, so two branches, two people, or
-//! a rebuild after a change all collide on it and `docker run app:dev` silently
-//! runs the wrong thing. The derived one cannot: it changes when and only when
-//! the image changes, two people on the same commit get the same string, and it
-//! can be predicted from the graph rather than read out of a log.
+//! The derived tag says *which image this is*. A tag written in a BUILD file
+//! says only which image was loaded last: two branches, or a rebuild after a
+//! change, share it, and `docker run app:dev` can silently run the wrong image.
+//! The derived tag changes when the image changes, two people on the same commit
+//! get the same one, and it follows from the graph.
 //!
-//! `tag` overrides it — either half of it, independently:
+//! `tag` overrides the repository, or the repository and the tag:
 //!
 //! ```python
 //! oci_load(image = ":img")                        # app_img:9f2c4e1b7a0d3856
@@ -51,17 +47,16 @@
 //! oci_load(image = ":img", tag = "app:dev")       # app:dev
 //! ```
 //!
-//! A ref with no tag on it names the repository and keeps the derived tag, which
-//! is the combination most BUILD files want: the repository is what a human
-//! reads, and no address heph can derive one from will ever be the name that
-//! team calls the service — while the tag is what nobody should be writing by
-//! hand. Naming both is for when a human has to type the whole thing.
+//! A ref with no tag on it names the repository and keeps the derived tag. Most
+//! BUILD files want this: a person reads the repository, and a name derived from
+//! an address is rarely what a team calls its service. Name both when a person
+//! has to type the whole ref.
 //!
 //! A daemon tag holds one image, so loading a **multi-platform** archive means
 //! choosing an instance: `platform` (default Linux on the host's architecture).
-//! The selection happens here, while assembling the archive, rather than being
-//! delegated to a tool whose own default is the host's GOOS — `darwin` on a Mac,
-//! which no Linux manifest list contains.
+//! This driver chooses it while it assembles the archive. A default that follows
+//! the host's OS would be `darwin` on a Mac, which no Linux manifest list
+//! contains.
 
 use anyhow::Context as _;
 use async_trait::async_trait;
@@ -90,7 +85,7 @@ const IMAGE_ORIGIN: &str = "image";
 /// Config for an `oci_load` target.
 #[derive(Spec)]
 struct OciLoadSpec {
-    /// Target address of the image to load — a `docker_build` target. Only its
+    /// Target address of the image to load, e.g. a `docker_build` target. Only its
     /// archive output (group `""`) is consumed.
     #[spec(required)]
     image: String,
@@ -106,27 +101,23 @@ struct OciLoadSpec {
     /// | `"app:dev"` | `app:dev` |
     ///
     /// A value with no tag on it names the **repository** and leaves the tag
-    /// derived — the middle ground between the two ends. The derived tag is what
-    /// anything automated wants: it names exactly what was built, it changes when
-    /// and only when the image changes, and two people running the same commit
-    /// get the same string. The repository is the opposite — it is the part a
-    /// human reads, and no address heph can derive one from will ever be the
-    /// name that team calls the service. Splitting them lets a BUILD file fix the
-    /// name without giving up the property.
+    /// derived. The derived tag names exactly what was built: it changes when
+    /// the image changes, and two people running the same commit get the same
+    /// one. The repository is the part a person reads, and a name derived from
+    /// an address is rarely what a team calls its service.
     ///
-    /// Naming the tag too says which image was loaded *last*, not which one is
-    /// which, so do that only when a human has to type it. Either way the full
-    /// ref is the target's output, so a script reads it rather than guessing.
+    /// A tag you name says only which image was loaded *last*, so name one only
+    /// when a person has to type it. Either way the full ref is the target's
+    /// output, so a script can read it.
     #[spec(ty = hcore::htvalue::signature::ParamType::String)]
     tag: Option<String>,
     /// Which instance to load out of a **multi-platform** archive, as `os/arch`
     /// (e.g. `linux/amd64`). Defaults to Linux on the host's architecture.
     ///
     /// A daemon holds one image per tag, so a multi-arch archive built by
-    /// `docker_build(platforms = [...])` must be narrowed to one instance on the way
-    /// in. Left to skopeo's own default the choice would follow the host's
-    /// GOOS/GOARCH — `darwin` on macOS, which no Linux manifest list matches, so
-    /// the load would fail outright there.
+    /// `docker_build(platforms = [...])` must be narrowed to one instance. The
+    /// default does not follow the host's OS: that is `darwin` on macOS, which no
+    /// Linux manifest list holds, so the load would fail there.
     ///
     /// An archive holding a single image loads that image whichever `os/arch`
     /// `platform` names; the choice only applies when there is more than one.
@@ -142,33 +133,27 @@ struct OciLoadDef {
     /// The tag half of the ref. `None` derives one from the input hash at run
     /// time, which is the only part of the ref `parse` cannot settle.
     tag: Option<String>,
-    /// The repository half of the ref: what `tag` named, or — when it named
-    /// nothing — a name derived from the **image** target's address, where
+    /// The repository half of the ref: what `tag` named. When it named nothing,
+    /// a name derived from the **image** target's address, where
     /// `//cmd/server:img` becomes `cmd_server_img`.
     ///
-    /// The image target's, not this load target's: the repository names what
-    /// you are about to run, and nobody names their load target after the image
-    /// it loads. Resolved at parse so a name that cannot be made into a legal
-    /// repository is a BUILD-file error, not a surprise from the daemon.
+    /// The image target's address, not this load target's, because the
+    /// repository names what you are about to run. It is resolved at parse, so a
+    /// name that cannot become a legal repository is a BUILD-file error, not an
+    /// error from the daemon.
     repo: String,
-    /// The `os/arch` instance taken out of the archive — always concrete, never
-    /// "whatever the host is": a multi-arch archive has no `darwin` instance to
-    /// match on macOS.
+    /// The `os/arch` instance taken out of the archive. Always concrete, and
+    /// never the host's own OS: a multi-arch archive has no `darwin` instance
+    /// to match on macOS.
     platform: String,
     /// Workspace-relative path of the output file holding the ref the image was
     /// tagged with. Derived from the target name; not settable.
     ref_out: String,
 }
 
-/// v2: the skopeo path pins the loaded instance instead of following the host's
-/// GOOS/GOARCH.
-/// v3: loaded through the daemon API, converting to a docker-format archive on
-/// the way in; `tool` and `format` are gone, so neither is in the key.
-/// v4: `tag` is optional and defaults to a content-addressed name, so the
-/// derived repository is part of the def.
-/// v5: the ref the image was tagged with is written out as the target's output.
-/// v6: `tag` is split into repository and tag at parse, so `repo` is whichever
-/// of the two the ref named and `tag` is only ever the tag.
+/// Bump it when the hashed fields change meaning, or when the output changes.
+/// A load is not cached, but a derived tag is the target's input hash, so a bump
+/// also changes every derived tag.
 const OCI_LOAD_FORMAT_VERSION: u32 = 6;
 
 impl Hash for OciLoadDef {
@@ -190,14 +175,13 @@ impl Hash for OciLoadDef {
 /// live in the ref's final path component, so a `:` before the last `/` is a
 /// port and belongs to the repository.
 ///
-/// Everything left of the tag is carried through **as written**. The
-/// registry-host reading that [`docker_repo`] goes out of its way to avoid is
-/// exactly what someone typing `ghcr.io/me/app` is asking for; the caution
-/// belongs to names heph invents, not to names it was handed.
+/// Everything left of the tag is kept **as written**. [`docker_repo`] avoids
+/// names that docker reads as a registry host, but someone who writes
+/// `ghcr.io/me/app` asks for exactly that.
 fn split_ref(r: &str) -> anyhow::Result<(String, Option<String>)> {
     anyhow::ensure!(!r.is_empty(), "`tag` is empty; drop it to derive the ref");
-    // A digest names an image that already exists by content — there is nothing
-    // to move a tag onto, and `docker tag` rejects it.
+    // A digest names an image that already exists by content. No tag can move
+    // onto it, and `docker tag` rejects it.
     anyhow::ensure!(
         !r.contains('@'),
         "`tag` {r:?} is pinned to a digest; a load tags an image, so give it a `repository` or a \
@@ -228,19 +212,18 @@ fn split_ref(r: &str) -> anyhow::Result<(String, Option<String>)> {
 /// becomes `app_img-v-linux-amd64`, so two variants of one target do not land
 /// on one name.
 ///
-/// **One component, joined by `_`** rather than a `/`-separated path. A
-/// multi-component name invites docker to read the first one as a *registry
-/// host* — it does exactly that whenever that component holds a `.` or a `:` —
-/// so `example.com/svc/img` turns `docker run` into a network pull from a
-/// registry that does not exist. A single component can never be read that way,
-/// and it keeps `docker images` one flat row per target.
+/// The name is **one component, joined by `_`**, not a `/`-separated path. In a
+/// path, docker reads a first component that holds a `.` or a `:` as a *registry
+/// host*. `docker run` of `example.com/svc/img` would then pull from a registry
+/// that does not exist. A single component is not read that way, and
+/// `docker images` shows one flat row per target.
 ///
-/// The reference grammar is narrow — a component is
-/// `[a-z0-9]+([._]|__|[-]+[a-z0-9]+)*` — and a heph address is not, so every
-/// character outside `[a-z0-9]` becomes `-` and each address segment is trimmed
-/// of leading and trailing dashes before being joined. `_` therefore only ever
-/// appears as this function's own separator, one at a time, between non-empty
-/// segments: never the `___` run the grammar rejects.
+/// The reference grammar is narrow: a component is
+/// `[a-z0-9]+([._]|__|[-]+[a-z0-9]+)*`. A heph address allows more, so every
+/// character outside `[a-z0-9]` becomes `-`, and each address segment loses its
+/// leading and trailing dashes before the join. `_` is therefore only this
+/// function's separator, one at a time, between non-empty segments. The grammar
+/// rejects a run of three (`___`).
 fn docker_repo(addr: &hmodel::htaddr::Addr) -> anyhow::Result<String> {
     fn component(raw: &str) -> String {
         let mapped: String = raw
@@ -281,10 +264,9 @@ fn docker_repo(addr: &hmodel::htaddr::Addr) -> anyhow::Result<String> {
     parts.push(name);
 
     let repo = parts.join("_");
-    // The one name docker reads as a registry host without needing a `.` or a
-    // `:`. Only reachable from a root-package target literally called
-    // `localhost`, but the failure — `docker run` going to the network instead
-    // of the image just loaded — is bad enough to be worth two lines.
+    // Docker reads `localhost` as a registry host even without a `.` or a `:`,
+    // so `docker run` would go to the network and not to the loaded image. Only
+    // a root-package target called `localhost` gives this name.
     if repo == "localhost" {
         return Ok("heph_localhost".to_string());
     }
@@ -294,11 +276,11 @@ fn docker_repo(addr: &hmodel::htaddr::Addr) -> anyhow::Result<String> {
 /// Connect to the daemon the docker CLI would use.
 ///
 /// `bollard` honours `$DOCKER_HOST` and otherwise assumes
-/// `/var/run/docker.sock`. That is wrong on any machine using a docker
-/// *context* — OrbStack, Colima, Rancher, a rootless Podman — where the default
+/// `/var/run/docker.sock`. That is wrong on a machine that uses a docker
+/// *context* (OrbStack, Colima, Rancher, a rootless Podman). There, the default
 /// socket is often a stale Docker Desktop one that accepts the connection and
-/// then never answers. The symptom is not an error but a two-minute hang, so
-/// this reads the current context's endpoint the way the CLI does.
+/// never answers, so the load hangs for two minutes. This function reads the
+/// current context's endpoint, as the CLI does.
 fn connect_daemon() -> anyhow::Result<bollard::Docker> {
     if std::env::var_os("DOCKER_HOST").is_some() {
         // An explicit host wins, exactly as it does for the CLI.
@@ -315,9 +297,8 @@ fn connect_daemon() -> anyhow::Result<bollard::Docker> {
 
 /// The unix socket of the docker CLI's current context, if it names one.
 ///
-/// Read from `~/.docker` rather than shelled out to: `docker context inspect`
-/// is a process spawn on a path that runs for every load, and the file is the
-/// same thing the CLI reads.
+/// Read from `~/.docker`, the files the CLI itself reads. Running
+/// `docker context inspect` would spawn a process on every load.
 fn current_context_host() -> Option<String> {
     let home = match std::env::var_os("DOCKER_CONFIG") {
         Some(dir) => std::path::PathBuf::from(dir),
@@ -357,21 +338,21 @@ fn current_context_host() -> Option<String> {
 /// config digest on the classic one, the manifest's on the containerd one.
 /// Either is a content address covering every layer (the config lists their
 /// uncompressed digests), so a ref resolving to either is already this image.
-/// Taking the ref's word for it alone would not do: an explicit `tag` is a name
-/// anyone moves, and a stale one must be loaded over.
+/// That the ref exists is not enough: anyone can move an explicit `tag`, and a
+/// stale one must be loaded over.
 ///
-/// One state a load would repair and a skip leaves: on the containerd store,
+/// The check misses one state that a load would repair: on the containerd store,
 /// an image record whose layer blobs were removed out of band (e.g. pulled back
 /// from a registry after a `docker rmi`). It still runs, since its snapshots
-/// are there; only a `docker save` or `push` of it would fail. Accepted: the
-/// check exists to make the common rerun cheap, not to audit the content store.
+/// are there, but a `docker save` or `push` of it fails. This limitation is
+/// accepted: the check exists to make the common rerun cheap.
 ///
 /// The check is only a shortcut, so an answer it cannot read is "not held" and
-/// the load goes ahead: the ref missing (404) is the ordinary "not loaded yet",
-/// and any other response — a socket proxy refusing the inspect, a broken
-/// record a load would overwrite — must not fail a run that would have loaded
-/// fine. Only a daemon that cannot be reached is an error, since the upload
-/// would fail the same way after converting the whole image.
+/// the load goes ahead. A missing ref (404) is the ordinary "not loaded yet".
+/// Any other response, such as a socket proxy that refuses the inspect or a
+/// broken record that a load would overwrite, must not fail a run that could
+/// load the image. Only a daemon that cannot be reached is an error, since the
+/// upload would fail the same way after converting the whole image.
 fn holds_image(
     inspected: Result<bollard::models::ImageInspect, bollard::errors::Error>,
     image: &str,
@@ -421,14 +402,14 @@ async fn load_and_tag(
         bollard::body_full(bytes),
         None,
     );
-    // The daemon narrates the load and names what it loaded; that name is
-    // the only reliable handle on the new image. Its id is not the config
-    // digest under the containerd image store, so guessing gets a 404.
+    // The daemon reports the load and names what it loaded. Only that name
+    // reliably identifies the new image: under the containerd image store its
+    // id is not the config digest, so a guess gets a 404.
     let mut narration = String::new();
     while let Some(item) = stream.next().await {
         let info = item.context("load image into the docker daemon")?;
-        // A rejected image arrives in-band, as a frame on an otherwise
-        // successful stream — not as a transport error.
+        // The daemon reports a rejected image as a frame on an otherwise
+        // successful stream, not as a transport error.
         if let Some(err) = info.error_detail {
             anyhow::bail!(
                 "docker rejected the image: {}",
@@ -442,15 +423,15 @@ async fn load_and_tag(
     let loaded = super::parse_docker_load_ref(&narration)
         .context("the daemon accepted the archive but did not say what it loaded")?;
 
-    // Tag explicitly rather than trusting `manifest.json`'s `RepoTags`: with
+    // Tag explicitly, and do not rely on `RepoTags` in `manifest.json`: with
     // both an `index.json` and a `manifest.json` in the archive, a
     // containerd-backed daemon takes the OCI path and ignores RepoTags,
     // leaving a `<none>:<none>` image the user cannot run.
     //
-    // The two halves are handed over as `parse` separated them, never
-    // re-split out of `image`: the last `:` of `localhost:5000/app` is a
-    // registry port, and splitting there would tag a repository called
-    // `localhost` with `5000/app`.
+    // The two halves are passed as `parse` separated them, never split again
+    // out of `image`: the last `:` of `localhost:5000/app` is a registry port,
+    // and splitting there would tag a repository called `localhost` with
+    // `5000/app`.
     docker
         .tag_image(
             &loaded,
@@ -465,7 +446,7 @@ async fn load_and_tag(
 }
 
 /// Stateless: the daemon connection is made per load from the ambient docker
-/// environment, and there is no host binary left to point anywhere.
+/// environment, and the driver runs no host binary.
 #[derive(Default)]
 pub struct Driver;
 
@@ -502,10 +483,9 @@ impl ManagedDriver for Driver {
             .with_context(|| format!("parse image ref {:?}", spec.image))?;
         super::pin_archive_group(&mut image_ref, &spec.image)?;
 
-        // Only the half the BUILD file left out is derived. `docker_repo` is
-        // reached only when it named no repository at all — which is what makes
-        // its "name the repository yourself" advice something the user can act
-        // on, rather than a way out that fails identically.
+        // Only the half the BUILD file left out is derived. `docker_repo` runs
+        // only when the BUILD file names no repository. Its error advises to name
+        // one, and that works because a named repository never reaches it.
         let (repo, tag) = match &spec.tag {
             Some(r) => split_ref(r)?,
             None => (docker_repo(&image_ref.r#ref)?, None),
@@ -578,8 +558,8 @@ impl ManagedDriver for Driver {
     ) -> anyhow::Result<ManagedRunResponse> {
         let def = req.request.target.def_de::<OciLoadDef>().clone();
         // `parse` settled the repository and, if the BUILD file gave one, the
-        // tag. A derived tag can only be filled in here: `hashin` is the engine's
-        // answer, computed after `parse` has run.
+        // tag. A derived tag can only be filled in here: the engine computes
+        // `hashin` after `parse` has run.
         let Some(tag) = def.tag.as_deref().or(req.request.hashin) else {
             anyhow::bail!(
                 "{} has no tag to load the image as: a tag is derived from the run's cache key, \
@@ -592,18 +572,18 @@ impl ManagedDriver for Driver {
         let layout =
             Layout::read(&path).with_context(|| format!("read the image to load from {path:?}"))?;
 
-        // A daemon tag holds one image, so pick the instance here rather than
-        // handing the daemon a manifest list it may or may not understand.
+        // A daemon tag holds one image, so pick the instance here. Not every
+        // daemon understands a manifest list.
         let (manifest, manifest_digest) = super::select_platform(&layout, &def.platform)?;
 
         let image = format!("{}:{}", def.repo, tag);
 
         let docker = connect_daemon()?;
-        // The run is uncached, so a rerun lands here with the image usually
-        // already in the daemon under this very ref. Converting and uploading
-        // it again costs a full copy of the image twice over (the archive on
-        // disk, then the socket) plus the daemon re-reading every layer: tens
-        // of seconds for a large image, to change nothing.
+        // The run is uncached, so on a rerun the daemon usually holds the image
+        // under this ref already. Converting and uploading it again would copy
+        // the whole image twice (the archive on disk, then the socket), and the
+        // daemon would read every layer again. For a large image that takes tens
+        // of seconds and changes nothing.
         let held = holds_image(
             docker.inspect_image(&image).await,
             &image,
@@ -629,17 +609,15 @@ impl ManagedDriver for Driver {
             .await?;
         }
 
-        // Written only once the tag is in the daemon: the output is a promise
-        // that this ref resolves, and a file naming an image that failed to tag
-        // would send whoever reads it at nothing.
+        // Written only once the tag is in the daemon, because the output promises
+        // that this ref resolves.
         //
-        // The ref, not the digest. `repo:tag` is what the daemon was just told;
-        // it resolves on any daemon, whichever image store it runs. A
-        // digest-pinned `repo@sha256:…` would only resolve under the containerd
-        // image store — a `docker load` leaves `RepoDigests` empty on the
-        // classic one, so `docker run` would go to a registry for an image that
-        // is already local. Immutability is not lost by taking the ref: with no
-        // explicit `tag` it is content-addressed already.
+        // The output is the ref, not the digest. `repo:tag` resolves on any
+        // daemon, whichever image store it runs. A digest-pinned
+        // `repo@sha256:…` resolves only under the containerd image store: on the
+        // classic one a `docker load` leaves `RepoDigests` empty, so `docker run`
+        // would go to a registry for an image that is already local. With no
+        // explicit `tag`, the ref is content-addressed too.
         let ref_path = req.sandbox_pkg_dir.join(basename(&def.ref_out)?);
         tokio::fs::write(&ref_path, &image)
             .await
@@ -721,17 +699,17 @@ mod tests {
         }
     }
 
-    /// A tag is a name anyone moves: one pointing at another image is loaded
-    /// over, never trusted because the name matches.
+    /// Anyone can move a tag, so one that points at another image is loaded
+    /// over. A matching name is not enough.
     #[test]
     fn a_ref_naming_another_image_is_not_held() {
         assert!(!held(inspected(Some("sha256:0the"))).expect("answer"));
         assert!(!held(inspected(None)).expect("answer"));
     }
 
-    /// The check is a shortcut: the ref missing, or any answer the daemon
-    /// gives that is not the image (a proxy refusing the inspect, a broken
-    /// record), means load — never a failed run that would have loaded fine.
+    /// The check is a shortcut. A missing ref, or any answer that is not the
+    /// image (a proxy refusing the inspect, a broken record), means load. It
+    /// must not fail a run that could load the image.
     #[test]
     fn an_unreadable_answer_is_not_held() {
         for status in [404, 403, 500] {
@@ -739,9 +717,8 @@ mod tests {
         }
     }
 
-    /// A daemon that cannot be reached fails here, naming the ref, rather
-    /// than after converting the whole image for an upload that fails the same
-    /// way.
+    /// A daemon that cannot be reached fails here, naming the ref. Otherwise
+    /// the whole image would be converted for an upload that fails the same way.
     #[test]
     fn an_unreachable_daemon_is_an_error_naming_the_ref() {
         let err = held(Err(bollard::errors::Error::RequestTimeoutError))
@@ -749,8 +726,8 @@ mod tests {
         assert!(format!("{err:#}").contains("app:dev"), "{err:#}");
     }
 
-    /// An implicit load records a concrete instance, so a multi-arch archive
-    /// resolves the same way on every host — and at all on macOS.
+    /// Without `platform`, the def records Linux on the host's architecture. A
+    /// default that followed the host's OS would match nothing on macOS.
     #[tokio::test]
     async fn parse_defaults_platform_to_linux_host_arch() {
         let resp = parse(
@@ -793,13 +770,13 @@ mod tests {
         // Uppercase and underscores are not in the grammar.
         assert_eq!(repo("//Cmd/My_Server:Img"), "cmd_my-server_img");
 
-        // A single component can never be read as a registry host — which is
-        // the reason for joining with `_` rather than keeping the `/` path. A
-        // `.` in the first component of a *path* makes docker treat it as a
-        // hostname and `docker run` goes to the network.
+        // The segments are joined with `_`, because docker does not read a
+        // single component as a registry host. A `.` in the first component of
+        // a *path* makes docker treat it as a hostname, and `docker run` goes
+        // to the network.
         assert_eq!(repo("//example.com/svc:img"), "example-com_svc_img");
         // `localhost` is a host by name alone, but only when it is the whole
-        // first component — which after joining it no longer is.
+        // first component. After the join it is not.
         assert_eq!(repo("//localhost:img"), "localhost_img");
         assert_eq!(repo("//:localhost"), "heph_localhost");
 
@@ -824,8 +801,8 @@ mod tests {
         );
     }
 
-    /// A name with nothing a repository can hold fails in `parse`, naming the
-    /// way out — not later, from the daemon, as a reference-format error.
+    /// A name with nothing a repository can hold fails in `parse`, and the error
+    /// says what to do. The daemon would only report a reference-format error.
     #[test]
     fn an_unrepresentable_name_is_a_build_file_error() {
         let addr = parse_addr("//app:___").expect("addr");
@@ -833,9 +810,9 @@ mod tests {
         assert!(err.contains("`tag = \"my-app\"`"), "got: {err}");
     }
 
-    /// …and taking the way out it names has to actually work. A repository is
-    /// only derived when the BUILD file supplies none, so naming one rescues an
-    /// image target whose address holds no legal repository name.
+    /// The error for an address that holds no legal repository name advises to
+    /// name the repository, and that must work. A repository is derived only when
+    /// the BUILD file gives none.
     #[tokio::test]
     async fn naming_the_repository_rescues_an_unrepresentable_image_name() {
         let resp = parse(
@@ -849,8 +826,8 @@ mod tests {
         assert_eq!(resp.target_def.def::<OciLoadDef>().repo, "my-app");
     }
 
-    /// `tag` is optional now: one is derived, so an `oci_load` without it is a
-    /// complete target rather than one that leaves a dangling `<none>:<none>`.
+    /// `tag` is optional. Without it a ref is derived, so the load does not leave
+    /// an untagged `<none>:<none>` image.
     #[tokio::test]
     async fn parse_needs_no_tag() {
         let resp = parse(
@@ -890,8 +867,7 @@ mod tests {
     }
 
     /// A `tag` with no tag in it names the *repository* and leaves the tag
-    /// derived — the half a BUILD file has an opinion about, without giving up
-    /// the half it should not be writing by hand.
+    /// derived.
     #[tokio::test]
     async fn a_ref_without_a_tag_keeps_the_derived_tag() {
         for r in ["app", "ghcr.io/me/app", "localhost:5000/app"] {
@@ -927,8 +903,8 @@ mod tests {
         );
     }
 
-    /// Halves that cannot be tagged are BUILD-file errors, named at parse rather
-    /// than rejected by the daemon after the image has already been loaded.
+    /// A ref that cannot be tagged is a BUILD-file error at parse. Otherwise the
+    /// daemon would reject it after the image is loaded.
     #[test]
     fn a_ref_that_cannot_be_tagged_is_rejected() {
         for r in ["", ":dev", "app:", "app@sha256:abc"] {
@@ -939,9 +915,8 @@ mod tests {
         }
     }
 
-    /// The tag is part of the def: naming the image differently is a different
-    /// action, and `oci_load` is uncached precisely because its effect is on the
-    /// daemon.
+    /// The tag is part of the def: a load under another name is another action
+    /// on the daemon.
     #[tokio::test]
     async fn an_extra_tag_changes_the_def() {
         let bare = parse(
@@ -961,7 +936,7 @@ mod tests {
     }
 
     /// Two load targets pointing at *different* images must not tag one
-    /// repository — the whole point is that the name says what it is.
+    /// repository, because the name says which image it is.
     #[tokio::test]
     async fn the_repo_follows_which_image_is_loaded() {
         let a = parse(
@@ -978,9 +953,9 @@ mod tests {
         assert_eq!(b.target_def.def::<OciLoadDef>().repo, "svc_web_img");
     }
 
-    /// The ref the image was tagged with is the target's output. Without it the
-    /// derived tag — an input hash — is knowable from the graph but not by hand,
-    /// so nothing downstream can name the image that was just loaded.
+    /// The ref the image was tagged with is the target's output. Without it,
+    /// nothing downstream can name the loaded image, because a derived tag is an
+    /// input hash.
     #[tokio::test]
     async fn parse_declares_the_loaded_ref_as_its_output() {
         let resp = parse(
@@ -1003,8 +978,8 @@ mod tests {
         );
     }
 
-    /// The output file is named after the *load* target, not the image — two
-    /// loads of one image in a package would otherwise write to one path and
+    /// The output file is named after the *load* target, not the image.
+    /// Otherwise two loads of one image in a package would write to one path and
     /// collect each other's ref.
     #[tokio::test]
     async fn each_load_target_writes_its_own_ref_file() {
@@ -1022,8 +997,8 @@ mod tests {
         );
     }
 
-    /// Handing skopeo the `digest` group would give it a text file where it
-    /// expects an archive.
+    /// The `digest` group holds a text file, and the driver needs the image
+    /// archive.
     #[tokio::test]
     async fn parse_rejects_an_explicit_output_group() {
         let err = Driver::new()

@@ -61,10 +61,10 @@ fn token_file(in_secs: i64, refresh: bool) -> Vec<u8> {
 const EXPORT_OK: &str = r#"{"Version": 1, "AccessKeyId": "AKIA", "SecretAccessKey": "sk",
   "SessionToken": "st", "Expiration": "2099-01-01T00:00:00+00:00"}"#;
 
-/// A host and an aws CLI, in memory: the state is a map, `sso login`
-/// writes `login_token` to the token file, `list-account-roles` and
-/// `export-credentials` answer what the test set, and `choose` follows the
-/// host's policy for the cases these tests need.
+/// A host and an aws CLI, in memory. The state is a map, and `sso login`
+/// writes `login_token` to the token file. `list-account-roles` and
+/// `export-credentials` answer what the test set. `choose` follows the host's
+/// policy for the cases these tests need.
 struct Fake {
     state: Mutex<BTreeMap<String, Vec<u8>>>,
     stored: Mutex<BTreeMap<String, String>>,
@@ -263,8 +263,8 @@ impl LoginContext for Fake {
     }
 }
 
-/// The source as heph has it, over the plugin interface: what a test sees
-/// of the host's state, of a token and of an error has crossed it.
+/// The source as heph has it, over the plugin interface. The host's state, a
+/// token and an error have all crossed that interface when a test sees them.
 fn source() -> Arc<dyn CredentialSource> {
     let mut sources = crate::linked_tests::linked().sources;
     sources.pop().expect("the plugin's one source")
@@ -726,11 +726,11 @@ async fn sso_account_relogin_clears_cli_role_cache() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `status` runs no command and reports this account and its choice slot
-/// (declared or not), and the shared session as the token file says now:
-/// the access token's `expiresAt` as the token's expiry, never as the
-/// session's end, which the file does not hold; renewable only with a
-/// refresh token and a client registration that has not ended.
+/// `status` runs no command. It reports this account, its role (declared or
+/// not), and the shared session as the token file has it. The access token's
+/// `expiresAt` is the token's expiry and never the session's end, which the
+/// file does not hold. The token is renewable only with a refresh token and a
+/// client registration that has not ended.
 #[tokio::test]
 async fn sso_account_status_reports_the_token_not_a_session_end() -> anyhow::Result<()> {
     async fn status(fake: &Fake, config: &serde_json::Value) -> anyhow::Result<SignInStatus> {
@@ -803,10 +803,10 @@ async fn sso_account_status_reports_the_token_not_a_session_end() -> anyhow::Res
     assert_eq!(s.session.token_expires, None);
     assert!(!s.session.refreshable);
 
-    // A torn file (a write cut short) and a foreign one (the client
-    // registration's, which has an `expiresAt` and a refresh token but no
-    // access token) are no token: no expiry is reported from them, and
-    // nothing renewable.
+    // Neither a torn file nor a foreign one is a token: no expiry is reported
+    // from them, and nothing is renewable. A torn file is a write cut short.
+    // The foreign one is the client registration's: it has an `expiresAt` and
+    // a refresh token, but no access token.
     let torn = br#"{"accessToken": "t", "expiresAt": "2099-01-01T00:00:00Z", "refreshTo"#;
     let foreign = json!({
         "clientId": "cid",
@@ -938,10 +938,10 @@ async fn sso_account_acquire_exports_the_profile() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The SSO session's refresh token (and its access token) never become
-/// material, which is what heph's credential store writes to disk: the
-/// material is the role credentials the export printed, by an allowlist of
-/// keys, even when the export also prints a refresh token.
+/// The refresh token and the access token of the SSO session never become
+/// material, because heph's credential store writes material to disk. The
+/// material is the role credentials that the export printed. An allowlist of
+/// keys selects them, even when the export also prints a refresh token.
 #[tokio::test]
 async fn sso_account_material_never_holds_the_sso_refresh_token() -> anyhow::Result<()> {
     let fake = Fake::new(&cfg(json!({}))).signed_in(token_file(3600, true));

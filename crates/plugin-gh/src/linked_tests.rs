@@ -1,5 +1,6 @@
-//! The plugin over heph's plugin interface: what heph has of it once it is
-//! loaded, and that its report is the one its hook gives with none between.
+//! Tests of the plugin over heph's plugin interface: what heph sees of it once
+//! it is loaded. The report of the loaded hook must equal the report of the same
+//! hook called directly.
 
 use crate::{ConfigErrorHook, GhaHook, HookOptions, credential, release};
 use hcore::events::test_support::{addr, cache_stream};
@@ -17,25 +18,25 @@ use serde_json::json;
 use std::path::Path;
 use std::sync::Arc;
 
-/// How the hook hears of a build.
+/// How the hook receives the events of a build.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Seam {
-    /// Called as it is.
+    /// The test calls the hook directly.
     Direct,
-    /// As a loaded plugin's.
+    /// The hook belongs to a loaded plugin.
     Loaded,
-    /// As that of one loaded by a heph that speaks no newer protocol than number 1.
+    /// The hook belongs to a plugin loaded by a heph that speaks only protocol number 1.
     LoadedAtOne,
 }
 
 pub(crate) const SEAMS: [Seam; 2] = [Seam::Direct, Seam::Loaded];
 
 impl Seam {
-    /// Tells `hook` of a build's `events`, and waits for its end as heph does.
+    /// Sends the `events` of a build to `hook`, and waits for the hook to end as heph does.
     pub(crate) async fn tell(self, hook: impl Hook + 'static, events: &[BuildEvent]) {
         let hook: Arc<dyn Hook> = Arc::new(hook);
         let home = tempfile::tempdir().expect("tempdir");
-        // Held until the hook's end: its plugin goes with it.
+        // Held until the hook ends, because dropping it unloads the hook's plugin.
         let mut loaded: Option<Loaded> = None;
         let there: Arc<dyn Hook> = match self {
             Self::Direct => hook,
@@ -56,7 +57,7 @@ impl Seam {
         };
         let events = events.to_vec();
         let end = tokio::runtime::Handle::current();
-        // The hook blocks, which a worker of the test's runtime is not to do.
+        // The hook blocks, and a worker of the test's runtime must not block.
         let told = tokio::task::spawn_blocking(move || {
             for event in &events {
                 there.on_event(event);
@@ -78,15 +79,16 @@ fn ev(at_unix_ms: u64, kind: BuildEventKind) -> BuildEvent {
 
 /// How a target ended.
 enum End<'a> {
-    /// By its own fault, with the record that heph makes of it.
+    /// Its own run failed: the message, and the path of its log.
     Failed(&'a str, Option<&'a Path>),
-    /// By that of another one.
+    /// The target with this address failed, and this one depends on it.
     Skipped(&'a str),
     Stopped,
     Built,
 }
 
-/// As heph's engine says it: a failure's text is its record's message.
+/// The event that heph's engine sends for `how`. The error text of a failure is
+/// the message of its record.
 fn end(of: &str, how: End<'_>) -> BuildEventKind {
     let (error, upstream, failure) = match how {
         End::Failed(message, log) => {
@@ -125,8 +127,8 @@ fn end(of: &str, how: End<'_>) -> BuildEventKind {
 /// How `//a:broken` fails.
 const MESSAGE: &str = "run `cc`: exit status: 2\n| a | <b> *c* `d`\n\tat x.c:3 — é";
 
-/// A build of which targets were cached, built, failed, skipped and stopped,
-/// and one file did not evaluate.
+/// A build with cached, built, failed, skipped and stopped targets, and one file
+/// that did not evaluate.
 pub(crate) fn failed_build(log: Option<&Path>) -> Vec<BuildEvent> {
     let file = "bad/BUILD".to_owned();
     let file_error = "bad/BUILD:3: unexpected `)`";
@@ -196,8 +198,9 @@ pub(crate) fn failed_build(log: Option<&Path>) -> Vec<BuildEvent> {
     events
 }
 
-/// What the hook writes of `events` over `seam`: the summary and the JSON, each
-/// `None` if it is not there. They are in `dir`, which the report names.
+/// What the hook writes for `events` over `seam`: the summary and the JSON, each
+/// `None` if the hook did not write it. Both files are in `dir`, and the report
+/// names that path.
 async fn report(seam: Seam, dir: &Path, events: &[BuildEvent]) -> [Option<String>; 2] {
     let files = ["summary.md", "heph.json"].map(|name| dir.join(name));
     let [summary, json] = files.clone();
@@ -215,8 +218,9 @@ async fn report(seam: Seam, dir: &Path, events: &[BuildEvent]) -> [Option<String
     })
 }
 
-/// The report of a failed build, byte for byte: with each failure's message, its
-/// log, what it took down, and what was stopped.
+/// The report of a failed build is the same, byte for byte, from a loaded hook.
+/// It has the message and the log of each failure, the targets it blocked, and
+/// the targets that were stopped.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failed_build_is_reported_as_by_the_hook_itself() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -242,13 +246,13 @@ async fn a_failed_build_is_reported_as_by_the_hook_itself() {
     }
     let json: serde_json::Value = serde_json::from_str(&json).expect("JSON");
     assert_eq!(json["targets"]["blocked"], 2, "{json}");
-    // The summary has its first line alone.
+    // The JSON has the whole message. The summary has only its first line.
     assert_eq!(json["failures"][0]["message"], MESSAGE, "{json}");
 }
 
-/// Another run has replaced the failed target's log by the time of the report. The report leaves it
-/// out, unless heph at number 1 could not say which run the failure's log was of: then it shows what
-/// is there.
+/// Another run can replace the log of the failed target before the report is written. The report
+/// then leaves the log out. Over protocol number 1, heph cannot say which run wrote the log of the
+/// failure, so the report shows the log that is there.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_log_that_a_newer_run_replaced_is_left_out_where_the_id_arrives() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -275,7 +279,7 @@ async fn a_log_that_a_newer_run_replaced_is_left_out_where_the_id_arrives() {
     }
 }
 
-/// A command that builds nothing leaves nothing, over either.
+/// A command that builds nothing sends no event, and the hook then writes no file.
 #[tokio::test(flavor = "multi_thread")]
 async fn no_event_is_no_report() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -285,7 +289,8 @@ async fn no_event_is_no_report() {
     }
 }
 
-/// The hook of a plugin with a bad option is one that does nothing but say so.
+/// A plugin with a bad option gets a hook that only logs the error. That hook must
+/// take events and end like any other.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_hook_with_a_bad_option_ends_as_any() {
     for seam in SEAMS {
@@ -294,7 +299,7 @@ async fn a_hook_with_a_bad_option_ends_as_any() {
     }
 }
 
-/// The plugin without its hook, loaded.
+/// The loaded plugin, without its hook.
 pub(crate) fn linked() -> Loaded {
     let mut functions = release::functions("gh");
     functions.extend(credential::functions("gh"));
@@ -367,7 +372,7 @@ async fn the_functions_are_the_plugins() {
         );
         for hosts in [vec![s("ghe.example")], vec![], vec![Value::Int(1)]] {
             let answer = call_with(here, hosts.clone(), &[]);
-            // `netrc` is for the API's host unless it is given one.
+            // Without a host, `netrc` uses the host of the API.
             let taken = hosts == [s("ghe.example")] || (hosts.is_empty() && here.name == "netrc");
             assert_eq!(answer.is_ok(), taken, "{answer:?}");
             same::result(answer, call_with(there, hosts, &[]));
@@ -392,7 +397,7 @@ async fn the_presenter_is_the_plugins() {
     same::merge(&credential::Git, &**git, two).await;
 }
 
-/// git gets the token, and no error quotes what the credential holds.
+/// git gets the token, and no error contains a secret of the credential.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_helper_answers_git_and_tells_no_secret() {
     use hplugin::credential::{CredentialPresenter as _, RespondRequest};

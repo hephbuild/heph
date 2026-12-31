@@ -18,12 +18,12 @@ fn gcp_speaks_the_executable_sourced_contract() {
     assert_eq!(doc["success"], true);
     assert_eq!(doc["token_type"], "urn:ietf:params:oauth:token-type:jwt");
     assert_eq!(doc["id_token"], "jwt");
-    // A Unix timestamp here, unlike AWS's RFC 3339 — the two protocols
-    // genuinely differ and getting it wrong fails inside the SDK.
+    // GCP takes a Unix timestamp, where AWS takes RFC 3339. The wrong format
+    // fails inside the SDK.
     assert_eq!(doc["expiration_time"], 1_893_456_000u64);
 }
 
-/// The host holds the presenter to its declaration (D20): the declaration
+/// The host holds the presenter to its declaration. It checks the declaration
 /// itself, and what a render writes.
 #[test]
 fn the_declaration_and_a_render_pass_the_host_check() {
@@ -44,7 +44,7 @@ fn the_declaration_and_a_render_pass_the_host_check() {
     }
 }
 
-/// E7: the project, region and zone variables select content. With the gcp
+/// The project, region and zone variables select content. With the gcp
 /// presenter registered, no presenter may declare one, in any case.
 #[test]
 fn the_project_variables_are_content_selectors() {
@@ -87,9 +87,9 @@ fn the_check_needs_an_audience() {
     assert_eq!(env_claim.names, GCP_ADC_ENV);
 }
 
-/// What the auth plugin's helper derive used to refuse for gcp: an unknown
-/// key, and a deferred value in the `audience` (rendered into the document
-/// unresolved otherwise).
+/// The check refuses an unknown key, and a deferred value in the `audience`.
+/// Without this, a render writes the deferred value into the document
+/// unresolved.
 #[test]
 fn the_check_refuses_an_unknown_key_and_a_deferred_audience() {
     let err = testing::check(

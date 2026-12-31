@@ -1,5 +1,5 @@
-//! The plugin out of a real library, with guests on its host, as heph loads both. The shipped files are
-//! tested in `crates/bin-e2e/tests/wasm_plugin.rs`.
+//! Loads the plugin from a real library and runs guests on its host, in the same way as heph.
+//! `crates/bin-e2e/tests/wasm_plugin.rs` tests the shipped files.
 
 use anyhow::Context as _;
 use engine::engine::config_yaml::{PluginIdentifier, PluginSpec};
@@ -23,17 +23,17 @@ use tokio::runtime::Handle;
 
 const HELLO: &str = include_str!("../../../plugins/hello_wasm/hello.wat");
 
-/// What every module has to export but for `describe`.
+/// The exports that every module needs, except `describe`.
 const BASICS: &str = r#"
     (memory (export "memory") 1)
     (func (export "alloc") (param i32) (result i32) (i32.const 0))"#;
 
-/// What cargo built of `example/library.rs`, beside this test.
+/// The library that cargo built from `example/library.rs` together with this test.
 fn library() -> PathBuf {
     plugin_runtime::built::example("plugin-wasm-cdylib", "wasm_plugin").expect("the library")
 }
 
-/// The one file of a guest.
+/// The only file of a guest.
 struct File {
     dir: TempDir,
     name: &'static str,
@@ -60,7 +60,7 @@ fn named(name: &str, home: &Path) -> Load {
     Load { version, ..load }
 }
 
-/// The host, and the rest of its plugin.
+/// The host, and the rest of the plugin that provides it.
 fn host() -> (RemoteHost, Loaded) {
     let home = tempfile::tempdir().expect("a home");
     let load = named("wasm", home.path());
@@ -70,7 +70,7 @@ fn host() -> (RemoteHost, Loaded) {
     (loaded.hosts.remove(0), loaded)
 }
 
-/// The guest `name`, whose module `bytes` is its file `file`.
+/// Loads the guest `name` on `host`. Its module is `bytes`, in a file named `file`.
 fn guest(
     host: &RemoteHost,
     name: &str,
@@ -102,7 +102,8 @@ fn guest_with(
     host.guest(&load, &json!(1), &[entry], Handle::current())
 }
 
-/// A module whose `describe` gives `described` from byte 1024, and that has `rest` too.
+/// A module whose `describe` returns `described`, which is at byte 1024. `rest` is the rest of the
+/// module.
 fn describing(described: &str, rest: &str) -> String {
     let answer = (1024_u64 << 32) | described.len() as u64;
     let text = described.replace('"', "\\\"");
@@ -182,7 +183,7 @@ async fn a_guest_answers_as_text_and_as_binary() {
     }
 }
 
-/// The plugin of a manifest, as `path:` in a workspace's configuration has it.
+/// The configuration entry for the plugin of a manifest, the same as `path:` in `.hephconfig`.
 fn from(manifest: &Path) -> PluginSpec {
     PluginSpec {
         identifier: PluginIdentifier::Path(manifest.display().to_string()),
@@ -192,7 +193,7 @@ fn from(manifest: &Path) -> PluginSpec {
     }
 }
 
-/// What a BUILD file gets of the function `greet` of the plugin `hello_wasm`, in a workspace with
+/// What the function `greet` of the plugin `hello_wasm` returns to a BUILD file, in a workspace with
 /// these plugins.
 async fn greeting(plugins: &[PluginSpec]) -> anyhow::Result<Value> {
     let root = hcore::fsutil::tempdir().context("a workspace")?;
@@ -217,8 +218,8 @@ async fn greeting(plugins: &[PluginSpec]) -> anyhow::Result<Value> {
     says.cloned().context("the target has no `says`")
 }
 
-/// The guest's manifest is the one of the example, and for a binary module only the file has another
-/// name in it.
+/// The guest's manifest is the manifest of the example. For a binary module, only the name of the file
+/// in it is different.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_guest_from_two_manifests_answers() {
     let dir = hcore::fsutil::tempdir().expect("a directory");
@@ -301,16 +302,17 @@ async fn a_broken_module_is_the_guests_fault() {
             format!("starting the plugin \"broken\": the module \"broken.wat\": {expected}");
         assert_eq!(why, expected, "{what}");
     }
-    // The host goes on.
+    // The host still works after the broken guests.
     let guest = guest(&host, "hello", "hello.wat", HELLO).expect("a guest");
     let answer = call(&guest, "greet", &[("name", text("you"))]).await;
     assert_eq!(answer.expect("an answer"), text("hello, you"));
 }
 
-/// Each function fails in its own way, and `works` works after each.
+/// Each function fails in its own way. After each failure, the function `works` of the same guest still
+/// works.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failing_call_is_the_guests_fault() {
-    // An answer is at the start of the memory, where `alloc` puts no arguments.
+    // Each answer is at the start of the memory. `alloc` puts the arguments behind the longest answer.
     let head = r#"(memory (export "memory") 17)
         (func (export "alloc") (param i32) (result i32) (i32.const 1100000))"#;
     let long = "(memory.fill (i32.const 0) (i32.const 48) (i32.const 1048577)) (i64.const 1048577)";
@@ -396,11 +398,12 @@ async fn a_failing_call_is_the_guests_fault() {
     }
 }
 
-/// `echo` gives its argument back, so what comes back went through JSON twice.
+/// `echo` returns its argument, so each value is converted to JSON and back.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_value_is_the_same_in_a_module() {
     let described = r#"{"echo": {"params": {"it": "any"}, "returns": "any"}}"#;
-    // The arguments are {"it":…}, at 2048.
+    // The arguments are `{"it":…}`, at byte 2048. The answer starts at byte 2054, after `{"it":`, and
+    // leaves out the last `}`.
     let rest = r#"(memory (export "memory") 1)
         (func (export "alloc") (param i32) (result i32) (i32.const 2048))
         (func (export "echo") (param i32 i32) (result i64)
@@ -427,7 +430,8 @@ async fn a_value_is_the_same_in_a_module() {
     let answer = call(&guest, "echo", &[("it", all.clone())]).await;
     assert_eq!(answer.expect("an answer"), all);
 
-    // JSON has one whole number, so what fits an `Int` comes back as one.
+    // JSON has only one type of whole number, so a `Uint` that fits into an `Int` comes back as an
+    // `Int`.
     let answer = call(&guest, "echo", &[("it", Value::Uint(7))]).await;
     assert_eq!(answer.expect("an answer"), Value::Int(7));
 
@@ -437,7 +441,8 @@ async fn a_value_is_the_same_in_a_module() {
     assert_eq!(error(nan), says);
 }
 
-/// Neither has any, so one that the user has written is an error and not passed over.
+/// The plugin and its guests have no options. An option that the user sets must be an error and not
+/// silently ignored.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_option_is_refused() {
     let options: Options = [("level".to_owned(), 1.into())].into();
@@ -460,7 +465,7 @@ async fn an_option_is_refused() {
     assert_eq!(why, says);
 }
 
-/// Both are opened at once and called at once, and each answers for itself.
+/// Two guests are loaded at the same time and called at the same time. Each gives its own answers.
 #[tokio::test(flavor = "multi_thread")]
 async fn two_guests_at_once_are_kept_apart() {
     let (host, _plugin) = host();
@@ -484,7 +489,7 @@ async fn two_guests_at_once_are_kept_apart() {
     };
     tokio::join!(asks(&one, "hello, "), asks(&two, "howdy, "));
 
-    // One goes, and the other does not notice.
+    // The second guest still works after the first one is dropped.
     drop(one);
     asks(&two, "howdy, ").await;
 }

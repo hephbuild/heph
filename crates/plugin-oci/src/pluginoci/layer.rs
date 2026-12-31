@@ -1,16 +1,16 @@
 //! The `oci_layer` driver: turns target outputs into one image layer.
 //!
-//! A layer is a tar of a file tree, and that is all it is — there is no
-//! execution here, nothing runs, nothing is fetched. `srcs` names targets, and
-//! every file they produced lands under `prefix` inside the image. Or `tar`
-//! names one target whose prebuilt tar is adopted as the layer, byte for byte;
-//! the rules below are then that target's to keep.
+//! A layer is a tar of a file tree. This driver executes nothing and fetches
+//! nothing. `srcs` names targets, and every file they produced lands under
+//! `prefix` inside the image. Or `tar` names one target whose prebuilt tar is
+//! adopted as the layer, byte for byte. That target must then keep the rules
+//! below itself.
 //!
-//! Layers are a separate rule rather than an attribute of [`super::image`] for
-//! two reasons. A big shared layer (static assets, a CA bundle) is then built
-//! and cached **once** and reused by every image that lists it — which is what
-//! the layer format is for. And when a file ends up at the wrong path, the
-//! answer is `heph run //pkg:that_layer` and one small tar, not an image build.
+//! Layers are a separate rule, not an attribute of [`super::image`], for two
+//! reasons. A big shared layer (static assets, a CA bundle) is built and cached
+//! **once**, and every image that lists it reuses it. And when a file ends up at
+//! the wrong path, `heph run //pkg:that_layer` shows it in one small tar,
+//! without an image build.
 //!
 //! # Reproducibility
 //!
@@ -21,35 +21,34 @@
 //!   never used: it copies all four off the filesystem.
 //! - **Entries sorted** by the raw bytes of the in-image path. The engine hands
 //!   a dep's file list in walk order, which differs between filesystems.
-//! - **Mode is the executable bit and nothing else** — `0755` or `0644` — unless
-//!   `mode` says otherwise. This is not a simplification, it is the only honest
-//!   answer: heph's own artifact hash records exactly one permission bit
-//!   (`crates/walk`), the pack step normalizes to those two values, and what a
-//!   file's mode *is* in the sandbox then depends on the umask, on whether some
-//!   other target marked the dep read-only, and on whether the input crossed the
-//!   size threshold that selects the FUSE sandbox over unpacking. Preserving it
-//!   would make the same declared inputs produce different images.
-//! - **Symlinks are preserved, never followed.** Symlink-ness *is* covered by
-//!   the dep's hash, and the link's mode is pinned to `0o777` rather than
-//!   lstat'ed (Linux reports `0777` there, macOS `0755`).
+//! - **Mode is the executable bit and nothing else**, `0755` or `0644`, unless
+//!   `mode` says otherwise. heph's own artifact hash records only that one
+//!   permission bit (`crates/walk`), and the pack step normalizes to those two
+//!   values. The rest of a file's mode in the sandbox depends on the umask, on
+//!   whether some other target marked the dep read-only, and on whether the
+//!   input's size selected the FUSE sandbox over unpacking. Preserving it would
+//!   make the same declared inputs produce different images.
+//! - **Symlinks are preserved, never followed.** The dep's hash covers whether a
+//!   file is a symlink. The link's mode is always `0o777`, not what `lstat`
+//!   reports (`0777` on Linux, `0755` on macOS).
 //!
-//! Layers are **gzipped** by default (`application/vnd.oci.image.layer.v1.tar+gzip`),
-//! once, here, and the compressed blob is what the cache keeps and every image
-//! that lists the layer reuses. The encoder is [`super::gzip`], which pins the
-//! deflate implementation and the header so the blob digest stays a function of
-//! the tar. `compress = False` writes the tar as it is
-//! (`application/vnd.oci.image.layer.v1.tar`), for a layer of already-compressed
-//! files where deflate buys nothing.
+//! Layers are **gzipped** by default (`application/vnd.oci.image.layer.v1.tar+gzip`).
+//! This driver compresses once: the cache keeps the compressed blob, and every
+//! image that lists the layer reuses it. The encoder is [`super::gzip`], which
+//! pins the deflate implementation and the header so the blob digest stays a
+//! function of the tar. `compress = False` writes the tar as it is
+//! (`application/vnd.oci.image.layer.v1.tar`), for a layer of files that are
+//! already compressed.
 //!
 //! # The descriptor
 //!
 //! Next to the blob, a layer writes `<name>.oci-layer.json`
 //! ([`LayerDescriptor`]): the blob's file name, its media type, and the digest
 //! of the *uncompressed* tar, which an image config lists as the layer's
-//! `diff_id`. `oci.image` reads the layer through it. That makes the descriptor
-//! what marks an `oci.layer` output: an image refuses a `layers` entry that
-//! has none rather than filing someone's file as a layer blob, which no build
-//! or push step checks and a runtime only rejects at deploy.
+//! `diff_id`. `oci.image` reads the layer through it. The descriptor is also
+//! what marks an `oci.layer` output: an image refuses a `layers` entry that has
+//! none. Otherwise any file could become a layer blob, which no build or push
+//! step checks and a runtime rejects only at deploy.
 
 use anyhow::Context as _;
 use async_trait::async_trait;
@@ -164,11 +163,11 @@ struct OciLayerSpec {
     srcs: Vec<String>,
     /// Where the `srcs` files land inside the image, e.g. `"/usr/bin"`.
     ///
-    /// Required with `srcs`, deliberately. A default of `/` (files at their
-    /// workspace-relative path, `/cmd/server/bin`) is never the answer anyone
-    /// wants, so it would be overridden every time — and the one caller who
-    /// forgot would get an image that builds and pushes clean and fails at
-    /// `docker run` with `stat /usr/bin/server: no such file or directory`.
+    /// Required with `srcs`. A default of `/` would put files at their
+    /// workspace-relative path (`/cmd/server/bin`), which is almost never what
+    /// you want. An image built that way by mistake builds and pushes without
+    /// an error, and fails at `docker run` with
+    /// `stat /usr/bin/server: no such file or directory`.
     ///
     /// With `srcs` only: refused with `tar`, whose entries keep their own
     /// paths.
@@ -209,8 +208,8 @@ struct OciLayerSpec {
     /// A leading workspace-relative path to drop before applying `prefix`, e.g.
     /// `strip = "cmd/server"` puts `cmd/server/bin` at `<prefix>/bin`.
     ///
-    /// A `strip` that matches nothing is an error rather than a silent no-op:
-    /// the files would land somewhere unintended and nothing would say so.
+    /// A `strip` that matches nothing is an error. Otherwise the files would
+    /// silently land at a path you did not intend.
     ///
     /// With `srcs` only.
     #[spec(ty = hcore::htvalue::signature::ParamType::String)]
@@ -223,9 +222,9 @@ struct OciLayerSpec {
     /// A string rather than a number because Starlark has no octal literal, and
     /// `mode = 755` would silently mean decimal 755 (`0o1363`).
     ///
-    /// setuid, setgid and the sticky bit are rejected: nothing in heph can carry
-    /// them from a producing target to here, so honouring them on this attribute
-    /// alone would promise something the next layer could not keep.
+    /// setuid, setgid and the sticky bit are rejected: heph cannot carry them
+    /// from a producing target to its consumer, so this attribute does not
+    /// offer them either.
     #[spec(ty = hcore::htvalue::signature::ParamType::String)]
     mode: Option<String>,
     /// Gzip the layer. Default `True`.
@@ -288,19 +287,18 @@ enum LayerSource {
 
 /// Bump to invalidate cached layers when the emitted tar changes shape.
 ///
-/// This covers the parts of the encoding that are *transforms* rather than
-/// hashed values — the GNU header format, mtime 0, uid/gid 0, the sort key, the
-/// exec-bit mode rule, the gzip encoder and the descriptor. Changing any of
-/// them alters the bytes without altering a single field below, which is the
-/// same-key-different-artifact shape.
+/// This covers the parts of the encoding that no hashed field holds: the GNU
+/// header format, mtime 0, uid/gid 0, the sort key, the exec-bit mode rule, the
+/// gzip encoder and the descriptor. Without a bump, changing one of them gives
+/// different bytes under the same key.
 ///
-/// It covers what `tar` adoption refuses as well: tightening that rule is a
-/// bump too, or a layer adopted under the looser rule stays in the cache and
-/// keeps being served.
+/// It also covers what `tar` adoption refuses. A stricter rule needs a bump, or
+/// the cache keeps serving a layer adopted under the looser rule.
 ///
-/// 2: gzip by default, and the descriptor next to the blob.
+/// Layers cached under an older version:
 ///
-/// 3: the def hash no longer holds the deps' addresses.
+/// - Before 2, a layer was not gzipped by default and had no descriptor.
+/// - Before 3, the def hash held the deps' addresses.
 const OCI_LAYER_FORMAT_VERSION: u32 = 3;
 
 impl Hash for OciLayerDef {
@@ -315,8 +313,8 @@ impl Hash for OciLayerDef {
         OCI_LAYER_FORMAT_VERSION.hash(state);
         out.hash(state);
         descriptor_out.hash(state);
-        // The media type rather than a derived `Hash`, whose discriminant
-        // encoding is the compiler's business, not this format's.
+        // The media type, not a derived `Hash`: the compiler decides how that
+        // one encodes the discriminant.
         encoding.media_type().hash(state);
         // A tag per source, spelled out for the same reason.
         match source {
@@ -405,9 +403,9 @@ struct Entry {
     dest: String,
 }
 
-/// Whiteout markers are how a layer expresses a *deletion* at extraction time.
-/// A source file that happens to be named like one would silently remove
-/// something from the base image, so it is refused rather than carried.
+/// A whiteout marker tells the extractor to *delete* a path. A source file with
+/// such a name would silently remove something from the base image, so it is
+/// refused.
 fn reject_whiteout(dest: &str) -> anyhow::Result<()> {
     let name = dest.rsplit('/').next().unwrap_or(dest);
     anyhow::ensure!(
@@ -582,10 +580,9 @@ fn srcs_entries(
         }
     }
 
-    // A layer that silently lost every file is the failure this driver is
-    // most likely to produce and the least likely to be noticed: the image
-    // builds, pushes, and dies at exec time. Name what the sources actually
-    // produced and what the prefixes on offer are.
+    // An empty layer is easy to miss: the image builds and pushes, and fails
+    // only at exec time. The error names what the sources produced and which
+    // values of `strip` would match.
     if entries.is_empty() {
         let mut hint = String::new();
         if let Some(strip) = strip {
@@ -612,9 +609,9 @@ fn srcs_entries(
     }
 
     entries.sort_by(|a, b| a.dest.as_bytes().cmp(b.dest.as_bytes()));
-    // Two srcs giving one path: tar allows the duplicate and extraction is
-    // last-writer-wins, so which file ends up in the image would depend on
-    // iteration order. Reported after the sort, so the pair is adjacent.
+    // Two srcs can give one path. A tar allows the duplicate and the last entry
+    // wins at extraction, so iteration order would decide which file the image
+    // holds. This check runs after the sort, so the pair is adjacent.
     for pair in entries.windows(2) {
         let [a, b] = pair else { continue };
         anyhow::ensure!(
@@ -741,12 +738,12 @@ impl std::io::Write for ZeroTail<'_> {
 /// reading every entry header on the way. Streams: the tar is never held in
 /// memory. See [`write_blob`]: blocking.
 ///
-/// What is refused is what would reach outside the layer when a runtime
-/// extracts it — an absolute or `..` entry name, a hardlink to one or with no
-/// target — plus a file that is not a tar at all, a truncated one, a gzipped
-/// one, one with no entries, and one with data after its end-of-archive
-/// block. Symlinks are not: in a container they resolve against the image's
-/// root, absolute ones included.
+/// Refuses what would reach outside the layer when a runtime extracts it: an
+/// absolute or `..` entry name, and a hardlink to one or with no target. Also
+/// refuses a file that is not a tar, a truncated one, a gzipped one, one with no
+/// entries, and one with data after its end-of-archive block. Symlinks are
+/// accepted: in a container they resolve against the image's root, absolute ones
+/// included.
 fn adopt_tar(src: &Path, dep: &str, sink: &mut dyn std::io::Write) -> anyhow::Result<()> {
     use std::io::BufRead as _;
     let shown = src.file_name().map_or_else(
@@ -758,8 +755,8 @@ fn adopt_tar(src: &Path, dep: &str, sink: &mut dyn std::io::Write) -> anyhow::Re
     let head = reader
         .fill_buf()
         .with_context(|| format!("read {shown} from {dep}"))?;
-    // No decoder on purpose: decompressing here would make the adopted bytes
-    // something other than the file the dep produced.
+    // A gzipped tar is refused, not decompressed: the adopted bytes must be the
+    // file the dep produced.
     anyhow::ensure!(
         !head.starts_with(&GZIP_MAGIC),
         "{dep} produced {shown}, a gzip stream; `tar` takes an uncompressed tar. Decompress it \
@@ -780,11 +777,11 @@ fn adopt_tar(src: &Path, dep: &str, sink: &mut dyn std::io::Write) -> anyhow::Re
         count > 0,
         "{dep} produced {shown}, a tar with no entries; this layer would be empty"
     );
-    // The archive stops at the first zero block. The rest — the second one
-    // and the padding to the record size — is part of the tar the dep wrote,
-    // so it is part of the layer and of its diff_id. It must be zeros: a
-    // second tar concatenated, or headers after a lone zero block, would be
-    // dropped by one runtime and rejected by another.
+    // The archive reader stops at the first zero block. The second zero block
+    // and the padding to the record size are part of the tar the dep wrote, so
+    // they are part of the layer and of its diff_id. They must be zeros: one
+    // runtime would drop a second tar, or headers after a lone zero block, and
+    // another would reject them.
     let Tee {
         mut inner, sink, ..
     } = tee;
@@ -829,11 +826,10 @@ fn check_entries<R: std::io::Read>(
         // purpose, and what it deletes is its producer's decision.
         //
         // Symlinks are not checked at all. A runtime resolves one against
-        // the image's root, absolute or climbing, and rootfs tars are full
-        // of absolute ones (`/usr/bin/awk -> /etc/alternatives/awk`). The
-        // srcs path refuses an absolute symlink because it is a host file,
-        // whose target was meant for the host; an adopted tar's was written
-        // for the image.
+        // the image's root, absolute or with `..`, and rootfs tars hold many
+        // absolute ones (`/usr/bin/awk -> /etc/alternatives/awk`). A srcs
+        // layer refuses an absolute symlink because its target was meant for
+        // the host. In an adopted tar, the target was written for the image.
         if entry.header().entry_type() == tar::EntryType::Link {
             // An empty name (a PAX `linkpath=`) is no target either, and
             // would pass the escape check below.
@@ -1094,8 +1090,8 @@ mod tests {
         }
     }
 
-    /// setuid cannot survive a rebuild from cache — heph records one permission
-    /// bit — so accepting it here would promise something the cache breaks.
+    /// A setuid bit would be lost when the file comes from the cache: the only
+    /// permission bit heph records is the executable one.
     #[test]
     fn modes_are_octal_and_reject_setuid() {
         assert_eq!(parse_mode("0755").expect("ok"), 0o755);
@@ -1121,8 +1117,8 @@ mod tests {
             dest_path(p, None, "").expect("ok"),
             Some("cmd/server/bin".to_string())
         );
-        // A strip that does not match is reported to the caller, which turns it
-        // into the empty-layer error rather than silently keeping the path.
+        // A strip that does not match is reported to the caller, and the path is
+        // not kept silently. The caller fails if the layer is then empty.
         assert_eq!(dest_path(p, Some("other"), "usr/bin").expect("ok"), None);
     }
 
@@ -1167,10 +1163,10 @@ mod tests {
             .collect()
     }
 
-    /// The layer's bytes are its digest. Two runs from the same inputs must
-    /// produce the same file, and the mode must follow the executable bit and
-    /// nothing finer — a mode-preserving layer would differ between a cold run
-    /// and one served from cache, and between two umasks.
+    /// Two runs from the same inputs must produce the same file, because the
+    /// layer's bytes are its digest. The mode must follow the executable bit
+    /// only: a layer that kept the full mode would differ between a cold run and
+    /// one served from cache, and between two umasks.
     #[test]
     fn layers_are_byte_stable_and_carry_only_the_exec_bit() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1207,8 +1203,8 @@ mod tests {
             "sorted by path, mtime zeroed, mode from the exec bit"
         );
 
-        // A finer mode on the source is invisible: 0600 and 0644 are the same
-        // layer, which is what makes a cache-served rebuild reproduce.
+        // 0600 and 0644 on the source give the same layer, so a rebuild whose
+        // inputs come from the cache gives the same bytes.
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
@@ -1225,8 +1221,8 @@ mod tests {
     }
 
     /// A symlink must arrive as a symlink. Following it would silently duplicate
-    /// the target's bytes, or — for a link out of the layer — embed a file from
-    /// the sandbox that was never declared.
+    /// the target's bytes. For a link out of the layer, it would embed a file
+    /// that was never declared.
     #[cfg(unix)]
     #[test]
     fn symlinks_are_preserved_not_followed() {
@@ -1268,9 +1264,9 @@ mod tests {
         );
     }
 
-    /// An absolute symlink inside an image points at the *host* when the layer
-    /// is written and at the container's root when it is read — two different
-    /// files under one digest.
+    /// An absolute symlink points at a file of the *host* when the layer is
+    /// written, and at a file of the container when it is read. These are two
+    /// different files.
     #[cfg(unix)]
     #[test]
     fn absolute_symlinks_are_refused() {
@@ -1293,9 +1289,9 @@ mod tests {
         assert!(err.contains("absolute path"), "got: {err}");
     }
 
-    /// A gzipped layer holds the same tar the uncompressed one is, and its
-    /// `diff_id` is that tar's digest — not the blob's, which is what an image
-    /// config would otherwise list and a runtime reject on unpack.
+    /// A gzipped layer holds the same tar as the uncompressed one, and its
+    /// `diff_id` is the digest of that tar, not of the blob. A runtime rejects
+    /// an image whose config lists the blob's digest there.
     #[test]
     fn a_gzipped_layer_holds_the_tar_its_diff_id_names() {
         use std::io::Read as _;
@@ -1327,14 +1323,14 @@ mod tests {
         );
     }
 
-    /// The compressed blob's digest, frozen. It moves if the gzip encoder's
-    /// output on this corpus does — a `miniz_oxide` bump that changes its
-    /// matching or block splitting, a header change — and every cached layer
-    /// would then keep its old key with new bytes. If this fails on purpose,
-    /// bump `OCI_LAYER_FORMAT_VERSION` in the same commit.
+    /// The compressed blob's digest, frozen. It moves when the gzip encoder's
+    /// output on this corpus does: a `miniz_oxide` bump that changes its
+    /// matching or block splitting, or a header change. The same key would then
+    /// stand for new bytes. If the change is intended, bump
+    /// `OCI_LAYER_FORMAT_VERSION` in the same commit.
     ///
-    /// The corpus is built to reach the parts of deflate a tiny input never
-    /// does: well over one 64 KiB output chunk, matches across the 32 KiB
+    /// The corpus reaches the parts of deflate that a tiny input does not:
+    /// well over one 64 KiB output chunk, matches across the 32 KiB
     /// window, incompressible stretches (stored blocks), text (dynamic Huffman
     /// tables) and long runs (maximum-length matches), over several entries.
     #[test]
@@ -1458,9 +1454,9 @@ mod tests {
         }
     }
 
-    /// The sort is on the raw bytes of the entry name, which is not the same
-    /// order `PathBuf` compares in — `a-b` and `a/b` swap between the two. Both
-    /// are deterministic, so only a test pins which one the layer uses.
+    /// The sort is on the raw bytes of the entry name. `PathBuf` compares in
+    /// another order, where `a-b` and `a/b` swap. Both are deterministic, so
+    /// only a test pins which one the layer uses.
     #[test]
     fn the_sort_key_is_the_entry_name_bytes() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1567,8 +1563,8 @@ mod tests {
         assert_ne!(tar(":a").hash, srcs(&[":a"]).hash);
     }
 
-    /// `tar` takes one dep, under origin `tar`, at its normalized address —
-    /// and nothing that rewrites the tar is accepted beside it.
+    /// `tar` takes one dep, under origin `tar`, at its normalized address.
+    /// Nothing that rewrites the tar is accepted beside it.
     #[test]
     fn tar_and_srcs_are_exclusive_and_tar_takes_no_rewrites() {
         let def = parse_layer(&[("tar", s(":rootfs"))]).expect("tar alone");
@@ -1657,9 +1653,9 @@ mod tests {
     }
 
     /// The layer is the dep's tar, every byte of it: the entries, the two
-    /// zero blocks that end it and the padding to its record size, which the
-    /// archive reader stops short of. Whiteouts and a relative symlink that
-    /// climbs are kept: they are an adopted layer's to express.
+    /// zero blocks that end it, and the padding to its record size, which the
+    /// archive reader does not read. Whiteouts and a relative symlink with `..`
+    /// are kept: an adopted layer may hold them.
     #[test]
     fn an_adopted_tar_reaches_the_sink_byte_for_byte() {
         let mut b = tar::Builder::new(Vec::new());
@@ -1764,7 +1760,7 @@ mod tests {
     }
 
     /// An absolute symlink is adopted: in a container it resolves against
-    /// the image's root, and rootfs tars are full of them.
+    /// the image's root, and rootfs tars hold many of them.
     #[test]
     fn an_absolute_symlink_is_adopted() {
         let bytes = raw_tar(

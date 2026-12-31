@@ -1,4 +1,6 @@
-//! Proof of concept, may change or go: a host for plugins that are WebAssembly modules.
+//! A host for plugins that are WebAssembly modules.
+//!
+//! This is a proof of concept. It may change or be removed.
 
 pub mod module;
 pub mod plugin;

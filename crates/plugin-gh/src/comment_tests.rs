@@ -1,22 +1,16 @@
 //! Tests for the sticky-comment HTTP layer.
 //!
-//! This layer is where the feature actually lives — adopt-vs-reset, the section
-//! merge, capturing the id from a POST, and every failure mode — and until the
-//! [`CommentConfig`] seam existed none of it could be tested at all:
-//! `CommentClient::from_env` read `std::env` directly, so constructing one meant
-//! mutating global process state.
+//! They cover the choice to adopt or reset a comment, the merge of sections, the
+//! id taken from a POST, and the failures of the API.
 //!
-//! Worse, the branch that *ships* was the branch never exercised. The suite only
-//! stayed quiet because `GITHUB_TOKEN` happens to be absent from the test job's
-//! environment — an undeclared ambient invariant. Under Actions
-//! `GITHUB_REPOSITORY` and `GITHUB_REF` are always set, so the day someone added
-//! a token to that job, the tests would have started POSTing comments onto the
-//! PR under test.
+//! A test builds its client from a [`CommentConfig`], never from the
+//! environment. GitHub Actions always sets `GITHUB_REPOSITORY` and `GITHUB_REF`,
+//! so with a `GITHUB_TOKEN` in the test job a client built from the environment
+//! would post comments on the PR under test.
 //!
-//! These drive a real loopback HTTP server (the pattern from
-//! `crates/e2e/tests/http_fetch.rs` — a std `TcpListener` on `127.0.0.1:0`, no
-//! new dependency) so the client's actual request/response handling is covered,
-//! not a mock of it.
+//! The server is a real HTTP server on loopback (a std `TcpListener` on
+//! `127.0.0.1:0`), so the tests cover the client's own handling of requests and
+//! responses, not a mock of it.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -314,8 +308,8 @@ fn creates_a_comment_then_patches_the_same_id() {
 #[test]
 fn a_comment_is_created_with_the_placeholder_not_a_partial_status() {
     // GitHub notifies (and emails) on creation only, with the body the comment
-    // was created with. Created with the first render, every notification was
-    // a status from a few seconds into the build.
+    // was created with. If the first render created the comment, every
+    // notification would show a status from a few seconds into the build.
     let gh = FakeGitHub::start(create_flow());
     let c = CommentClient::new(config(&gh.url, "sec", "1-1"));
 
@@ -374,8 +368,8 @@ fn a_failed_first_edit_edits_the_created_comment_next_time() {
 
 #[test]
 fn adopting_a_same_run_comment_preserves_other_steps() {
-    // Another step in this job already wrote its section. Ours must merge, not
-    // replace — that is the whole point of the per-step sections.
+    // Another step in this job already wrote its section. Ours must be added to
+    // the comment, not replace what is there.
     let other = assemble_body(
         "<!-- heph-gha:test -->",
         "",
@@ -406,8 +400,8 @@ fn adopting_a_same_run_comment_preserves_other_steps() {
 
 #[test]
 fn a_new_run_resets_the_previous_builds_sections() {
-    // The comment is reused across runs, but a new run must start clean or the
-    // previous build's sections pile up forever.
+    // Runs share one comment. A new run must remove the sections of the previous
+    // build, or they accumulate forever.
     let stale = assemble_body(
         "<!-- heph-gha:test -->",
         "",
@@ -670,9 +664,9 @@ fn a_failed_re_read_still_writes_the_final_report() {
 
 #[test]
 fn a_422_leaves_the_client_usable() {
-    // Over GitHub's size cap the API answers 422. The old code logged a warning
-    // nobody reads and the comment froze for the rest of the job. At minimum the
-    // client must not wedge: the next sync still attempts a write.
+    // GitHub answers 422 to a body over its size limit. The next sync must still
+    // try a write. Without this, the comment stays as it is for the rest of the
+    // job.
     let gh = FakeGitHub::start(vec![
         ("200 OK", "[]".to_string()),
         ("422 Unprocessable Entity", "{}".to_string()),
@@ -742,9 +736,9 @@ fn the_close_deadline_bounds_a_hanging_api() {
 
 #[test]
 fn the_close_deadline_bounds_the_re_read_and_the_write_together() {
-    // A loaded client — the comment was adopted and written — whose API then
-    // hangs on every request. The close-time sync re-reads, then writes: each
-    // used to get the full per-request timeout, so the close took twice it.
+    // The client adopted the comment and wrote it, then the API hangs on every
+    // request. The sync at close re-reads, then writes. If each request had the
+    // full per-request timeout, the close would take twice that timeout.
     let both = both_blocks("1-1", "pr ci", "2-1", "queue results");
     let gh = FakeGitHub::serve(vec![
         listed(99, &both).into(),
@@ -779,9 +773,9 @@ fn the_close_deadline_bounds_the_re_read_and_the_write_together() {
 #[test]
 fn a_close_waiting_on_a_hung_live_tick_still_writes_the_closed_render() {
     // The live thread holds the comment lock through a re-read that hangs for
-    // its whole per-request timeout. The close waits for the lock; its budget
-    // used to start before that wait, so it found no time left, skipped the
-    // write, and the comment kept the "running" render for good.
+    // its whole per-request timeout. The close waits for the lock, and its budget
+    // must start after that wait. Otherwise it has no time left, skips the write,
+    // and the comment keeps the "running" render forever.
     let both = both_blocks("1-1", "pr ci", "2-1", "queue results");
     let gh = FakeGitHub::serve(vec![
         listed(99, &both).into(),
@@ -818,10 +812,9 @@ fn eventually(cond: impl Fn() -> bool) {
 
 #[test]
 fn a_section_key_containing_the_delimiter_does_not_grow_the_body() {
-    // The regression that made the body grow until GitHub rejected it: a raw key
-    // containing " -->" closed the marker early, so `upsert_section` never
-    // matched it again and every tick appended a new section. `section_id`
-    // hashes the key, so this must now update in place.
+    // A raw key that contains " -->" closes the marker early. `upsert_section`
+    // then never matches the section again, and every tick appends a new one
+    // until GitHub rejects the body. `section_id` hashes the key to prevent this.
     let key = section_id("run //a:b --> oops");
     let gh = FakeGitHub::start(create_flow());
     let c = CommentClient::new(config(&gh.url, &key, "1-1"));
@@ -904,8 +897,8 @@ fn hook_commenting_to(c: CommentClient) -> GhaHook {
 #[test]
 fn a_command_that_runs_no_build_posts_no_comment() {
     // The hook loads for every command. `heph tool cache measure-latency` runs
-    // no build: no event, and from a cdylib not even an `on_close`. The comment
-    // used to be posted at load, so it said "⏳ heph tool" forever.
+    // no build: no event, and from a cdylib not even an `on_close`. A comment
+    // posted at load would say "⏳ heph tool" forever.
     let gh = FakeGitHub::start(create_flow());
     let hook = hook_commenting_to(CommentClient::new(config(&gh.url, "sec", "1-1")));
     std::thread::sleep(Duration::from_millis(200));
@@ -915,8 +908,8 @@ fn a_command_that_runs_no_build_posts_no_comment() {
 
 #[test]
 fn a_failed_build_s_last_comment_is_final() {
-    // The comment's last write is the live view of the closed tally. With a
-    // failure it used to keep saying "still running" after heph had exited.
+    // The comment's last write is the live view of the closed tally. It must not
+    // say "still running" after a failed build, because heph has exited.
     let gh = FakeGitHub::start(create_flow());
     let hook = hook_commenting_to(CommentClient::new(config(&gh.url, "sec", "1-1")));
     let ev = |at, kind| BuildEvent {
@@ -942,9 +935,9 @@ fn a_failed_build_s_last_comment_is_final() {
             log_tail: None,
         },
     ));
-    // Both live writes — the live thread's first tick and the failure's flush,
-    // in either order: list + create + edit, then re-read + edit — land
-    // before the close, so the close is a write to a loaded comment.
+    // Two live writes land before the close: the live thread's first tick and the
+    // failure's flush, in either order. The first is list, create and edit. The
+    // second is re-read and edit. So the close writes to a loaded comment.
     eventually(|| gh.hits() >= 5);
     assert_eq!(gh.hits(), 5, "{:#?}", gh.requests());
     hook.on_close();

@@ -1,12 +1,12 @@
 //! The auth plugin's builtin presenters: template and netrc, the generic
 //! formats.
 //!
-//! Each is pure (D25): `present` returns what to write and the host writes it,
-//! after checking every name against the presenter's `declaration` (D20).
+//! Each is pure: `present` returns what to write. The host checks every name
+//! against the presenter's `declaration` and then writes it.
 //!
-//! The helper wire formats are their plugins' (D7): each plugin registers the
-//! presenters for the tools it knows. A helper presentation names
-//! the component; the template renderer they share is the SDK's
+//! The wire formats of helpers are not here. Each plugin registers the
+//! presenters for the tools it knows, and a helper presentation names the
+//! component. The template renderer they share is in the SDK
 //! (`hplugin::credential::kit`).
 
 use super::present::{NETRC_ENV, NETRC_FILE};
@@ -45,7 +45,8 @@ pub fn presenter(local: &str) -> Option<Arc<dyn CredentialPresenter>> {
     presenters().into_iter().find(|p| p.name() == local)
 }
 
-/// The script the host writes for a declared helper shim: exec the callback.
+/// The script the host writes for a declared helper shim. It execs the
+/// callback.
 pub fn shim_script(call: &HelperCall) -> String {
     format!(
         "#!/bin/sh\nexec {} \"$@\"\n",
@@ -57,8 +58,9 @@ pub fn shim_script(call: &HelperCall) -> String {
 // auth.template
 // ---------------------------------------------------------------------------
 
-/// `env` and `files` templates over material: names come from the
-/// declaration, so the host checks them at render rather than at registration.
+/// `env` and `files` templates over material. The names come from the
+/// credential's declaration, so the host checks them at render and not at
+/// registration.
 #[derive(Debug)]
 pub struct Template;
 
@@ -78,8 +80,8 @@ impl CredentialPresenter for Template {
     fn declaration(&self) -> PresenterDecl {
         PresenterDecl {
             templated: true,
-            // The generic kinds: what a template, a netrc or a git helper
-            // reads. A vendor's kind is its plugin's.
+            // The generic kinds, which a template, a netrc or a git helper
+            // reads. A vendor's plugin declares the vendor's kinds.
             kinds: vec![
                 MaterialKindDecl::new("bearer", &["token"], &[]),
                 MaterialKindDecl::new("id_token", &["id_token"], &[]),
@@ -112,15 +114,14 @@ impl CredentialPresenter for Template {
         let mut paths = req.files.clone();
         let mut out = Rendered::default();
 
-        // A file's *content* may name another presented file — e.g.
-        // a workload-identity document points at `${file:token}` — so one pass in
-        // map order is not enough. Retry until a round makes no progress, then
-        // report the error from the file that is still stuck.
+        // A file's *content* may name another presented file: a
+        // workload-identity document points at `${file:token}`. So one pass in
+        // map order is not enough. Retry until a round resolves no file, then
+        // report the error of a file that is left.
         //
-        // Progress-bounded rather than depth-bounded: it terminates because every
-        // round either resolves at least one file or stops, and it does not
-        // silently cap how deep a legitimate chain may be. Refusing to iterate
-        // further than that is what keeps this from becoming a template language.
+        // This terminates, because every round resolves at least one file or is
+        // the last. A limit on the number of rounds would refuse a valid long
+        // chain.
         let mut pending: Vec<(&String, &String)> = cfg.files.iter().collect();
         let mut stuck: Option<(String, anyhow::Error)> = None;
         while !pending.is_empty() {
@@ -134,9 +135,9 @@ impl CredentialPresenter for Template {
                         out.files.insert(name.clone(), body.into_bytes());
                     }
                     Err(e) => {
-                        // Keep the first round's real error — "no material field
-                        // `tokn`" is the message the author needs, not a generic
-                        // "does not resolve".
+                        // Keep the round's first error. The author needs its
+                        // message, such as "no material field `tokn`", and not
+                        // a generic "does not resolve".
                         if stuck.is_none() {
                             stuck = Some((name.clone(), e));
                         }
@@ -184,9 +185,9 @@ impl CredentialPresenter for Template {
 // auth.netrc
 // ---------------------------------------------------------------------------
 
-/// netrc entries: this credential's own file, for a driver that needs to know
-/// which credential covers a host, and its part of the consumer's merged
-/// netrc, which `NETRC` names.
+/// netrc entries, written twice. One copy is this credential's own file, for a
+/// driver that needs to know which credential covers a host. The other is its
+/// part of the consumer's merged netrc, which `NETRC` names.
 #[derive(Debug)]
 pub struct Netrc;
 
@@ -226,7 +227,7 @@ impl CredentialPresenter for Netrc {
             config_keys: strings(NETRC_KEYS),
             merged_files: strings(&[NETRC_MERGED_NAME]),
             owned_names: strings(&[NETRC_FILE]),
-            // A hand-written `NETRC` would shadow the merged file.
+            // A hand-written `NETRC` would hide the merged file.
             env_claim: Some(EnvClaim {
                 names: strings(&[NETRC_ENV]),
                 claim: None,
@@ -240,8 +241,9 @@ impl CredentialPresenter for Netrc {
         }
     }
 
-    /// Each machine, lowercased (a host name is case-insensitive): two
-    /// credentials of one consumer may not present one.
+    /// Claims each machine, in lower case because a host name is
+    /// case-insensitive. Two credentials of one consumer may not present the
+    /// same machine.
     async fn check(&self, req: &CheckRequest) -> anyhow::Result<Vec<Claim>> {
         let cfg: NetrcConfig = config("auth.netrc", &req.config)?;
         Ok(cfg
@@ -275,8 +277,8 @@ impl CredentialPresenter for Netrc {
         let token = |what: &str, tmpl: &str| -> anyhow::Result<String> {
             let value = render(tmpl, &ctx, &req.files)
                 .with_context(|| format!("credential {}: the netrc `{what}`", req.credential))?;
-            // `${netrc:<field>}` checked each field; the whole token is
-            // checked too, for the literal text around them.
+            // `${netrc:<field>}` checked each field. The whole token is checked
+            // too, because of the literal text around the fields.
             if let Some(problem) = NetrcTokenProblem::of(&value) {
                 anyhow::bail!(
                     "credential {}: the netrc `{what}` {problem}, so it cannot be one netrc token",
@@ -292,8 +294,8 @@ impl CredentialPresenter for Netrc {
         for m in &cfg.machines {
             own.push_str(&format!("machine {m} login {login} password {password}\n"));
             sections.push(ConfigSection {
-                // Lowercased: what two credentials are compared by, since a
-                // host name is case-insensitive.
+                // In lower case, to compare two credentials: a host name is
+                // case-insensitive.
                 claims: vec![m.to_ascii_lowercase()],
                 entries: vec![
                     ("machine".to_string(), m.clone()),
@@ -310,11 +312,12 @@ impl CredentialPresenter for Netrc {
         })
     }
 
-    /// One netrc per consumer, because `NETRC` names one file: every netrc
-    /// credential's entries, in machine order, and `NETRC` pointing at it.
+    /// One netrc per consumer, because `NETRC` names one file. It holds the
+    /// entries of every netrc credential, in machine order.
     ///
-    /// A machine two credentials present is refused, naming both: curl takes
-    /// the first entry, so one identity would silently lose.
+    /// A machine that two credentials present is refused, and the error names
+    /// both. curl takes the first entry, so the other identity would silently
+    /// not be used.
     async fn merge(&self, req: &MergeRequest) -> anyhow::Result<Merged> {
         let mut by_machine: BTreeMap<&str, (&str, String)> = BTreeMap::new();
         for part in &req.parts {
@@ -343,8 +346,8 @@ impl CredentialPresenter for Netrc {
         if by_machine.is_empty() {
             return Ok(Merged::default());
         }
-        // In machine order: the file is a function of the declarations, whatever
-        // order the credentials came in.
+        // In machine order, so the file does not depend on the order of the
+        // credentials.
         let doc: String = by_machine.values().map(|(_, line)| line.as_str()).collect();
         Ok(Merged {
             files: BTreeMap::from([(NETRC_MERGED_NAME.to_string(), doc.into_bytes())]),

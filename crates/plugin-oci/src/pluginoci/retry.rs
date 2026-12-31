@@ -3,17 +3,17 @@
 //!
 //! Two answers mean "the same request will work later": a rate limit (HTTP 429,
 //! or an error envelope coded `TOOMANYREQUESTS`) and a proxy or gateway that
-//! could not reach the registry (502, 503, 504). A 500 is not one of them: it
-//! is the registry failing on this request, and asking again is a guess.
+//! could not reach the registry (502, 503, 504). A 500 is not one of them: the
+//! registry failed on this request, and nothing says that a retry would work.
 //!
 //! Every request sent through here is idempotent: reading a manifest or a
-//! blob's presence, uploading a blob (filed under its digest), and writing the
+//! blob's presence, uploading a blob (stored under its digest), and writing the
 //! same manifest bytes under the same tag. A retried blob upload starts over
-//! with a new upload session; one the registry abandoned is its to collect.
+//! with a new upload session. The registry cleans up the abandoned one.
 //!
-//! `Retry-After` is not honored: [`oci_client`] drops the response's headers
-//! when it types the error, and ECR, the registry whose limits prompted this,
-//! does not send one.
+//! `Retry-After` is not honored. [`oci_client`] drops the response's headers
+//! when it types the error, and ECR, whose limits are the main reason for these
+//! retries, does not send one.
 
 use hcore::hasync::Cancellable;
 use hcore::hasync::retry::{self, Retry};
@@ -21,9 +21,9 @@ use oci_client::errors::{OciDistributionError, OciErrorCode};
 use std::future::Future;
 use std::time::Duration;
 
-/// Six attempts with waits of about 0.5, 1, 2, 4 and 8 seconds: some 15s
+/// Six attempts with waits of about 0.5, 1, 2, 4 and 8 seconds: about 15s
 /// before giving up. ECR allows about 10 manifest writes (`PutImage`) a second
-/// per account and region, so a burst of pushes and tags spreads out over that.
+/// per account and region, so a burst of pushes and tags spreads over that time.
 pub(crate) const REGISTRY: Retry = Retry {
     attempts: 6,
     first: Duration::from_millis(500),
@@ -59,8 +59,8 @@ impl std::fmt::Display for Transient {
 /// The error [`with_retry`] returns when every attempt was turned away.
 pub(crate) type GaveUp = retry::GaveUp<Transient, OciDistributionError>;
 
-/// Whether `e` is an answer the same request may not get later, read off the
-/// status and envelope codes the client typed, never off its text.
+/// Whether `e` is an answer the same request may not get later. It reads the
+/// status and the envelope codes the client typed, never the error's text.
 pub(crate) fn transient(e: &OciDistributionError) -> Option<Transient> {
     let status = |code: u16| match code {
         429 => Some(Transient::RateLimited),

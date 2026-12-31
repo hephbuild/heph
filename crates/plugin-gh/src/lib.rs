@@ -29,41 +29,42 @@
 //! Folds the engine's build-event stream into a status [`Tally`] and surfaces
 //! it two ways.
 //!
-//! The design, and the reasoning behind it, is `docs/GHA_REPORTING.md`. The two
-//! things to know before editing:
+//! `docs/GHA_REPORTING.md` explains the design. The two things to know before
+//! editing:
 //!
-//! - **The live comment and the final summary are different products**, with
-//!   separate renderers ([`render::render_live`] / [`render::render_final`]). One
-//!   renderer serving both is what made the summary ship a "slow targets" table
-//!   that was structurally near-empty — it reported *currently-running* targets
-//!   at the moment everything had finished.
+//! - **The live comment and the final summary have different content**, so they
+//!   have separate renderers ([`render::render_live`] / [`render::render_final`]).
+//!   One renderer for both would put the *currently running* targets in the final
+//!   summary, where almost nothing runs any more.
 //! - **A CI run has ~20k targets.** Nothing retained may be proportional to the
 //!   graph, and nothing rendered may be a per-target list. See [`tally`].
 //!
-//! Surfaces:
+//! Where the status goes:
 //!
 //! - **Live**, while the job runs: a **sticky PR comment** whose body is PATCHed on
-//!   a timer. `$GITHUB_STEP_SUMMARY` is rendered by GitHub *only* when the step
-//!   ends, so it can't show live progress; a comment can, works with the default
-//!   `GITHUB_TOKEN`, and (unlike a check run) never nests under another workflow's
-//!   check suite. One comment per job, reused across runs (found by a hidden marker)
-//!   so it's never spammed; within it each heph command (each step) keeps its own
-//!   section, so a job's earlier steps' results are preserved, not overwritten.
-//!   The comment has one block for the PR's own CI and one for its merge-queue
-//!   run (`merge_group`, whose PR is read from the `gh-readonly-queue` ref), in
-//!   that order, each under a heading naming what it tested and the run that
-//!   wrote it. Each block records that run, so a *new* run's first step resets
-//!   only its own block instead of stacking its sections on the previous
-//!   build's — a merge-queue re-run keeps the PR's CI block, and a PR re-run
-//!   keeps the merge-queue block. The two can run at once, so every write
-//!   re-reads the comment first (a conditional `GET`, free when nothing
-//!   changed) and carries the other block as it is then; only a write by the
-//!   other run landing within that one round trip can be overwritten.
+//!   a timer. GitHub renders `$GITHUB_STEP_SUMMARY` *only* when the step ends, so
+//!   it cannot show live progress. A comment can, and it works with the default
+//!   `GITHUB_TOKEN`. Unlike a check run, it never nests under another workflow's
+//!   check suite.
+//!
+//!   There is one comment per job, found by a hidden marker and reused across
+//!   runs. Each heph command (each step) has its own section in it, so a step does
+//!   not overwrite the results of earlier steps.
+//!
+//!   The comment has one block for the PR's own CI, then one for its merge-queue
+//!   run (`merge_group`, whose PR is read from the `gh-readonly-queue` ref). The
+//!   heading of a block names what it tested and the run that wrote it. Each block
+//!   records that run, so the first step of a *new* run resets its own block and
+//!   keeps the other one.
+//!
+//!   The two runs can overlap, so every write re-reads the comment first and
+//!   carries the other block as it is then. The re-read is a conditional `GET`,
+//!   free when nothing changed. A write by the other run between that re-read and
+//!   our write is still overwritten.
 //! - **At the end**: the final report is appended once to `$GITHUB_STEP_SUMMARY`.
 //!
-//! The aggregation is intentionally self-contained rather than reusing the TUI's
-//! `BuildState`: that aggregator is coupled to ratatui and lives in the
-//! (terminal) `tui` crate.
+//! The hook does not reuse the TUI's `BuildState`, because that type depends on
+//! ratatui and lives in the `tui` crate.
 
 pub mod app_token;
 pub mod asset_url;
@@ -125,18 +126,16 @@ impl GhOptions {
 /// Scopes the sticky comment to one per job **leg**.
 ///
 /// `GITHUB_JOB` alone is not enough: it is the job id *from the workflow file*,
-/// so every leg of a matrix reports the same value. With that as the sole key,
-/// all legs race `fetch_existing`, all find nothing, and all POST — producing
-/// duplicate comments — after which each caches the section list once and never
-/// re-reads, so the legs permanently erase each other's sections. This repo's own
-/// `test` job has three legs.
+/// so every leg of a matrix reports the same value. With that as the only key,
+/// all legs call `fetch_existing` at once, find nothing, and create duplicate
+/// comments. Each process also reads the sections of its own block only once, so
+/// legs that share a comment erase each other's sections.
 ///
-/// `leg` disambiguates them. It is the runner's OS/arch (`RUNNER_OS`,
-/// `RUNNER_ARCH`) rather than the matrix context, because the matrix is not
-/// exposed to a process as an env var while the runner identity always is, and
-/// the overwhelmingly common matrix axis *is* the platform. A matrix that varies
-/// something else (a Go version, a feature flag) still collides — hence the
-/// `commentKey` option, which overrides this wholesale.
+/// `leg` separates them. It is the runner's OS/arch (`RUNNER_OS`, `RUNNER_ARCH`).
+/// Actions does not give the matrix to a process as an env var, but it always
+/// gives the runner's identity, and most matrices vary the platform. The legs of a
+/// matrix that varies something else (a Go version, a feature flag) still share a
+/// key. For those, the `commentKey` option replaces the whole key.
 fn comment_key(command: &str, job: Option<String>, leg: Option<String>) -> String {
     let base = match job.filter(|s| !s.is_empty()) {
         Some(job) => job,
@@ -163,13 +162,13 @@ fn runner_leg() -> Option<String> {
 /// A stable, delimiter-safe identifier for a section key.
 ///
 /// The key goes into an HTML comment (`<!-- heph-gha-step:KEY -->`), so it must
-/// not contain the delimiter or a newline. It used to be the raw command: a
-/// command containing `" -->"` terminated the opening marker early, so
-/// `upsert_section` never matched that section again and every step **appended a
-/// new one** — growing the body until it hit GitHub's cap and 422'd.
+/// not contain the delimiter or a newline. A raw command that contains `" -->"`
+/// ends the opening marker early. `upsert_section` then never matches that
+/// section again and every sync **appends a new one**, until the body reaches
+/// GitHub's cap and GitHub answers 422.
 ///
-/// Hashing rather than escaping, because the key is a hidden marker nobody reads;
-/// it only has to be stable and unambiguous.
+/// The key is hashed, not escaped: nobody reads the hidden marker, so it only
+/// has to be stable and unambiguous.
 fn section_id(key: &str) -> String {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -184,19 +183,19 @@ const MAX_COMMAND_LABEL: usize = 120;
 /// section key.
 ///
 /// **Never the raw argv.** The comment is public on the PR, and joining
-/// `std::env::args()` publishes every flag — including any `--define`/`--env`
-/// carrying a secret.
+/// `std::env::args()` publishes every flag, including a `--define` or `--env`
+/// that carries a secret.
 ///
 /// This is an **allowlist, not a blocklist**. Kept:
 ///
 /// - target selectors (`//…`, `:…`, `…/...`, `...`), wherever they appear;
 /// - the `-e`/`--expr` query expression, which is a selector too;
-/// - a bare word (the subcommand path, `run`'s label) — but only when the
+/// - a bare word (the subcommand path, `run`'s label), but only when the
 ///   argument before it is not a flag written without `=value`. The plugin
 ///   cannot tell a boolean flag from one taking a value, so a word after
-///   `--flag` may be that flag's value and is dropped. That errs towards
-///   dropping a label (`heph run --force build //...` shows `run //...`), never
-///   towards publishing a `--token hunter2`.
+///   `--flag` may be that flag's value and is dropped. This can drop a label
+///   (`heph run --force build //...` shows `run //...`), but it never publishes
+///   the value in `--token hunter2`.
 ///
 /// Everything after `--` is an entrypoint's own arguments and is never shown.
 fn command_parts() -> Vec<LabelPart> {
@@ -253,9 +252,9 @@ fn clean_code(text: &str) -> String {
     clean.trim().to_string()
 }
 
-/// The command as plain text, capped: what the comment and its sections are
-/// keyed on. Unchanged by the heading's markup, so a heph that renders the
-/// heading differently still finds the sections an older one wrote.
+/// The command as plain text, capped. The comment and its sections are keyed on
+/// it. It has none of the heading's markup, so a heph that renders the heading
+/// differently still finds the sections an older one wrote.
 fn plain_label(parts: &[LabelPart]) -> String {
     let joined = parts
         .iter()
@@ -378,7 +377,7 @@ fn gh_headers(token: &str) -> reqwest::header::HeaderMap {
     use reqwest::header::{ACCEPT, AUTHORIZATION, HeaderMap, HeaderName, HeaderValue, USER_AGENT};
     let mut h = HeaderMap::new();
     if let Ok(mut v) = HeaderValue::from_str(&format!("Bearer {token}")) {
-        // Left out of the HTTP stack's own logs.
+        // Keeps the token out of the HTTP stack's own logs.
         v.set_sensitive(true);
         h.insert(AUTHORIZATION, v);
     }
@@ -403,7 +402,7 @@ fn gh_headers(token: &str) -> reqwest::header::HeaderMap {
 enum RunKind {
     /// A run for the PR itself (`pull_request`, `pull_request_target`, …).
     PullRequest,
-    /// A merge-queue run (`merge_group`) for the group this PR heads.
+    /// A merge-queue run (`merge_group`) for the group created for the PR.
     MergeQueue,
 }
 
@@ -431,10 +430,9 @@ impl RunKind {
 /// What a block's run tested, shown in its heading: the merge-queue group's base
 /// branch and commit, or the PR's head commit. Either part may be empty.
 ///
-/// Carried in the block's hidden [`tested_marker`], never read back from the
-/// visible heading, because every write regenerates the heading from what the
-/// block carries — including the other kind's block, which this process did
-/// not write.
+/// The block carries it in its hidden [`tested_marker`]. Every write regenerates
+/// each heading from that marker, also for the other kind's block, which this
+/// process did not write. The visible heading is never read back.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct Tested {
     /// The branch the group merges into; empty for a PR run.
@@ -507,15 +505,18 @@ fn pr_target() -> Option<PrTarget> {
 /// [`pr_target`] over a raw event payload, `GITHUB_REF`, `GITHUB_EVENT_NAME`
 /// and `GITHUB_SHA`. Pure (testable).
 ///
-/// A merge-queue run is one whose event is `merge_group` (the payload has a
-/// `merge_group`, or the event name says so). Only then is its queue ref
-/// trusted — the payload's `merge_group.head_ref`, else `GITHUB_REF` — to name
-/// the PR the group was created for: a `push` to a `gh-readonly-queue/*` branch
-/// is neither a merge-queue run nor a PR run. What it tested is the payload's
-/// `merge_group.head_sha` (else `GITHUB_SHA`, the same commit on a
-/// `merge_group` event) on `merge_group.base_ref` (else the queue ref's base).
-/// Otherwise the payload's `pull_request.number`, falling back to a
-/// `refs/pull/<N>/merge` ref.
+/// A merge-queue run is one whose event is `merge_group`: the payload has a
+/// `merge_group`, or the event name says so. For such a run:
+///
+/// - The PR comes from the queue ref: the payload's `merge_group.head_ref`, else
+///   `GITHUB_REF`. The ref is trusted only on this event, because a `push` to a
+///   `gh-readonly-queue/*` branch is neither a merge-queue run nor a PR run.
+/// - The tested commit is the payload's `merge_group.head_sha`, else
+///   `GITHUB_SHA`, which is the same commit on this event.
+/// - The base is `merge_group.base_ref`, else the base in the queue ref.
+///
+/// For any other run, the PR is the payload's `pull_request.number`, else the
+/// one in a `refs/pull/<N>/merge` ref.
 fn pr_target_from(
     payload: Option<&[u8]>,
     git_ref: &str,
@@ -597,9 +598,9 @@ fn pr_number_from_ref(git_ref: &str) -> Option<u64> {
     parse_pr_number(git_ref.strip_prefix("refs/pull/")?.split('/').next()?)
 }
 
-/// Hidden delimiters wrapping one heph command's section inside the shared
-/// per-job comment, so each step (a separate heph process) owns its own block and
-/// updates only that — earlier steps' sections are preserved.
+/// Hidden delimiters around one heph command's section of the per-job comment.
+/// Each step is a separate heph process. It updates only its own section and
+/// keeps those of earlier steps.
 fn section_open(key: &str) -> String {
     format!("<!-- heph-gha-step:{key} -->")
 }
@@ -607,10 +608,10 @@ fn section_close(key: &str) -> String {
     format!("<!-- /heph-gha-step:{key} -->")
 }
 
-/// Hidden marker recording which workflow *run* last wrote the comment. The
-/// comment is reused across runs (found by the container marker), but each new
-/// run must start from a clean slate — otherwise the previous build's sections
-/// pile up. Comparing this marker on adopt tells a new run to reset.
+/// Hidden marker recording which workflow *run* last wrote a block. The comment
+/// is reused across runs (found by the container marker), so a new run must drop
+/// the sections of the previous one, or they pile up. A process compares this
+/// marker with its own run when it adopts the comment.
 fn run_marker(run_id: &str) -> String {
     format!("<!-- heph-gha-run:{run_id} -->")
 }
@@ -702,10 +703,10 @@ impl Groups {
     }
 }
 
-/// A run id read back from a body: `<run>-<attempt>`, both ASCII digits, else
-/// empty — an unknown run, which a run of the same kind resets. The id is
-/// echoed into the public heading, and the body is editable by anyone with
-/// write access to the PR.
+/// A run id read back from a body: `<run>-<attempt>`, both ASCII digits. Anything
+/// else gives an empty id, an unknown run, whose block a run of the same kind
+/// resets. The check is needed because the id is shown in the public heading, and
+/// anyone with write access to the PR can edit the body.
 fn clean_run_id(run: &str) -> String {
     let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
     match run.split_once('-') {
@@ -751,11 +752,11 @@ impl<'a> Marker<'a> {
 /// body yields what parsed before the damage, never a panic.
 ///
 /// Group and run markers are recognised **only at the top level**. A section is
-/// skipped as a unit, from its open tag to its own close tag (which carries the
-/// section's hashed key, so it is unambiguous), because its content embeds raw
-/// log tails: a target printing `<!-- /heph-gha-group:pr -->` must not move a
-/// block's boundary. A section with no close tag ends its block, and reading
-/// resumes at the next open of the other kind's block, if any.
+/// skipped as a unit, from its open tag to its own close tag, which carries the
+/// section's hashed key. Its content embeds raw log tails, and a target printing
+/// `<!-- /heph-gha-group:pr -->` must not move a block's boundary. A section with
+/// no close tag ends its block, and reading resumes at the next open of the other
+/// kind's block, if any.
 ///
 /// The limit: a section whose content holds its **own** close tag ends there,
 /// and the rest of its content is read as top level. The tag carries a hash of
@@ -766,9 +767,9 @@ impl<'a> Marker<'a> {
 /// end of the body. When a kind's block appears twice, the **first** wins. A
 /// run marker that is not `<run>-<attempt>` reads as no run.
 ///
-/// A body with no group delimiters predates them: it is one run's sections under
-/// a single run marker, and only PR runs ever wrote one (a merge-queue run found
-/// no PR number), so it is read as the PR block.
+/// A body with no group delimiters comes from an older heph: one run's sections
+/// under a single run marker. Those versions found no PR number in a merge-queue
+/// run, so only PR runs wrote such a body, and it is read as the PR block.
 fn parse_groups(body: &str) -> Groups {
     const OPEN: &str = "<!-- ";
     const CLOSE: &str = " -->";
@@ -885,10 +886,10 @@ fn group_heading(kind: RunKind, g: &Group, repo_url: &str) -> String {
 }
 
 /// Serialize the comment body: the container marker (used to find the comment),
-/// then each kind's block in [`RunKind::ALL`] order — its delimiters, its run
-/// marker (used to detect a new run of that kind on adopt), its tested marker
-/// (when it has one), its heading, and each section wrapped in its hidden
-/// delimiters.
+/// then each kind's block in [`RunKind::ALL`] order. Inside its delimiters, a
+/// block has its run marker (used to detect a new run of that kind on adopt), its
+/// tested marker (when it has one), its heading, and each section wrapped in its
+/// hidden delimiters.
 fn assemble_body(container_marker: &str, repo_url: &str, groups: &Groups) -> String {
     let mut s = String::from(container_marker);
     s.push('\n');
@@ -917,8 +918,8 @@ fn assemble_body(container_marker: &str, repo_url: &str, groups: &Groups) -> Str
     s.trim_end().to_string()
 }
 
-/// The found-or-created comment state, kept across the process's timer ticks so the
-/// other steps' sections (loaded once) are preserved on every update.
+/// The state of the comment, kept between the process's timer ticks. The other
+/// steps' sections are loaded once, and every update writes them back.
 #[derive(Default)]
 struct CommentState {
     /// Whether the existing comment (if any) has been fetched & adopted.
@@ -927,19 +928,21 @@ struct CommentState {
     id: Option<u64>,
     /// Every block currently in the comment, including this process's.
     groups: Groups,
-    /// The `ETag` of our last response for the comment — the write's, or the
-    /// last re-read that returned a body. A re-read sends it as
+    /// The `ETag` of our last response for the comment: from the last write, or
+    /// from the last re-read that returned a body. A re-read sends it as
     /// `If-None-Match`, so an unchanged comment costs a `304`, which GitHub
-    /// does not count against the primary rate limit. `None` → a plain `GET`.
+    /// does not count against the primary rate limit. With `None`, the re-read
+    /// is a plain `GET`.
     etag: Option<String>,
 }
 
 /// Live updates to a **sticky PR comment**. Unlike a check run, an issue comment is
-/// never grouped under a workflow's check suite, so it works with the default
-/// `GITHUB_TOKEN` (needs `pull-requests: write`). One comment per job (found-or-
-/// created via the hidden `container_marker`, so it's never spammed); within it,
-/// each heph command owns a `section_key` block, so a job's many steps each keep
-/// their own results instead of overwriting one another.
+/// never grouped under a workflow's check suite. It works with the default
+/// `GITHUB_TOKEN`, which needs `pull-requests: write`.
+///
+/// There is one comment per job, found by the hidden `container_marker` or
+/// created. Each heph command owns the section named `section_key` in it, so the
+/// steps of a job do not overwrite each other's results.
 struct CommentClient {
     http: std::sync::OnceLock<reqwest::blocking::Client>,
     cfg: CommentConfig,
@@ -950,14 +953,10 @@ struct CommentClient {
 
 /// Everything a [`CommentClient`] needs, with no ambient environment.
 ///
-/// Split out from [`CommentClient::from_env`] so the client is constructible in a
-/// test. It previously read `std::env` directly, which meant nothing could build
-/// one without mutating global process state — so the entire HTTP layer, where
-/// this feature actually lives, had zero tests. Worse, the branch that ships
-/// (comment enabled) was the one never exercised: the suite only stayed quiet
-/// because `GITHUB_TOKEN` happens to be absent from the test job's env, an
-/// undeclared ambient invariant that would have posted comments onto the PR
-/// under test the day someone added it.
+/// It is separate from [`CommentClient::from_env`] so that a test can build a
+/// client, and exercise its HTTP layer, without changing the environment of the
+/// process. A test that builds the client from the environment would post
+/// comments on the PR under test as soon as the test job has a `GITHUB_TOKEN`.
 #[derive(Debug, Clone)]
 struct CommentConfig {
     api_url: String,
@@ -973,7 +972,7 @@ struct CommentConfig {
     /// `<server>/<owner>/<repo>`, to link each block's run from its heading;
     /// empty for no link.
     repo_url: String,
-    /// Scopes the comment — one per job leg.
+    /// Scopes the comment: one per job leg.
     job_key: String,
     /// Identifies the current workflow run (run id + attempt). When an adopted
     /// comment's block for [`Self::kind`] carries a different run, its sections
@@ -982,24 +981,24 @@ struct CommentConfig {
     run_id: String,
     /// This process's section key within that comment.
     section_key: String,
-    /// Per-request timeout. Explicit rather than reqwest's 30s default, because
-    /// `on_close` runs inside the host's drain barrier before process exit. A
-    /// sync with a deadline lowers it to what is left of the deadline.
+    /// Per-request timeout. Shorter than reqwest's 30s default, because the host
+    /// waits for `on_close` before the process exits. A sync with a deadline
+    /// lowers it to what is left of the deadline.
     timeout: Duration,
 }
 
 /// Budget for the close-time sync, counted from when it holds the comment
-/// lock; the write gets at least [`WRITE_FLOOR`] on top.
+/// lock. Each write gets at least [`WRITE_FLOOR`], even past the budget.
 ///
 /// `fetch_existing` can walk several pages, and the host awaits `Hook::drain`
-/// before exiting — so without a ceiling a slow or hanging GitHub API adds
-/// minutes to `heph`'s exit. The comment is best-effort; the step summary is the
-/// durable artifact, and it is written whether or not this succeeds.
+/// before exiting. Without a limit, a slow or hanging GitHub API adds minutes to
+/// heph's exit. The comment is best-effort. The step summary is the durable
+/// report, and it is written whether or not this sync succeeds.
 const CLOSE_SYNC_BUDGET: Duration = Duration::from_secs(10);
 
-/// The least a write is given, however much of the sync's budget the reads
-/// used: the write carries the closed render, and skipping it leaves the
-/// comment showing a finished build as running.
+/// The least time a write gets, however much of the sync's budget the reads
+/// used. The write carries the final status, and skipping it leaves the comment
+/// showing a finished build as running.
 const WRITE_FLOOR: Duration = Duration::from_secs(2);
 
 /// Per-request timeout for live updates.
@@ -1035,8 +1034,8 @@ impl CommentClient {
             .ok()
             .and_then(nonempty)
             .unwrap_or_else(|| "https://api.github.com".to_string());
-        // Run id + attempt: a re-run of the same workflow gets a fresh attempt and
-        // must reset too, so both are folded in.
+        // Run id + attempt: a re-run of the same workflow keeps the run id and gets
+        // a new attempt, and it must reset the block too.
         let run = std::env::var("GITHUB_RUN_ID").unwrap_or_default();
         let attempt = std::env::var("GITHUB_RUN_ATTEMPT").unwrap_or_default();
         let run_id = if run.is_empty() && attempt.is_empty() {
@@ -1096,7 +1095,7 @@ impl CommentClient {
         const MAX_PAGES: u32 = 10;
         for page in 1..=MAX_PAGES {
             // The host awaits `Hook::drain` before process exit, so an unbounded
-            // page walk here adds its latency straight onto `heph`'s exit.
+            // page walk here would delay heph's exit.
             let Some(timeout) = self.request_timeout(deadline) else {
                 tracing::warn!("listing PR comments hit the deadline; giving up");
                 return None;
@@ -1145,14 +1144,14 @@ impl CommentClient {
     /// A conditional `GET` of the comment by id, with `If-None-Match` set to
     /// the `ETag` of our last response for it:
     ///
-    /// - `304`: nobody wrote since — the blocks in memory are current;
+    /// - `304`: nobody wrote since, so the blocks in memory are current;
     /// - `200`: take every *other* kind's block from the body (never our own,
-    ///   which only this process writes) and keep its `ETag`;
+    ///   which only this process writes) and keep the response's `ETag`;
     /// - anything else (an error, a timeout, a deleted comment): keep what we
     ///   have and warn; the write still goes ahead.
     ///
     /// The re-read gets at most half of what is left of `deadline`, so a
-    /// hanging `GET` leaves the write its turn.
+    /// hanging `GET` leaves time for the write.
     fn refresh_others(&self, st: &mut CommentState, cid: u64, deadline: Option<Instant>) {
         let Some(timeout) = self.request_timeout(deadline) else {
             tracing::warn!("no time left to re-read the status comment; writing what we have");
@@ -1201,8 +1200,8 @@ impl CommentClient {
             unchanged &= *st.groups.slot(other) == theirs;
             *st.groups.slot(other) = theirs;
         }
-        // The 304 saving rests on our write's `ETag` matching what a `GET` of
-        // the same body returns, which only a real run can show.
+        // GitHub answers 304 only if our write's `ETag` matches what a `GET` of
+        // the same body returns. Only a real run can show whether it does.
         if unchanged && st.etag.is_some() {
             tracing::debug!(
                 sent = st.etag.as_deref(),
@@ -1219,32 +1218,30 @@ impl CommentClient {
     /// A comment is created with [`PLACEHOLDER`] and the status PATCHed in, so
     /// the notification GitHub sends on creation is not a partial status.
     ///
-    /// `render` is called **under the comment lock**, not before it. That is the
-    /// fix for a silent race: the live thread used to render (taking and
-    /// releasing the tally lock) and only then take the comment lock, so if
-    /// `on_close` landed in that window, the already-rendered "⏳ still running"
-    /// body would PATCH over the final one — leaving a finished build showing as
-    /// in-progress, permanently, with no error anywhere. Rendering inside the
-    /// lock makes render-and-write atomic with respect to other syncs.
+    /// `render` is called **under the comment lock**, not before it, so no other
+    /// sync can write between the render and its write. If the live thread
+    /// rendered before it took the lock, `on_close` could write the final body in
+    /// between. The older "⏳ still running" body would then overwrite the final
+    /// one, and a finished build would show as running for good, with no error.
     ///
     /// On the first call it adopts any existing comment for this job (inheriting
     /// the other steps' sections). Every later call re-reads the comment first
     /// ([`Self::refresh_others`]), so each write carries the other kind's block
     /// as it was one round trip earlier, not as it was at adopt. The PR's CI and
-    /// its merge-queue run can overlap (a PR re-run while the PR is queued);
-    /// without the re-read, each live tick of one would write back a stale copy
+    /// its merge-queue run can overlap (a PR re-run while the PR is queued).
+    /// Without the re-read, each live tick of one would write back a stale copy
     /// of the other's block, over the other's final report.
     ///
     /// What this does **not** guarantee: GitHub has no compare-and-swap on a
     /// comment, so a write by the other run landing between our re-read and our
     /// write is overwritten. The window is one round trip per write.
     ///
-    /// `budget` bounds the reads, starting **once the lock is held**: a close
-    /// that waited for a live tick's hung request must not find its budget
-    /// spent and skip the write, leaving the comment on its "⏳ running" render
-    /// for good. Each request's timeout is lowered to what is left of it, but
-    /// the write is never skipped: it gets at least [`WRITE_FLOOR`] (capped by
-    /// the per-request timeout), so a call takes at most `budget` plus that.
+    /// `budget` bounds the reads. It starts **once the lock is held**, so a close
+    /// that waited for a live tick's hung request still has its whole budget.
+    /// Each request's timeout is lowered to what is left of it, but a write is
+    /// never skipped for lack of time: it gets at least [`WRITE_FLOOR`] (capped by
+    /// the per-request timeout). A call can thus exceed `budget` by that much per
+    /// write. It makes one write, or two when it creates the comment.
     fn sync(&self, render: impl FnOnce() -> String, budget: Option<Duration>) {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let deadline = budget.map(|b| Instant::now() + b);
@@ -1253,10 +1250,10 @@ impl CommentClient {
         if !st.loaded {
             if let Some((cid, body)) = self.fetch_existing(deadline) {
                 st.id = Some(cid);
-                // Every block is kept. Our kind's: same run → inherit the other
-                // steps' sections; different (or missing) run → it is from a
-                // prior build, so start fresh and its stale sections don't pile
-                // up. The other kind's block is never ours to reset.
+                // Our kind's block is kept if the same run wrote it, with the
+                // other steps' sections. A block with a different (or missing)
+                // run is from a prior build, and is dropped so that its stale
+                // sections do not pile up. The other kind's block is always kept.
                 let mut groups = parse_groups(&body);
                 let own = groups.slot(kind);
                 if own.as_ref().is_some_and(|g| g.run_id != self.cfg.run_id) {
@@ -1311,11 +1308,11 @@ impl CommentClient {
     /// the caller then PATCHes the status in.
     ///
     /// GitHub notifies (by email, among others) on a comment's **creation**
-    /// only, with the body it was created with. Created with the first render,
-    /// that notification was a snapshot of a build a few seconds in ("⏳ 3 of
-    /// 20,000 targets…"), stale before anyone read it. The placeholder says
-    /// where the status will be instead. It carries the container marker, so
-    /// the comment is found even if the PATCH that follows fails.
+    /// only, with the body it was created with. With the first render as the
+    /// body, the notification would show a build a few seconds in ("⏳ 3 of
+    /// 20,000 targets…"), out of date before anyone reads it. The placeholder
+    /// says where the status will be instead. It carries the container marker,
+    /// so the comment is found even if the PATCH that follows fails.
     fn create_placeholder(&self, st: &mut CommentState, timeout: Duration) -> anyhow::Result<u64> {
         let body = format!("{}\n{PLACEHOLDER}", self.container_marker);
         let resp = self
@@ -1363,7 +1360,8 @@ fn response_etag(resp: &reqwest::blocking::Response) -> Option<String> {
 
 struct Inner {
     tally: Mutex<Tally>,
-    /// The summary H2 + comment heading: `heph <command>`, markdown.
+    /// The heading of the summary and of the comment section: `heph <command>`,
+    /// markdown.
     title: String,
     /// `heph <command>` as plain text, for the JSON document.
     command: String,
@@ -1375,8 +1373,7 @@ struct Inner {
     /// Set by `on_close` so the live-update thread exits.
     stop: AtomicBool,
     /// Set by the first event. Nothing is posted before it: a command that runs
-    /// no build (`heph tool …`) emits no event and never closes the stream, so
-    /// a comment posted at startup would read "⏳" forever.
+    /// no build (`heph tool …`) emits no event, and must leave no comment.
     started: AtomicBool,
     /// Live PATCH interval.
     refresh: Duration,
@@ -1391,27 +1388,26 @@ struct Inner {
     /// Root addrs already annotated, so a repeated `ResultEnd` for one addr does
     /// not repeat its annotation.
     annotated: Mutex<std::collections::HashSet<String>>,
-    /// Last out-of-band flush, for the floor between failure-triggered syncs.
+    /// When a failure last triggered a sync, for [`FLUSH_FLOOR`].
     last_flush: Mutex<Option<Instant>>,
 }
 
-/// Minimum gap between out-of-band, failure-triggered comment syncs.
+/// Minimum gap between comment syncs that a failure triggers, outside the timer.
 ///
-/// The first root failure flushes immediately — that is the whole point of
-/// diagnosing before the build ends, and waiting up to `refreshSecs` for it
-/// wastes the window. Subsequent roots coalesce into the next tick if they land
-/// inside this floor, so a build breaking in twenty places does not become twenty
-/// API writes. Bounded by *breakage count*, not target count, which is what makes
-/// it safe on a 20k-target graph.
+/// The first root failure syncs immediately, so that a person can diagnose it
+/// before the build ends, without a wait of up to `refreshSecs`. A root failure
+/// inside this gap waits for the next tick, so a build that breaks in twenty
+/// places does not make twenty API writes. The number of these syncs depends on
+/// the number of *root failures*, not of targets, so it stays small on a
+/// 20k-target graph.
 const FLUSH_FLOOR: Duration = Duration::from_secs(10);
 
 /// Emit a workflow command on stdout.
 ///
-/// `println!` is restricted in plugin code, and deliberately so — but a workflow
-/// command has exactly one channel: the step's stdout, read by the Actions
-/// runner. There is no file or API alternative. It is gated on `GITHUB_ACTIONS`
-/// so it can only ever fire inside a runner, where stderr is not a tty and the
-/// TUI has therefore taken its non-interactive backend, leaving stdout free.
+/// Plugin code must not use `println!`. This is an exception, because the Actions
+/// runner reads workflow commands only from the step's stdout: there is no file or
+/// API alternative. It prints only under `GITHUB_ACTIONS`. In a runner stderr is
+/// not a tty, so the TUI uses its non-interactive backend and leaves stdout free.
 fn emit_workflow_command(line: &str) {
     if std::env::var("GITHUB_ACTIONS").ok().as_deref() != Some("true") {
         return;
@@ -1429,13 +1425,12 @@ impl Inner {
         }
     }
 
-    /// React to newly-seen root failures: annotate them, and flush the comment
-    /// out of band so the failure is visible now rather than up to `refreshSecs`
-    /// later.
+    /// React to new root failures: annotate them, and sync the comment at once,
+    /// so that they do not wait up to `refreshSecs` for the timer.
     ///
-    /// Only *roots* trigger any of this. Collateral failures bump a counter — at
-    /// 20k targets one broken leaf blocks thousands, and flushing or annotating
-    /// each would be thousands of writes describing one bug.
+    /// Only *roots* trigger this. A target that a root failure blocks only adds to
+    /// a counter: with 20k targets, one broken leaf can block thousands, and a
+    /// write for each would describe one bug thousands of times.
     fn notice_failures(&self) {
         let new_roots: Vec<crate::tally::RootFailure> = {
             let t = self.tally.lock().unwrap_or_else(|e| e.into_inner());
@@ -1456,7 +1451,7 @@ impl Inner {
             }
         }
 
-        // Flush immediately on the first failure; coalesce later ones.
+        // Sync at once, unless a failure triggered a sync within `FLUSH_FLOOR`.
         let should_flush = {
             let mut last = self.last_flush.lock().unwrap_or_else(|e| e.into_inner());
             let now = Instant::now();
@@ -1473,10 +1468,11 @@ impl Inner {
         }
     }
 
-    /// Write the machine-readable end-of-run surfaces.
+    /// Write the machine-readable reports at the end of the run: the JSON document
+    /// and the `$GITHUB_OUTPUT` lines.
     ///
     /// Both are best-effort and independent of the comment: an agent reading
-    /// `GITHUB_OUTPUT` must not depend on whether a PR comment was warranted.
+    /// `$GITHUB_OUTPUT` must get its lines when there is no PR to comment on.
     fn write_machine_surfaces(&self) {
         let (elapsed, counters) = {
             let t = self.tally.lock().unwrap_or_else(|e| e.into_inner());
@@ -1503,7 +1499,7 @@ impl Inner {
             }
         }
 
-        // `$GITHUB_OUTPUT` is an append target, one `key=value` per line.
+        // Steps append to `$GITHUB_OUTPUT`, one `key=value` per line.
         if let Some(out) = std::env::var_os("GITHUB_OUTPUT") {
             let t = self.tally.lock().unwrap_or_else(|e| e.into_inner());
             let lines = report::github_outputs(&t, &counters, elapsed, json_path_str.as_deref());
@@ -1527,9 +1523,8 @@ impl Inner {
 
     /// Write the live comment.
     ///
-    /// Unconditional once the build starts: the comment is created on its first
-    /// event and kept current for the whole run, so it is present and findable
-    /// from the moment the build begins rather than appearing partway through.
+    /// It does not wait for a failure or a slow target: the comment is created on
+    /// the build's first event, so a reader finds it from the start of the build.
     fn sync_comment(&self, budget: Option<Duration>) {
         let Some(c) = &self.comment else { return };
         c.sync(|| self.render_live(), budget);
@@ -1537,9 +1532,9 @@ impl Inner {
 
     /// The live comment body for the current tally.
     ///
-    /// Budgeted well under GitHub's 65,536-character comment cap: this is one
-    /// section inside a body shared with every other heph step in the job, and
-    /// `assemble_body` concatenates them all.
+    /// Its budget is well under GitHub's 65,536-character comment cap, because
+    /// this is one section of a body shared with every other heph step in the
+    /// job.
     fn render_live(&self) -> String {
         let tally = self.tally.lock().unwrap_or_else(|e| e.into_inner());
         render::render_live(&tally, &self.ctx(), render::LIVE_SECTION_BUDGET)
@@ -1548,9 +1543,9 @@ impl Inner {
     /// The end-of-run report for `$GITHUB_STEP_SUMMARY`.
     fn render_final(&self) -> String {
         let tally = self.tally.lock().unwrap_or_else(|e| e.into_inner());
-        // The embed is reserved out of the budget *before* the prose, because a
-        // truncated fact is recoverable for a human while a truncated JSON object
-        // is unparseable — it would break the agent that depends on it.
+        // The embedded JSON gets its share of the budget *before* the prose. A
+        // person can still use truncated prose, but an agent cannot parse a
+        // truncated JSON object.
         let embed = report::embed_marker(&report::embedded_document(
             &tally,
             &tally.counters(),
@@ -1570,15 +1565,13 @@ impl Inner {
 
     /// Append the final report to the step-summary file.
     ///
-    /// **Append, not replace.** `$GITHUB_STEP_SUMMARY` is a per-step append
-    /// target (the documented usage is `echo >> $GITHUB_STEP_SUMMARY`), so the
-    /// previous write-then-rename destroyed anything an earlier command in the
-    /// same step had written — including a user's own summary lines.
+    /// **Append, not replace.** Every command of a step appends to the same
+    /// `$GITHUB_STEP_SUMMARY` (the documented usage is
+    /// `echo >> $GITHUB_STEP_SUMMARY`). Replacing the file would destroy what an
+    /// earlier command in the same step wrote, including a user's own lines.
     ///
-    /// Both failure paths are logged. The previous form,
-    /// `if write().is_ok() && let Err(e) = rename()`, short-circuited on a failed
-    /// *write*, so a full disk or a permissions error produced no summary and no
-    /// warning either.
+    /// A failure to open and a failure to write are both logged. Otherwise a full
+    /// disk or a permissions error gives no summary and no warning.
     fn write_summary(&self) {
         let Some(path) = &self.summary_path else {
             return;
@@ -1648,8 +1641,7 @@ impl GhaHook {
             Some(explicit) => explicit,
             None => comment_key(&command, std::env::var("GITHUB_JOB").ok(), runner_leg()),
         };
-        // Hashed: the raw command can contain the marker delimiter, which used to
-        // append a new section on every step until the body hit GitHub's cap.
+        // Hashed, because the raw command can contain the marker delimiter.
         let section_key = section_id(if command.is_empty() { "heph" } else { &command });
         let comment = CommentClient::from_env(&job_key, &section_key, token_env);
         if comment.is_none() {
@@ -1684,10 +1676,9 @@ impl GhaHook {
     }
 }
 
-/// The hook's options, the plugin's `hook:` map. Decoding reads nothing but
-/// the map, so it runs everywhere — a wrong-typed `refreshSecs` fails the same
-/// on a laptop as in a runner — while [`GhaHook::new`] reads the runner's
-/// environment.
+/// The hook's options, the plugin's `hook:` map. Decoding reads nothing but the
+/// map, so a wrong-typed `refreshSecs` fails the same on a laptop as in a runner.
+/// Only [`GhaHook::new`] reads the runner's environment.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase", default)]
 pub struct HookOptions {
@@ -1715,8 +1706,8 @@ impl Default for HookOptions {
         Self {
             enable: false,
             refresh_secs: 30,
-            // 30s, not the previous hardcoded 10s: with a 30-second refresh, a
-            // 10s threshold lists half of a cold build as "slow".
+            // With a 30-second refresh, a threshold of 10s lists half of a cold
+            // build as "slow".
             slow_after_secs: 30,
             summary_path: None,
             json_path: None,
@@ -1727,11 +1718,10 @@ impl Default for HookOptions {
     }
 }
 
-/// A hook standing in for one whose configuration failed: it reports the
-/// error once, on the first event (or at close, for a command that emits
-/// none), through the host's log sink, which is installed by then — unlike at
-/// plugin creation, where an error has no channel and an abort kills the host
-/// with a bare `SIGABRT`.
+/// Replaces a hook whose configuration failed. It reports the error once, on the
+/// first event, or at close for a command that emits none. The host's log sink is
+/// installed by then. At plugin creation it is not, so an error there reaches
+/// nobody, and an abort kills the host with only a `SIGABRT`.
 pub struct ConfigErrorHook {
     error: String,
     reported: AtomicBool,
@@ -1772,8 +1762,8 @@ impl Hook for ConfigErrorHook {
 
 /// The `gha` hook while `hook.enable` is false: it does nothing. A plugin's
 /// manifest lists the component kinds its library creates, and the engine
-/// holds the plugin to exactly those (I14), so the cdylib returns a hook
-/// whatever its options say. This is that hook when the options say off.
+/// refuses a library that creates any other set of kinds. So the cdylib must
+/// return a hook even when the options turn it off.
 #[derive(Debug, Default)]
 pub struct OffHook;
 
@@ -1791,10 +1781,10 @@ impl Inner {
     /// Start live updates, once, on the build's first event.
     ///
     /// Not at construction: the hook is loaded for every command, and one that
-    /// runs no build emits no event, so a comment posted up front would tell of
-    /// a build that never was. A plain thread (no async runtime) keeps the
-    /// hook free of runtime entanglement; it posts the comment, then PATCHes it
-    /// every `refreshSecs` until `on_close` sets `stop`.
+    /// runs no build emits no event. A comment posted at construction would
+    /// report a build that never ran. A plain thread, which needs no async
+    /// runtime, posts the comment, then PATCHes it every `refreshSecs` until
+    /// `on_close` sets `stop`.
     fn start(self: &Arc<Self>) {
         // A load first: this runs on every event, and the swap is a write.
         if self.started.load(Ordering::Acquire) || self.started.swap(true, Ordering::AcqRel) {
@@ -1828,8 +1818,8 @@ impl Hook for GhaHook {
             t.apply(ev);
             t.counters().roots_total > before
         };
-        // Only on the edge, so the ~160k events of a 20k-target build do no work
-        // here beyond the fold itself.
+        // Only when this event added a root failure: a 20k-target build sends
+        // ~160k events, and the others must cost no more than the update above.
         if newly_failed {
             self.inner.notice_failures();
         }
@@ -1837,8 +1827,8 @@ impl Hook for GhaHook {
 
     fn on_close(&self) {
         // Stop the live-update thread, write the final comment, then the step
-        // summary once — all synchronously, so they complete before the plugin
-        // acks the host (which is the host's drain barrier before process exit).
+        // summary once. All of it is synchronous, because the process exits once
+        // this returns.
         self.inner.stop.store(true, Ordering::Release);
         // No event, no build: a command that builds nothing is closed too, and
         // must leave no comment, no summary and no file behind.
@@ -1891,9 +1881,8 @@ mod tests {
     #[test]
     fn matrix_legs_get_distinct_comment_keys() {
         // `GITHUB_JOB` is the job id from the workflow file, so it is IDENTICAL
-        // across matrix legs. Keyed on that alone, three legs raced to create
-        // three comments and then erased each other's sections forever. This
-        // repo's own `test` job has three legs.
+        // across matrix legs. Keyed on that alone, the legs create duplicate
+        // comments and erase each other's sections.
         let job = || Some("test".to_string());
         let linux_amd = comment_key("run //...", job(), Some("Linux-X64".into()));
         let linux_arm = comment_key("run //...", job(), Some("Linux-ARM64".into()));
@@ -1906,22 +1895,22 @@ mod tests {
                 assert_ne!(a, b, "every leg must own its own comment");
             }
         }
-        // Outside Actions there is no leg, and the key stays what it was.
+        // Without a leg, the key is the job alone.
         assert_eq!(comment_key("run //...", job(), None), "test");
     }
 
     #[test]
     fn section_id_is_delimiter_safe_and_stable() {
-        // The key lands inside `<!-- heph-gha-step:KEY -->`. A raw command
-        // containing " -->" used to terminate the marker early, so the section
-        // was never matched again and every step APPENDED a new one until the
-        // body hit GitHub's cap.
+        // The key goes inside `<!-- heph-gha-step:KEY -->`. A raw command that
+        // contains " -->" would end the marker early. The section would then
+        // never match again, and every sync would APPEND a new one until the
+        // body reaches GitHub's cap.
         let nasty = section_id("run //a:b --> injected <!-- x\nnewline");
         assert!(!nasty.contains("-->"), "no delimiter: {nasty}");
         assert!(!nasty.contains('\n'), "no newline: {nasty}");
         assert!(!nasty.contains('<'), "no markup: {nasty}");
 
-        // Stable across calls — the same step must find its own section next tick.
+        // Stable across calls: the same step must find its own section next tick.
         assert_eq!(section_id("run //a:b"), section_id("run //a:b"));
         assert_ne!(section_id("run //a:b"), section_id("run //a:c"));
 
@@ -1979,13 +1968,13 @@ mod tests {
         assert!(body.starts_with(container), "container marker kept: {body}");
         assert!(body.contains("built 9"), "own section updated: {body}");
         assert!(body.contains("built 2"), "other step preserved: {body}");
-        // Round-trips back to the same three sections, in order.
+        // Round-trips back to the same two sections, in order.
         let reparsed = parse_sections(&body);
         assert_eq!(reparsed.len(), 2);
         assert_eq!(reparsed[0].0, "run //a:x");
         assert_eq!(reparsed[1].0, "run //b:y");
 
-        // A brand-new command appends a section rather than clobbering.
+        // A new command appends a section and overwrites none.
         upsert_section(&mut sections, "query //...", "## heph: query //...\nok");
         assert_eq!(
             parse_sections(&assemble_body(container, "", &pr_only("run1", sections))).len(),
@@ -2265,9 +2254,9 @@ mod tests {
 
     #[test]
     fn a_body_from_before_the_blocks_is_read_as_the_pr_block() {
-        // Before merge-queue runs reported, the body was one run marker and its
-        // sections. Only PR runs wrote it, so it is the PR block: a merge-queue
-        // run adopting it must keep it, not drop it.
+        // An older heph writes a body of one run marker and its sections. It does
+        // so only in PR runs, so the body is the PR block, and a merge-queue run
+        // that adopts it must keep it.
         let legacy = "<!-- heph-gha:test -->\n<!-- heph-gha-run:10-1 -->\n\
                       <!-- heph-gha-step:a -->\nold a\n<!-- /heph-gha-step:a -->";
         let groups = parse_groups(legacy);
@@ -2334,7 +2323,7 @@ mod tests {
         // The payload alone says it is a merge-group event.
         assert_eq!(at(&queue, "", ""), mq(42, "main"));
         // What was tested is the group's head commit on its base branch, from
-        // the payload — not the sha in the queue ref's name.
+        // the payload. It is not the sha in the queue ref's name.
         let full = serde_json::json!({ "merge_group": {
             "head_ref": queue_ref,
             "head_sha": "abcdef0123456789abcdef0123456789abcdef01",
@@ -2363,7 +2352,7 @@ mod tests {
             mq(17, "release/pr-9-x")
         );
 
-        // A push to a queue branch is not a merge-queue run — nor a PR run.
+        // A push to a queue branch is neither a merge-queue run nor a PR run.
         assert_eq!(pr_target_from(None, &queue_ref, "push"), None);
         assert_eq!(at("{}", &queue_ref, "push"), None);
 
@@ -2463,9 +2452,9 @@ mod tests {
     }
 
     /// An unknown key is refused at either level, naming the key and what the
-    /// level allows. A hook option at the top level (where it used to go) is
-    /// one, and so is a server or API URL: they are `release_asset`'s
-    /// `server_url` and `api_url` arguments, per call, not plugin options.
+    /// level allows. A hook option at the top level is one. So is a server or API
+    /// URL: those are the `server_url` and `api_url` arguments of each
+    /// `release_asset` call, not plugin options.
     #[test]
     fn unknown_keys_are_refused_at_either_level() {
         let msg = err_of(decode("hook: {refreshSec: 5}"));
@@ -2541,9 +2530,8 @@ mod tests {
 
     #[test]
     fn step_summary_is_appended_not_clobbered() {
-        // `$GITHUB_STEP_SUMMARY` is a per-step *append* target. The previous
-        // write-then-rename destroyed whatever an earlier command in the same
-        // step had written there.
+        // Every command of a step *appends* to `$GITHUB_STEP_SUMMARY`. Replacing
+        // the file would destroy what an earlier command in the same step wrote.
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("summary.md");
         std::fs::write(&path, "## Set up by an earlier step\n").expect("seed");
@@ -2571,9 +2559,8 @@ mod tests {
 
     #[test]
     fn a_failed_summary_write_is_logged_not_swallowed() {
-        // The path is a directory, so opening it for append fails. The old code
-        // short-circuited on a failed write and logged nothing at all; this must
-        // at minimum not panic and not create a file.
+        // The path is a directory, so opening it for append fails. That must not
+        // panic and must not create a file. The test does not check the log.
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("a-directory");
         std::fs::create_dir(&path).expect("mkdir");
@@ -2620,7 +2607,7 @@ mod tests {
             label_from(&["run", "--env=SECRET=hunter2", "//foo:bar"]),
             "run //foo:bar"
         );
-        // A boolean flag must not swallow the selector that follows it.
+        // A selector after a boolean flag is still shown.
         assert_eq!(label_from(&["run", "--ff", "//a:b"]), "run //a:b");
         // A flag value that is a bare word is dropped, not mistaken for a target.
         assert_eq!(
@@ -2628,8 +2615,8 @@ mod tests {
             "run //a:b"
         );
         assert_eq!(label_from(&["query", "..."]), "query ...");
-        // A flag's value that happens to look like a word is not taken for a
-        // label, even when the flag is boolean and it really is one.
+        // A word after a flag may be the flag's value, so it is dropped, even
+        // when the flag is boolean and the word is a label.
         assert_eq!(
             label_from(&["run", "--force", "build", "//..."]),
             "run //..."
@@ -2775,8 +2762,8 @@ mod tests {
         ));
         hook.on_close();
 
-        // The embed must survive in the summary AND parse — a truncated JSON
-        // object would break the agent that reads it.
+        // The embedded JSON must be in the summary AND parse: an agent cannot
+        // read a truncated JSON object.
         let body = std::fs::read_to_string(&summary).expect("summary written");
         let start = body.find(report::EMBED_OPEN).expect("embed present");
         let rest = body.get(start + report::EMBED_OPEN.len()..).expect("after");
@@ -2791,8 +2778,8 @@ mod tests {
         assert_eq!(v["status"], "failed");
         assert_eq!(v["targets"]["failed"], 1);
 
-        // And the full document is written separately, with the detail the embed
-        // deliberately omits.
+        // The full document is a separate file, with the details that the
+        // embedded JSON omits.
         let full: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&json).expect("json written"))
                 .expect("full doc parses");

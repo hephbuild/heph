@@ -1,39 +1,41 @@
 //! The gzip encoder for layer blobs.
 //!
-//! A compressed layer's bytes are its digest, so they must be a function of the
-//! tar and of nothing else. Two things would break that, and this module
-//! exists to close both:
+//! The digest of a compressed layer comes from its bytes, so the bytes must
+//! depend on the tar and on nothing else. This module prevents two things that
+//! would break that:
 //!
 //! - **The deflate backend.** `flate2` picks its backend by cargo feature, and
-//!   features unify across whatever is built together. This workspace's lock
-//!   already carries both `miniz_oxide` and `zlib-rs` under `flate2`, so the
-//!   same source could produce different bytes depending on whether this
-//!   cdylib was built alone or alongside the host. `miniz_oxide` is called
-//!   directly here, at a version pinned exactly in `Cargo.toml`. None of its
-//!   features reaches the deflate encoder: `simd` speeds up adler32, which a
-//!   raw deflate stream never computes; `block-boundary` is an inflate option;
-//!   `std`, `with-alloc`, `serde` and `rustc-dep-of-std` change what the crate
-//!   links or derives, not what it emits. So its output is a function of its
-//!   version, and `layer.rs`'s pinned-digest test fails if a version bump
-//!   moves the output on that test's corpus — a corpus built to exercise the
-//!   encoder broadly, though no finite corpus proves an untouched encoder.
+//!   cargo unifies the features of everything that is built together. This
+//!   workspace's lock has both `miniz_oxide` and `zlib-rs` under `flate2`. So
+//!   the same source could produce different bytes when this cdylib is built
+//!   alone and when it is built with the host.
+//!
+//!   This module calls `miniz_oxide` directly, at a version pinned exactly in
+//!   `Cargo.toml`. None of its features reaches the deflate encoder: `simd`
+//!   speeds up adler32, which a raw deflate stream never computes;
+//!   `block-boundary` is an inflate option; `std`, `with-alloc`, `serde` and
+//!   `rustc-dep-of-std` change what the crate links or derives, not what it
+//!   emits. So its output depends only on its version. The test in `layer.rs`
+//!   that pins a digest fails if a new version changes the output for the
+//!   test's corpus. That corpus exercises the encoder broadly, but it cannot
+//!   prove that the encoder did not change.
 //! - **The gzip header.** It has room for an mtime, a file name and the
 //!   writing OS. The header here is fixed: mtime 0, no name, OS 255
-//!   ("unknown"), as `gzip -n` and every reproducible-build tool write it.
+//!   ("unknown").
 
 use miniz_oxide::deflate::core::{
     CompressorOxide, TDEFLFlush, TDEFLStatus, compress, create_comp_flags_from_zip_params,
 };
 use std::io::{self, Write};
 
-/// zlib's default, and what `docker push` and buildx use: most of the size
-/// win for a fraction of level 9's time.
+/// zlib's default, and what `docker push` and buildx use. It gives most of the
+/// size reduction of level 9 in a fraction of the time.
 const LEVEL: i32 = 6;
 
 /// Magic, CM = deflate, FLG = none, MTIME = 0, XFL = 0, OS = unknown.
 const HEADER: [u8; 10] = [0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff];
 
-/// The output chunk size. Every chunk is handed straight to the inner writer.
+/// The output chunk size. Every chunk goes straight to the inner writer.
 const CHUNK: usize = 64 * 1024;
 
 /// A streaming gzip writer. Call [`finish`](Self::finish): dropping it leaves
@@ -149,9 +151,9 @@ mod tests {
         }
     }
 
-    /// The bytes may not depend on how the writer was fed: `tar::Builder`
-    /// writes in header- and body-sized pieces, and a `BufWriter` in front of
-    /// it would change those.
+    /// The bytes must not depend on the sizes of the writes. `tar::Builder`
+    /// writes a header and a body as separate pieces, and a `BufWriter` between
+    /// the two writers would change those sizes.
     #[test]
     fn the_bytes_do_not_depend_on_the_write_sizes() {
         let data: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();

@@ -1,70 +1,67 @@
 //! The `docker_build` driver: builds a container image archive from a Dockerfile
 //! and a build context, with `docker buildx`, into a cacheable target output.
 //!
-//! Named for what it needs, not for what it makes: it requires a running docker
-//! daemon and a buildx builder, it can `RUN` arbitrary commands, and it is not
-//! fully hermetic — see "What is NOT an input" below for the list of things that
-//! change the image without changing the cache key.
+//! It is named for what it needs, not for what it makes. It requires a running
+//! docker daemon and a buildx builder, it can `RUN` arbitrary commands, and it is
+//! not fully hermetic. "What is NOT an input" below lists what can change the
+//! image without changing the cache key.
 //!
-//! One target = one built image, materialized as a single archive file (`oci` or
-//! `docker` format) plus a `digest` output group carrying the image digest as
-//! plain text, so a downstream target (a deploy manifest, a compose file, an
-//! `exec` target that records what was built) can read it without unpacking the
-//! archive. `oci_push` / `oci_load` deliberately do *not* read it — they consume
-//! the archive group — so the digest group exists for the graph, not for them.
+//! One target builds one image, as a single archive file (`oci` or `docker`
+//! format). A `digest` output group holds the image digest as plain text, so a
+//! downstream target (a deploy manifest, a compose file, an `exec` target that
+//! records what was built) can read it without unpacking the archive. `oci_push`
+//! and `oci_load` do *not* read it: they consume the archive group.
 //!
-//! Caching is layered:
-//!  1. **heph input-hash cache** (the big win): the build context files,
+//! There are two layers of caching:
+//!  1. **heph's cache, keyed on the inputs.** The build context files,
 //!     Dockerfile, build args, build stage, platforms and base-image contexts
-//!     are the target's inputs — an unchanged context is a cache hit and the
-//!     image is *not* rebuilt, the archive is served from the local or remote
-//!     cache. Image nondeterminism (timestamps) does not defeat this: heph keys
-//!     on inputs and serves the identical cached archive to consumers.
-//!  2. **BuildKit layer cache** when a build does run: `cache_from` / `cache_to`
-//!     wire `docker buildx --cache-from/--cache-to` (registry or inline refs).
-//!     These select where layers may be *reused from*; they change how long a
-//!     build takes, and can change the exported layer digests, but never what
-//!     the image does — so they are deliberately excluded from the input hash,
-//!     and on a heph cache hit no build runs and they have no effect at all.
+//!     are the target's inputs. When they are unchanged, the image is *not*
+//!     rebuilt: the archive comes from the local or remote cache. An image that
+//!     is not reproducible (timestamps) does not defeat this, because heph keys
+//!     on inputs and serves the same cached archive to every consumer.
+//!  2. **BuildKit's layer cache**, when a build does run. `cache_from` and
+//!     `cache_to` are passed as `docker buildx --cache-from/--cache-to`
+//!     (registry or inline refs). They select where layers may be *reused from*.
+//!     They change how long a build takes, and can change the exported layer
+//!     digests, but never what the image does, so they are not in the input
+//!     hash. On a heph cache hit no build runs and they have no effect.
 //!
 //! # What is NOT an input
 //!
-//! The list above is not exhaustive over everything that can change the image.
-//! These are known, deliberate exemptions — the same class as `http_fetch`
-//! without a `sha256` — and each one means two machines can compute the same
-//! cache key for different bytes:
+//! The things below can also change the image, and they are deliberately not
+//! inputs, like the content of an `http_fetch` without a `sha256`. With each one,
+//! two machines can compute the same cache key for different bytes:
 //!
 //! - **`FROM` base images.** BuildKit resolves them itself, from the network,
 //!   against its own content store. `FROM alpine:3.20` is whatever that tag
 //!   pointed at when the machine that populated the cache last resolved it.
 //!   Pin `FROM` by `@sha256:`, or produce the base with an `oci_pull` target and
 //!   reference it through `bases`, which *is* a hashed input.
-//! - **Anything `RUN` fetches** — `apt-get`, `curl`, `npm ci`. Execution-time
-//!   downloads are neither content-addressed nor verified.
-//! - **Secret and SSH *values*.** The spec strings are hashed; what the agent or
-//!   the environment hands the build is not, and cannot be (it would land in the
-//!   `HEPH_DEBUG_HASH` trace).
-//! - **The host `docker` / `buildx` version.** BuildKit changes
-//!   output-visible defaults across releases (attestations, compression), so two
-//!   machines on different versions can produce structurally different archives
-//!   under one key. Pinning the toolchain is the end state; the host is what
-//!   ships today.
-//! - **`.dockerignore`.** Nothing stages one, so unless a `context` target
-//!   produces it the build sees none — a heph-built image can therefore differ
+//! - **Anything `RUN` fetches**, for example with `apt-get`, `curl` or `npm ci`.
+//!   These downloads are neither content-addressed nor verified.
+//! - **Secret and SSH *values*.** The spec strings are hashed. What the agent or
+//!   the environment gives the build is not, and cannot be: it would be written
+//!   to the `HEPH_DEBUG_HASH` trace.
+//! - **The host `docker` / `buildx` version.** BuildKit changes defaults that are
+//!   visible in the output (attestations, compression) between releases. Two
+//!   machines on different versions can therefore produce structurally different
+//!   archives under one key. heph does not pin this toolchain.
+//! - **`.dockerignore`.** heph stages none, so the build sees one only if a
+//!   `context` target produces it. An image that heph builds can therefore differ
 //!   from the same `docker build` run by hand in the repo.
 //!
-//! The environment is *not* on this list: every subprocess runs with a cleared
-//! environment and an explicit passthrough allowlist (see
+//! The environment is *not* on this list. Every subprocess runs with a cleared
+//! environment and an explicit list of variables that pass through (see
 //! [`passthrough_oci_env`]), so a stray `BUILDX_BUILDER` or `SOURCE_DATE_EPOCH`
-//! cannot change the build behind the key's back.
+//! cannot change the build without changing the key.
 //!
 //! # The builder
 //!
-//! The builder is host `docker buildx` (a host capability, like `http_fetch`'s
-//! network); a hermetic toolchain can replace it later without changing targets.
+//! The builder is the host's `docker buildx`. Like the network for `http_fetch`,
+//! the host must provide it.
 //!
 //! It must be one that can **write an image archive to a file**. The plain
-//! `docker` driver — what a stock Docker Engine selects by default — cannot: it
+//! `docker` driver, which a stock Docker Engine selects by default, cannot. It
 //! only loads or pushes into the daemon, so both `--output type=oci,dest=…` and
 //! `type=docker,dest=…` fail on it, and with them every `docker_build` target
 //! whatever its `format`. Either turn on the daemon's containerd image store, or
@@ -110,12 +107,13 @@ use super::{
 
 /// Where a run's tool output goes: the run's log.
 ///
-/// Taken from `RunRequest` once and threaded through every tool invocation, so
-/// a multi-command run writes every child's output to the same log, in order.
-/// Under `log_capture` that log is the engine's writers and nothing else; on an
-/// older host it is the target's own `log.txt` in the sandbox (appended to,
-/// scrubbed of the run's credential secrets) plus the host's live sinks — the
-/// file is what the failure box renders the tail of and `heph log` serves.
+/// It is taken from `RunRequest` once and passed to every tool invocation, so a
+/// run of several commands writes every child's output to the same log, in
+/// order. Under `log_capture` that log is only the engine's writers. An older
+/// host does not set `log_capture`. There the log is the target's own `log.txt`
+/// in the sandbox (appended to, scrubbed of the run's credential secrets) plus
+/// the host's live sinks. The failure box shows the tail of that file, and
+/// `heph log` serves it.
 pub(crate) type ToolIo<'io> = hdriver_support::run_log::RunLog<'io>;
 
 /// Take a run's log out of its request. See [`ToolIo`].
@@ -131,12 +129,11 @@ struct DockerBuildSpec {
     /// The Dockerfile, as either a **target address** or a path. Default
     /// `Dockerfile`.
     ///
-    /// An address — anything starting with `:` or `//`, e.g. `":dockerfile"` or
-    /// `"//base:Dockerfile"` — makes the target producing it a dep of this one,
-    /// staged and hashed on its own. That is the form to reach for when the
-    /// Dockerfile is generated, or lives in another package: no `context` entry
-    /// and no path spelling, and the target that produces it is what the cache
-    /// key follows.
+    /// An address is anything that starts with `:` or `//`, e.g. `":dockerfile"`
+    /// or `"//base:Dockerfile"`. The target that produces it becomes a dep of
+    /// this one, staged and hashed on its own. Use this form when the Dockerfile
+    /// is generated, or is in another package: it needs no `context` entry and
+    /// no path, and the cache key follows what that target produces.
     ///
     /// ```python
     /// docker_build(name = "img", dockerfile = ":dockerfile", context = [":srcs"])
@@ -145,25 +142,24 @@ struct DockerBuildSpec {
     /// A path is relative to the target's package, and names a file some
     /// `context` dep must materialize (a plain checked-in `Dockerfile` comes
     /// from the `fs` provider). A relative path may reach into a sibling package
-    /// (`../base/Dockerfile`); absolute paths are rejected, since a host file
-    /// outside the sandbox is not a declared input and its edits would never
-    /// invalidate the cache.
+    /// (`../base/Dockerfile`). Absolute paths are rejected: a host file outside
+    /// the sandbox is not a declared input, so its edits would never invalidate
+    /// the cache.
     #[spec(ty = hcore::htvalue::signature::ParamType::String)]
     dockerfile: Option<String>,
     /// Build-context dependencies, grouped by name → list of target addresses.
     ///
-    /// These, and only these, are what the build sees: heph's own deps (the
-    /// builder-platform probe, `bases` layouts) and the target's own output
-    /// archive are all kept out of the context deliberately.
+    /// heph keeps its own deps (the builder-platform probe, `bases` layouts) and
+    /// the target's own output archive out of the context.
     /// Every file these targets produce is materialized into the sandbox at its
     /// **workspace-relative** path, and the sandbox workspace root is the
-    /// `docker build` context — so a dep from any package is visible, and
-    /// `COPY` paths are workspace-relative (`COPY cmd/server/bin /usr/bin/`).
+    /// `docker build` context. So a dep from any package is visible, and `COPY`
+    /// paths are workspace-relative (`COPY cmd/server/bin /usr/bin/`).
     /// These are hashed inputs: an unchanged context is a cache hit (no rebuild).
     ///
-    /// Each group is also exported as a `SRC_<GROUP>` build arg holding the
-    /// context-relative paths that group produced, so a Dockerfile can consume
-    /// it without hardcoding layout:
+    /// Each group is also exported as a `SRC_<GROUP>` build arg. It holds the
+    /// context-relative paths that group produced, so a Dockerfile does not need
+    /// to hardcode them:
     ///
     /// ```dockerfile
     /// ARG SRC_BIN
@@ -177,10 +173,10 @@ struct DockerBuildSpec {
     /// platform → the same `{group: [addr]}` shape as `context`.
     ///
     /// One buildx invocation builds every platform from one context, so a dep
-    /// that differs by architecture cannot simply go in `context`: two variants
-    /// of one target produce the same workspace-relative path and collide. Each
-    /// platform's deps stage under their own prefix instead, and the Dockerfile
-    /// selects with BuildKit's own `TARGETPLATFORM`:
+    /// that differs by architecture cannot go in `context`: two variants of one
+    /// target produce the same workspace-relative path and collide. Each
+    /// platform's deps are staged under their own prefix instead, and the
+    /// Dockerfile selects with BuildKit's own `TARGETPLATFORM`:
     ///
     /// ```python
     /// platforms = ["linux/amd64", "linux/arm64"],
@@ -198,14 +194,14 @@ struct DockerBuildSpec {
     /// ```
     ///
     /// `SRC_<GROUP>` is relative to the platform prefix, so the group must
-    /// produce the same paths on every platform — the usual case, one target
-    /// built two ways. Groups here may not reuse a `context` group name, every
-    /// platform in `platforms` must have an entry (and vice versa), and
+    /// produce the same paths on every platform, as one target built two ways
+    /// does. Groups here may not reuse a `context` group name. Every platform in
+    /// `platforms` must have an entry, and every entry must be in `platforms`.
     /// `platforms` must be explicit: the builder's default is not known until
     /// the build runs, so heph could not tell you which key to write.
     context_by_platform: HashMap<String, HashMap<String, Vec<String>>>,
-    /// Base images, by build-context name → a single `oci_pull` (or `docker_build`)
-    /// target address. Wired to `docker buildx --build-context <name>=…` so the
+    /// Base images, by build-context name → the address of a single target,
+    /// usually an `oci_pull`. Passed as `docker buildx --build-context <name>=…`, so the
     /// Dockerfile can `FROM <name>` a base heph produced, instead of a registry
     /// ref BuildKit resolves on its own (which is neither hashed nor sandboxed).
     ///
@@ -213,24 +209,24 @@ struct DockerBuildSpec {
     /// bases = {"base": ":alpine"}      # Dockerfile: FROM base
     /// ```
     ///
-    /// The name also works as a multi-stage source — `COPY --from=base /x /x`
-    /// pulls files out of it without a `FROM`.
+    /// The name also works as a multi-stage source: `COPY --from=base /x /x`
+    /// copies files out of it without a `FROM`.
     ///
-    /// The referenced target must expose an OCI **layout directory** — that is
-    /// `oci_pull(layout = True)`. For a multi-platform build it must also be
-    /// `all_platforms = True`: a layout holding one instance has no manifest for
-    /// the other platforms, and the build fails on whichever one it was not
-    /// pulled for. Hashed inputs, like `context`.
+    /// The referenced target must expose an OCI **layout directory**, as
+    /// `oci_pull(layout = True)` does. For a multi-platform build it must also be
+    /// `all_platforms = True`: a layout of one platform has no manifest for the
+    /// others, and the build fails on a platform it was not pulled for. These
+    /// are hashed inputs, like `context`.
     bases: HashMap<String, Vec<String>>,
     /// Archive format: `oci` (default) or `docker`.
     format: ImageFormat,
     /// `--build-arg` values passed to the build. Hashed (they change the image).
-    /// A key may not contain `=` — docker would re-split it and silently take a
+    /// A key may not contain `=`: docker would split it again and silently take a
     /// different name/value pair than the one written here.
     build_args: HashMap<String, String>,
     /// Build a specific stage (`--target`) of a multi-stage Dockerfile, i.e. the
     /// name in `FROM … AS <stage>`. Named `stage` rather than buildx's `target`
-    /// because a heph *target* is a different thing entirely.
+    /// because a *target* is something else in heph.
     #[spec(ty = hcore::htvalue::signature::ParamType::String)]
     stage: Option<String>,
     /// Output archive filename, relative to the target's package. Must be a bare
@@ -240,49 +236,48 @@ struct DockerBuildSpec {
     out: Option<String>,
     /// Target platforms (`--platform`), e.g. `["linux/amd64", "linux/arm64"]`.
     ///
-    /// Left empty, the builder's own default platform is resolved at parse time
-    /// (`docker buildx inspect --bootstrap`) and folded into the cache key —
-    /// otherwise an arm64 laptop and an amd64 CI runner would compute the same
-    /// key for different images and trade wrong-architecture artifacts through
-    /// the remote cache.
+    /// Left empty, the target depends on `//@heph/oci:platform`, which asks the
+    /// builder for its default platform (`docker buildx inspect --bootstrap`).
+    /// The answer is in the cache key. Otherwise an arm64 laptop and an amd64 CI
+    /// runner would compute the same key for different images, and the remote
+    /// cache would serve each an image of the wrong architecture.
     ///
-    /// Multi-platform builds need a container-driver builder — see `builder`;
-    /// the default daemon builder only builds one platform, and
-    /// `format = "docker"` cannot hold a manifest list at all.
+    /// Multi-platform builds need a container-driver builder (see `builder`).
+    /// The default daemon builder only builds one platform, and
+    /// `format = "docker"` cannot hold a manifest list.
     platforms: Vec<String>,
     /// The buildx builder to build on (`docker buildx --builder`), e.g. a
     /// `docker buildx create --name multi --driver docker-container` instance.
     /// Left unset, buildx's own current builder is used.
     ///
-    /// This is the attribute to reach for when a multi-platform build fails with
-    /// "Multi-platform build is not supported for the docker driver": the
-    /// default daemon builder cannot produce a manifest list, a
-    /// `docker-container` one can.
+    /// Set it when a multi-platform build fails with "Multi-platform build is not
+    /// supported for the docker driver": the default daemon builder cannot
+    /// produce a manifest list, a `docker-container` one can.
     ///
     /// ```python
     /// docker_build(name = "img", builder = "multi",
     ///           platforms = ["linux/amd64", "linux/arm64"])
     /// ```
     ///
-    /// It is a **hashed input**, and it is why `BUILDX_BUILDER` is stripped from
-    /// the build's environment: which builder runs decides the platforms, the
-    /// BuildKit version and the layer cache behind the image, so it has to be
-    /// stated in the BUILD file where it lands in the cache key — not inherited
-    /// from whichever shell happened to launch heph.
+    /// It is a **hashed input**. Which builder runs decides the platforms, the
+    /// BuildKit version and the layer cache behind the image. So it must be
+    /// stated in the BUILD file, where it is part of the cache key.
+    /// `BUILDX_BUILDER` from the shell that started heph is removed from the
+    /// build's environment.
     ///
-    /// What is hashed is the *name*. Two machines whose `multi` builders differ
-    /// still agree on the key, the same way they do for the `docker` version
-    /// itself; naming the builder narrows that gap, it does not close it.
+    /// Only the *name* is hashed. Two machines whose `multi` builders differ
+    /// still compute the same key, as they do when their `docker` versions
+    /// differ.
     #[spec(ty = hcore::htvalue::signature::ParamType::String)]
     builder: Option<String>,
     /// BuildKit build secrets, as raw `--secret` specs, e.g.
     /// `["id=token,env=TOKEN"]`, consumed in the Dockerfile via
     /// `RUN --mount=type=secret`.
     ///
-    /// The **spec string** is hashed; the secret's *value* is not, and cannot be
-    /// (it would land in the `HEPH_DEBUG_HASH` trace). So a Dockerfile whose
+    /// The **spec string** is hashed. The secret's *value* is not, and cannot be:
+    /// it would be written to the `HEPH_DEBUG_HASH` trace. So a Dockerfile whose
     /// output depends on the secret's contents is not hermetic: rotating
-    /// `TOKEN` does not invalidate the cache. Prefer secrets that gate *access*
+    /// `TOKEN` does not invalidate the cache. Prefer secrets that give *access*
     /// (a registry token) over ones that change the *result*.
     ///
     /// `src=` sources are rejected: the docker CLI resolves them against its own
@@ -291,17 +286,17 @@ struct DockerBuildSpec {
     /// `context`.
     secrets: Vec<String>,
     /// SSH forwarding, as raw `--ssh` specs, e.g. `["default"]`, consumed via
-    /// `RUN --mount=type=ssh`. Hashed as a string, with the same caveat as
-    /// `secrets` — what the agent gives the build is not part of the key. `src=`
+    /// `RUN --mount=type=ssh`. Hashed as a string, with the same limit as
+    /// `secrets`: what the agent gives the build is not part of the key. `src=`
     /// sources are rejected for the same reason.
     ssh: Vec<String>,
     /// BuildKit `--cache-from` refs (registry or inline), e.g.
-    /// `["type=registry,ref=reg/img:cache"]`. A build *optimization* — excluded
-    /// from the input hash, so changing it never busts the heph cache.
+    /// `["type=registry,ref=reg/img:cache"]`. A build *optimization*, excluded
+    /// from the input hash: changing it never invalidates heph's cache.
     cache_from: Vec<String>,
     /// BuildKit `--cache-to` refs, e.g.
     /// `["type=registry,ref=reg/img:cache,mode=max"]` or `["type=inline"]`.
-    /// A build optimization — excluded from the input hash.
+    /// A build optimization, excluded from the input hash.
     cache_to: Vec<String>,
     /// Caching for the built archive. Defaults to on for both the local and
     /// remote cache. `cache = False` disables both; the dict form
@@ -320,9 +315,9 @@ pub(crate) enum DockerfileSource {
     /// dep has to put it there.
     Path(String),
     /// A target that produces it, staged as this target's own dep input under
-    /// [`DOCKERFILE_ORIGIN`]. Its address is not hashed — the input's content
-    /// hash is what the key follows, so two targets producing identical bytes
-    /// are correctly one cache entry.
+    /// [`DOCKERFILE_ORIGIN`]. Its address is not hashed. The key follows the
+    /// input's content hash, so two targets that produce identical bytes share
+    /// one cache entry.
     Dep,
 }
 
@@ -334,8 +329,8 @@ const DOCKERFILE_ORIGIN: &str = "dockerfile";
 pub(crate) const PLATFORM_ORIGIN: &str = "builder_platform";
 
 /// The build-context subdirectory each platform's `context_by_platform` deps
-/// stage under, exported to the Dockerfile as `CTX_BY_PLATFORM`. Inside the
-/// context on purpose — unlike heph's own deps, the build has to read these.
+/// are staged under, exported to the Dockerfile as `CTX_BY_PLATFORM`. It is
+/// inside the context because the build must read these, unlike heph's own deps.
 const PLATFORM_CTX_PREFIX: &str = ".heph/ctx";
 
 /// Build arg naming [`PLATFORM_CTX_PREFIX`], so a Dockerfile never hardcodes
@@ -370,11 +365,11 @@ fn base_origin(name: &str) -> String {
 /// Stage each per-platform dep into the build context under its own platform
 /// prefix, by hard link.
 ///
-/// The deps unpack outside the context (one root per platform, so two variants
-/// of one target do not collide on a shared path), but the build has to *read*
-/// them — so they are linked into `<ws>/.heph/ctx/<platform>/…` here. Links, not
-/// copies: the bytes are already staged, and a binary per platform per image is
-/// exactly the thing not worth copying twice.
+/// The deps unpack outside the context, in one root per platform and group, so
+/// that two variants of one target do not collide on a shared path. But the
+/// build must *read* them, so they are linked into
+/// `<ws>/.heph/ctx/<platform>/…` here. A link avoids a second copy of files that
+/// are already staged, often one large binary per platform.
 fn link_platform_contexts(
     req: &ManagedRunRequest<'_, '_>,
     def: &DockerBuildDef,
@@ -390,8 +385,8 @@ fn link_platform_contexts(
             if let Some(parent) = dest.parent() {
                 std::fs::create_dir_all(parent).with_context(|| format!("create {parent:?}"))?;
             }
-            // Fall back to a copy when the link cannot be made (a different
-            // filesystem, or the sandbox already placed the file).
+            // Copy when the link cannot be made, for example across filesystems.
+            // A file that is already there stays.
             if std::fs::hard_link(&path, &dest).is_err() && !dest.exists() {
                 std::fs::copy(&path, &dest)
                     .with_context(|| format!("stage {path:?} into the context at {dest:?}"))?;
@@ -404,19 +399,19 @@ fn link_platform_contexts(
 /// Unpack root for every dep that must **not** be part of the build context.
 ///
 /// A dep with no `unpack_root` annotation materializes at the sandbox workspace
-/// dir — which is exactly what `run` hands buildx as the build context. That is
-/// right for `context` groups, whose whole purpose is to be in it, and wrong for
-/// everything else: heph's own plumbing would ship inside the user's image on a
-/// `COPY . /app`, and a `bases` layout (hundreds of MB) would be transferred to
-/// BuildKit as context bytes *on top of* being read through `--build-context`.
+/// dir, which `run` gives buildx as the build context. That is right for
+/// `context` groups and wrong for everything else. With a `COPY . /app`, heph's
+/// own files would be in the user's image. A `bases` layout (hundreds of MB)
+/// would be sent to BuildKit as context, although it is also read through
+/// `--build-context`.
 ///
-/// Worse than either, silently: whether the probe file exists at all depends on
-/// whether `platforms` is set, so adding `platforms = [...]` would change the
-/// built image's contents with no error and nothing to point at.
+/// The probe file exists only when `platforms` is not set. Inside the context,
+/// adding `platforms = [...]` would therefore change the contents of the image
+/// without an error.
 ///
-/// These land in `<sandbox>/exec_<root>` instead. Both consumers read absolute
-/// paths out of the dep's list file ([`dep_single_file`],
-/// [`resolve_named_contexts`]), so where they land is immaterial to them.
+/// These deps unpack in `<sandbox>/exec_<root>` instead. Both consumers read
+/// absolute paths out of the dep's list file ([`dep_single_file`],
+/// [`resolve_named_contexts`]), so they work with any unpack root.
 fn out_of_context_root(origin: &str) -> BTreeMap<String, String> {
     BTreeMap::from([("unpack_root".to_string(), format!("oci_{origin}"))])
 }
@@ -433,9 +428,9 @@ struct DockerBuildDef {
     /// Sorted for a stable hash.
     build_args: BTreeMap<String, String>,
     stage: Option<String>,
-    /// Platforms as written by the user. Empty means "whatever the builder
-    /// defaults to", which arrives at run time from the [`platform`] probe dep —
-    /// and reaches the cache key as that dep's content hash.
+    /// Platforms in their normalized spelling. Empty means the builder's
+    /// default. The run reads that from the probe dep ([`PLATFORM_ORIGIN`]), and
+    /// the cache key holds it as that dep's content hash.
     platforms: Vec<String>,
     /// The buildx builder (`--builder`), as written by the user. `None` means
     /// buildx's current builder.
@@ -447,8 +442,8 @@ struct DockerBuildDef {
     ssh: Vec<String>,
     /// `context` as `(group, how many deps it has)`, sorted by group.
     ///
-    /// Which deps is in no field: `hashin` binds each one's id (its group
-    /// here), selected output group and content (`docs/CACHE_KEYS.md`).
+    /// No field says which deps these are: `hashin` binds each one's id (its
+    /// group here), selected output group and content (`docs/CACHE_KEYS.md`).
     context: Vec<(String, usize)>,
     /// `context_by_platform` as `(platform, group, how many deps it has)`,
     /// sorted by platform then group. As [`context`](Self::context): a dep's
@@ -460,29 +455,14 @@ struct DockerBuildDef {
     /// address is for the run's errors. An input's id holds the name, so
     /// swapping two bases between their names moves the key.
     bases: Vec<(String, String)>,
-    /// Layer-cache sources — NOT hashed (build optimization only).
+    /// Layer-cache sources. NOT hashed (build optimization only).
     cache_from: Vec<String>,
-    /// Layer-cache destinations — NOT hashed.
+    /// Layer-cache destinations. NOT hashed.
     cache_to: Vec<String>,
 }
 
-/// Bump to invalidate cached builds when the output layout / arg recipe changes.
-///
-/// v2: build context rooted at the workspace dir (was the package dir), `SRC_*`
-/// build args, `--build-context` bases, and the resolved builder platform in the
-/// key. Every one of those changes what a given input set produces.
-///
-/// v3: the builder is selectable (`builder`) and hashed.
-///
-/// v4: platform strings are normalized before they reach the key, and
-/// `context_by_platform` adds per-platform deps plus the `CTX_BY_PLATFORM` build
-/// arg. Both change what a given input set produces.
-///
-/// v5: `context`, `context_by_platform` and `bases` hash the target *addresses*
-/// they map each name to, not just the names.
-///
-/// v6: the def hash no longer holds those addresses. Which content is read
-/// under which name is in the key by itself, through each dep's id.
+/// Bump it when a change to the output layout or to the build's arguments makes
+/// the same inputs produce something else. It invalidates every cached build.
 const DOCKER_BUILD_FORMAT_VERSION: u32 = 6;
 
 impl Hash for DockerBuildDef {
@@ -504,9 +484,8 @@ impl Hash for DockerBuildDef {
             bases,
             // Where BuildKit may reuse layers from: it changes how long a build
             // takes and can change the exported layer digests, but never what
-            // the image does. Changing one must not bust an otherwise-valid
-            // heph entry, and on a heph cache hit no build runs, so neither has
-            // an effect at all.
+            // the image does. Changing one must not invalidate a valid cache
+            // entry. On a cache hit no build runs, so neither has an effect.
             cache_from: _,
             cache_to: _,
         } = self;
@@ -516,9 +495,9 @@ impl Hash for DockerBuildDef {
                 "path".hash(state);
                 p.hash(state);
             }
-            // The address is deliberately absent: the dep's own hashout covers
-            // what it produced, and hashing the address too would split the
-            // cache on a rename that changes nothing.
+            // The address is not hashed: the dep's own hashout covers what it
+            // produced. With the address, a rename that changes nothing would
+            // give another key.
             DockerfileSource::Dep => "dep".hash(state),
         }
         out.hash(state);
@@ -526,8 +505,8 @@ impl Hash for DockerBuildDef {
         format.output_type().hash(state);
         build_args.hash(state);
         stage.hash(state);
-        // Order is significant here and only here: `--platform a,b` and
-        // `--platform b,a` order the manifest list's entries differently.
+        // Not sorted: `--platform a,b` and `--platform b,a` order the manifest
+        // list's entries differently.
         platforms.hash(state);
         builder.hash(state);
         secrets.hash(state);
@@ -550,8 +529,8 @@ impl Hash for DockerBuildDef {
     }
 }
 
-/// Uppercase a context group name into the `SRC_*` env/arg suffix, matching
-/// `exec`'s convention so one Dockerfile idiom works across drivers.
+/// Uppercase a context group name into the suffix of its `SRC_*` build arg, by
+/// the same rule as `exec`'s `SRC_*` variables.
 fn arg_key_segment(group: &str) -> String {
     group
         .chars()
@@ -579,8 +558,7 @@ fn src_arg_name(group: &str) -> String {
 /// without a docker daemon. `argv[0]` is the docker binary.
 ///
 /// `src_args` and `named_contexts` are resolved at run time (they name paths
-/// inside the sandbox), so they arrive as parameters rather than living on the
-/// def.
+/// inside the sandbox), so they are parameters and not fields of the def.
 #[expect(
     clippy::too_many_arguments,
     reason = "pure argv assembly: every parameter is a distinct part of the command line, and \
@@ -623,9 +601,9 @@ fn build_argv(
         argv.push("--target".to_string());
         argv.push(stage.clone());
     }
-    // An explicit `platforms` wins; otherwise the probe dep's answer, so the
-    // argv states exactly what the key hashed rather than re-deriving it from
-    // whatever the builder happens to default to now.
+    // An explicit `platforms` wins. Otherwise the argv states the probe dep's
+    // answer, which is what the key hashed. The builder's default can have
+    // changed since the probe ran.
     let platform = if def.platforms.is_empty() {
         probed_platform.map(str::to_string)
     } else {
@@ -635,7 +613,7 @@ fn build_argv(
         argv.push("--platform".to_string());
         argv.push(platform);
     }
-    // BTreeMaps iterate sorted → deterministic argv.
+    // A `BTreeMap` iterates in sorted order, so the argv is deterministic.
     for (name, path) in named_contexts {
         argv.push("--build-context".to_string());
         argv.push(format!("{name}={path}"));
@@ -703,7 +681,7 @@ pub(crate) fn parse_builder_platform(inspect_out: &str) -> anyhow::Result<String
 
 /// Reject a `secret`/`ssh` spec whose source is a host file path. The docker CLI
 /// resolves `src=` against its own cwd, so the file is read from outside the
-/// sandbox and never enters the input hash — a build that depends on it is not
+/// sandbox and never enters the input hash. A build that depends on it is not
 /// reproducible on another machine.
 fn ensure_no_src_source(kind: &str, specs: &[String]) -> anyhow::Result<()> {
     for spec in specs {
@@ -817,11 +795,12 @@ impl ManagedDriver for Driver {
             .collect::<anyhow::Result<Vec<_>>>()
             .context("`platforms`")?;
 
-        // Every failure below is a hard parse error naming the fix. The one
-        // outcome that must never ship is silently dropping a platform's deps:
-        // that removes a binary from an image with no signal at all.
-        // Checked before the per-entry loop: with no `platforms` every entry is
-        // "not in platforms", which is a true but useless thing to say.
+        // Every failure below is a hard parse error that names the fix. Silently
+        // dropping a platform's deps would remove a binary from an image without
+        // a signal.
+        // This check comes before the loop over the entries. With no `platforms`,
+        // the loop would say that an entry is not in `platforms`, which is true
+        // but does not help.
         anyhow::ensure!(
             spec.context_by_platform.is_empty() || !platforms.is_empty(),
             "`context_by_platform` requires an explicit `platforms = [...]`: the builder's \
@@ -868,18 +847,16 @@ impl ManagedDriver for Driver {
             );
         }
 
-        // With no explicit `platforms` the builder picks, so ask it which one and
-        // put the answer in the key — otherwise two hosts with different default
-        // platforms compute the same key for different images.
+        // An empty `builder` is the same as an unset one.
         let builder = spec.builder.filter(|b| !b.is_empty());
 
         // Build-context inputs: every file these targets produce lands in the
-        // sandbox at its workspace-relative path, and the workspace root is the
-        // build context — so a dep from any package is reachable.
+        // sandbox at its workspace-relative path. The workspace root is the
+        // build context, so a dep from any package is reachable.
         let mut inputs: Vec<Input> = Vec::new();
 
-        // `dockerfile = ":target"` is a dep in its own right, so the user does
-        // not have to also list it in `context` and spell the path it lands at.
+        // `dockerfile = ":target"` is a dep of its own, so the user does not have
+        // to list it in `context` too and write the path it is staged at.
         if let Some(r#ref) = dockerfile_ref {
             inputs.push(Input {
                 dep_name: String::new(),
@@ -892,10 +869,11 @@ impl ManagedDriver for Driver {
                 runtime: true,
             });
         }
-        // With no explicit `platforms` the builder picks, and nothing else in
-        // the key varies by platform — so depend on the probe target and let its
-        // content hash carry the answer. An explicit `platforms` needs no probe
-        // and declares no dep.
+        // With no explicit `platforms` the builder picks one, and nothing else in
+        // the key varies by platform. So this target depends on the probe target,
+        // and the probe's content hash puts the answer in the key. Otherwise two
+        // hosts with different default platforms would compute the same key for
+        // different images. An explicit `platforms` needs no probe and no dep.
         if platforms.is_empty() {
             let probe = super::platform::addr_for(builder.as_deref());
             inputs.push(Input {
@@ -912,7 +890,7 @@ impl ManagedDriver for Driver {
         }
 
         // Per-platform context deps: staged under their own platform prefix, so
-        // two variants of one target no longer collide on a shared path.
+        // that two variants of one target do not collide on a shared path.
         let mut platform_contexts: Vec<(String, String, usize)> = Vec::new();
         for (platform, groups) in &pbp {
             let mut names: Vec<&String> = groups.keys().collect();
@@ -926,7 +904,6 @@ impl ManagedDriver for Driver {
                         r#ref,
                         mode: InputMode::Standard,
                         origin: InputOrigin::Unspecified,
-                        // Inside the context, under the platform's own prefix.
                         // Outside the context: unpacking two variants of one
                         // target at their shared workspace-relative path would
                         // collide. `run` links them into the context under
@@ -1079,9 +1056,9 @@ impl ManagedDriver for Driver {
         let def = req.request.target.def_de::<DockerBuildDef>().clone();
         let pkg_dir = req.sandbox_pkg_dir.clone();
         // The build context root is the sandbox *workspace* dir, not the package
-        // dir: a `context` dep from another package materializes at its own
-        // workspace-relative path, and a package-rooted context would not see
-        // it. Dockerfile `COPY` paths are therefore workspace-relative.
+        // dir. A `context` dep from another package materializes at its own
+        // workspace-relative path, and a context rooted at the package would not
+        // see it. Dockerfile `COPY` paths are therefore workspace-relative.
         let context_dir = req.sandbox_ws_dir.clone();
 
         let dockerfile_full = match &def.dockerfile {
@@ -1100,18 +1077,18 @@ impl ManagedDriver for Driver {
             }
         };
 
-        // `parse` declared both of these in the package dir, and that is where
-        // they have to end up for collection to find them.
+        // `parse` declared both of these in the package dir, so the engine
+        // collects them from there.
         let out_name = basename(&def.out)?;
         let final_tar = pkg_dir.join(out_name);
         let digest_path = pkg_dir.join(basename(&def.digest_out)?);
 
-        // The build writes the archive *outside* the workspace dir, then it is
-        // moved into place below. The workspace dir is the build context, so
-        // building straight into it would put the archive inside the context
-        // that produces it: a wildcard `COPY` would pull the in-progress image
-        // into the image, and BuildKit would be walking a tree the build is
-        // still growing. Same reason the metadata file lands out here.
+        // The build writes the archive *outside* the workspace dir, and it is
+        // moved into place below. The workspace dir is the build context. An
+        // archive written there would be inside the context that produces it: a
+        // wildcard `COPY` would copy the unfinished image into the image, and
+        // BuildKit would walk a tree that the build still writes to. The
+        // metadata file is outside for the same reason.
         let build_tar = req.sandbox_dir.join(out_name);
         let metadata_file = req.sandbox_dir.join("oci-metadata.json");
 
@@ -1179,18 +1156,17 @@ impl ManagedDriver for Driver {
 
 /// Turn a `docker buildx build` failure into one the user can act on.
 ///
-/// BuildKit's own message stays in the target's log — it is usually the
-/// specific one, and the failure box shows it — and the heph-side remedy is
-/// layered on top for the two failures whose fix lives in
-/// the BUILD file rather than in the Dockerfile.
+/// BuildKit's own message stays in the target's log, and the failure box shows
+/// it. This adds the remedy for failures whose fix is in the BUILD file or in
+/// the builder, not in the Dockerfile.
 fn build_error_hint(e: anyhow::Error, def: &DockerBuildDef, addr: &str) -> anyhow::Error {
     let text = failure_text(&e);
 
     // The `docker` driver (a plain daemon builder without the containerd image
-    // store) has no file exporters at all: it can only load or push into the
-    // daemon. `docker_build` always writes an archive, so on such a builder *every*
-    // build fails, whatever `format` says — and BuildKit's message names the
-    // exporter without saying how to get one.
+    // store) has no file exporters: it can only load or push into the daemon.
+    // `docker_build` always writes an archive, so on such a builder *every* build
+    // fails, whatever `format` says. BuildKit's message names the exporter but
+    // does not say how to get one.
     if text.contains("exporter is not supported for the docker driver") {
         let fix = match &def.builder {
             Some(b) => format!(
@@ -1211,10 +1187,9 @@ fn build_error_hint(e: anyhow::Error, def: &DockerBuildDef, addr: &str) -> anyho
     if def.platforms.len() <= 1 {
         return e.context(format!("docker_build {addr}"));
     }
-    // The two ways a multi-platform build fails that a single-platform one
-    // cannot: the builder does not do them at all, and a single-instance base
-    // has no manifest for the other platforms. Both read as an opaque BuildKit
-    // error otherwise.
+    // Only a multi-platform build fails in these two ways: the builder does not
+    // support it, or a base of one platform has no manifest for the others.
+    // BuildKit's error explains neither.
     let bases = if def.bases.is_empty() {
         String::new()
     } else {
@@ -1246,27 +1221,27 @@ fn build_error_hint(e: anyhow::Error, def: &DockerBuildDef, addr: &str) -> anyho
 
 /// Host env vars forwarded to `docker`. Everything else is cleared
 /// (`proc_exec::Spec` populates a cleared environment from this list), so a
-/// stray `BUILDX_BUILDER` or `SOURCE_DATE_EPOCH` cannot change the image behind
-/// the cache key's back.
+/// stray `BUILDX_BUILDER` or `SOURCE_DATE_EPOCH` cannot change the image without
+/// changing the cache key.
 ///
 /// What is passed and why:
-/// - `PATH` — resolve the `docker` binary and the credential helpers it execs
+/// - `PATH`: finds the `docker` binary and the credential helpers it execs
 ///   (`docker-credential-*`).
-/// - `HOME`, `DOCKER_CONFIG`, `REGISTRY_AUTH_FILE`, `XDG_RUNTIME_DIR` — locate
-///   the registry credentials. Auth decides whether a pull/push is permitted,
-///   never what the resulting bytes are, so it is deliberately not hashed.
-/// - `DOCKER_HOST`, `DOCKER_CONTEXT` — which daemon to talk to. Hashed via
-///   [`DockerBuildDef::builder_platform`] instead of directly: what matters for the
-///   artifact is the platform the selected builder produces, not its address.
-/// - TLS/proxy vars — needed on hosts behind a MITM proxy or with a non-default
-///   CA bundle, exactly as `plugin-nix` passes them.
+/// - `HOME`, `DOCKER_CONFIG`, `REGISTRY_AUTH_FILE`, `XDG_RUNTIME_DIR`: locate
+///   the registry credentials. They decide whether a pull or push is permitted,
+///   never what the resulting bytes are, so they are not hashed.
+/// - `DOCKER_HOST`, `DOCKER_CONTEXT`: which daemon to talk to. They are not
+///   hashed here: what matters for the artifact is the platform the selected
+///   builder produces, not its address. That platform is in the key, from
+///   `platforms` or from the probe target, which hashes both variables.
+/// - TLS and proxy variables: needed on hosts behind a TLS-intercepting proxy or
+///   with a non-default CA bundle. `plugin-nix` passes them too.
 ///
-/// Deliberately NOT passed: `BUILDX_BUILDER`, `BUILDKIT_HOST`,
-/// `DOCKER_DEFAULT_PLATFORM`, `SOURCE_DATE_EPOCH`, `DOCKER_BUILDKIT` — each
-/// changes the output while the def hash stays put. A user who needs one of
-/// these wants a spec field, not an ambient variable: `BUILDX_BUILDER` has one
-/// (`builder`), which is hashed, and `DOCKER_DEFAULT_PLATFORM` is what
-/// `platforms` is for.
+/// NOT passed: `BUILDX_BUILDER`, `BUILDKIT_HOST`, `DOCKER_DEFAULT_PLATFORM`,
+/// `SOURCE_DATE_EPOCH`, `DOCKER_BUILDKIT`. Each changes the output but not the
+/// def hash. A user who needs one of these needs a spec field, not an ambient
+/// variable. `builder`, which is hashed, replaces `BUILDX_BUILDER`, and
+/// `platforms` replaces `DOCKER_DEFAULT_PLATFORM`.
 fn passthrough_oci_env() -> Vec<(OsString, OsString)> {
     let mut out = Vec::new();
     for name in &[
@@ -1294,14 +1269,13 @@ fn passthrough_oci_env() -> Vec<(OsString, OsString)> {
     out
 }
 
-/// How much of a failed tool's stderr is quoted in the error. The full stream
-/// was already relayed to the user's terminal; the error only needs enough tail
-/// to name the cause without pasting a multi-megabyte BuildKit log into the
-/// failure registry.
+/// How much of a failed tool's output the error keeps. The run's log holds each
+/// log stream whole. The error only needs enough of the end to name the cause,
+/// and BuildKit can write megabytes.
 const ERR_TAIL_BYTES: usize = 8 * 1024;
 
-/// Ring buffer holding the last [`ERR_TAIL_BYTES`] bytes of a stream. Bounded so
-/// a chatty build cannot grow the driver's memory with a log nobody will read.
+/// Holds the last [`ERR_TAIL_BYTES`] bytes of a stream. It is bounded, so a
+/// build with much output cannot grow the driver's memory.
 #[derive(Default)]
 struct TailBuf {
     buf: Vec<u8>,
@@ -1328,22 +1302,22 @@ impl TailBuf {
     }
 }
 
-/// Spawn a host tool, relay its output to the user, and wait for it — killing
-/// the child if the request is cancelled.
+/// Spawn a host tool, relay its output to the user, and wait for it. The child
+/// is killed if the request is cancelled.
 ///
-/// This goes through `hproc::proc_exec` rather than `std::process::Command` for
-/// four reasons, all of which a container build makes acute: the child is
-/// `SIGKILL`ed on cancel (a detached `docker buildx` would otherwise keep
-/// streaming into a sandbox the cleaner is deleting, and park runtime shutdown
-/// until it finished), the environment is cleared and explicitly repopulated,
-/// the working directory is explicit, and the wait does not ride the
-/// `spawn_blocking` waker that `hcore::blocking` documents as lossy on macOS.
+/// This uses `hproc::proc_exec` and not `std::process::Command` for three
+/// reasons:
+/// - A cancel interrupts the child, and then kills it with `SIGKILL`. A `docker
+///   buildx` left running would keep writing into a sandbox that the cleaner
+///   deletes, and would block the shutdown of the runtime until it finished.
+/// - The environment is cleared and explicitly repopulated.
+/// - The working directory is explicit.
 ///
 /// Only the `streams` that are log reach `io`, as they arrive and in arrival
-/// order; a data stream (an `inspect`'s answer) is never the run's log.
+/// order. A data stream (an `inspect`'s answer) is never the run's log.
 ///
-/// Returns captured stdout — for every command here a short answer or status
-/// line, while BuildKit's megabytes of progress go to stderr.
+/// Returns the captured stdout. For every command here that is a short answer or
+/// status line: BuildKit writes its megabytes of progress to stderr.
 pub(crate) async fn run_tool(
     argv: Vec<String>,
     cwd: &Path,
@@ -1366,7 +1340,7 @@ pub(crate) async fn run_tool(
         stdout: proc_exec::StdioSpec::Piped,
         stderr: proc_exec::StdioSpec::Piped,
         // setsid: buildx forks helper processes (and the docker CLI forks
-        // credential helpers); the supervisor's killpg needs the whole group.
+        // credential helpers), and a cancel must signal the whole group.
         setsid: true,
         ctty: false,
     };
@@ -1381,9 +1355,10 @@ pub(crate) async fn run_tool(
     let mut err_tail = TailBuf::default();
     let mut captured = Vec::new();
 
-    // `drive` waits on its own task (the cancellation escalation, SIGINT →
-    // grace → SIGKILL, rides inside it) and bounds the drain once the child
-    // exits, so a helper buildx left holding the pipe cannot hold the run.
+    // `drive` waits for the child in a task of its own. On a cancel that task
+    // sends SIGINT, and SIGKILL after a grace period. Once the child exits,
+    // `drive` bounds the drain, so a helper that buildx leaves behind with the
+    // pipe open cannot keep the run from ending.
     let wait_res = io
         .drive(handle, streams, ctoken, |stream, chunk| match stream {
             proc_exec::StreamId::Stdout => {
@@ -1411,14 +1386,13 @@ pub(crate) async fn run_tool(
         } else {
             (tail, streams.stderr)
         };
-        // The tool's output is in the target's log — the engine's, under
-        // `log_capture`, or the plugin's own `log.txt`, returned as the
-        // failure's `Log` artifact — and the failure box renders its tail, the
-        // same shape an `exec` target's failure has. Pasting it into the
-        // message as well printed BuildKit's whole progress inline with the
-        // error. Only an own log that could not be opened, or a tail from a
-        // stream that is not log (a failed `inspect`'s stdout), leaves the
-        // message as the one place the output survives.
+        // The tool's output is in the target's log, and the failure box shows
+        // the end of it, as for an `exec` target. That log is the engine's
+        // under `log_capture`, and otherwise the plugin's own `log.txt`,
+        // returned as the failure's `Log` artifact. With the output in the
+        // message too, BuildKit's progress would be printed twice. The message
+        // holds it only when it is in no log: the plugin's own log could not be
+        // opened, or the stream is not log (a failed `inspect`'s stdout).
         let log = io.log_artifact();
         let failed = ToolFailed {
             what,
@@ -1437,9 +1411,9 @@ pub(crate) async fn run_tool(
     Ok(String::from_utf8_lossy(&captured).into_owned())
 }
 
-/// A host tool exited non-zero. Its output is in the target's log; the tail is
-/// kept here, out of the message, so [`build_error_hint`] can still recognise
-/// BuildKit's failure without the error reprinting the log.
+/// A host tool exited non-zero. Its output is in the target's log. The tail is
+/// kept here, out of the message, so that [`build_error_hint`] can recognise
+/// BuildKit's failure and the error does not print the log again.
 #[derive(Debug)]
 pub(crate) struct ToolFailed {
     what: &'static str,
@@ -1470,10 +1444,9 @@ fn failure_text(e: &anyhow::Error) -> String {
     }
 }
 
-/// Turn the bare `No such file or directory` a missing tool produces into
-/// something the reader can act on. `docker` is a host capability
-/// heph does not install, so "not found" is a routine first-run state, not an
-/// internal error.
+/// Turn the bare `No such file or directory` of a missing tool into an error the
+/// reader can act on. heph does not install `docker`, so on a first run it is
+/// often missing.
 fn missing_tool_error(e: std::io::Error, bin: &str, what: &str) -> anyhow::Error {
     if e.kind() == std::io::ErrorKind::NotFound {
         let hint = match Path::new(bin).file_name().and_then(|n| n.to_str()) {
@@ -1500,12 +1473,11 @@ fn resolve_src_args(
     let mut by_group: BTreeMap<String, Vec<String>> = BTreeMap::new();
     // Per-platform groups: paths are relative to the platform prefix, not to the
     // context, so one `SRC_<GROUP>` works for every platform and the Dockerfile
-    // joins it with `TARGETPLATFORM`. That requires the group to produce the
-    // same paths everywhere — one target built two ways, the usual case — so
-    // disagreement is an error rather than a silently platform-dependent arg.
+    // joins it with `TARGETPLATFORM`. The group must therefore produce the same
+    // paths on every platform, as one target built two ways does. Different
+    // paths are an error, because one arg cannot hold both.
     let mut by_platform_group: BTreeMap<String, BTreeMap<String, Vec<String>>> = BTreeMap::new();
-    // The ids are enumerated from the def, which records every group, rather
-    // than decoded back out of the inputs.
+    // The def records every group, so no id needs to be decoded.
     for (platform, group, _) in &def.platform_contexts {
         let root = req
             .sandbox_dir
@@ -1532,7 +1504,8 @@ fn resolve_src_args(
     let mut args: BTreeMap<String, String> = by_group
         .into_iter()
         .map(|(group, mut paths)| {
-            // Stable order: the arg feeds the build and therefore the image.
+            // Sorted, because the arg is an input of the build and so of the
+            // image.
             paths.sort();
             (src_arg_name(&group), paths.join(" "))
         })
@@ -1559,8 +1532,8 @@ fn resolve_src_args(
             args.insert(src_arg_name(&group), joined);
         }
     }
-    // Only when there is something to select: a target with no per-platform
-    // groups should not carry a build arg naming a directory it never staged.
+    // A target with no per-platform groups has staged no such directory, so it
+    // gets no build arg that names it.
     if has_platform_groups {
         args.insert(
             PLATFORM_CTX_ARG.to_string(),
@@ -1572,8 +1545,8 @@ fn resolve_src_args(
 
 /// Resolve each `bases` entry to a `--build-context <name>=oci-layout://<dir>`
 /// value. The dep must have materialized an OCI layout *directory* (what
-/// `oci_pull(layout = True)` produces) — buildx's `oci-layout://` reads a layout
-/// tree, not a tar archive.
+/// `oci_pull(layout = True)` produces), because buildx's `oci-layout://` reads a
+/// layout tree, not a tar archive.
 fn resolve_named_contexts(
     req: &ManagedRunRequest<'_, '_>,
     def: &DockerBuildDef,
@@ -1583,8 +1556,8 @@ fn resolve_named_contexts(
         let paths = dep_files(req, &base_origin(name))?;
         let attr = format!("`bases` entry {name:?}");
         anyhow::ensure!(!paths.is_empty(), "{attr} produced no files in the sandbox");
-        // Not `layout_path`: buildx reads a layout tree, so the single archive
-        // that one also accepts is refused here.
+        // Not `layout_path`, which also accepts a single archive: buildx only
+        // reads a layout tree.
         let dir = only_layout(&paths, &attr, dep)?.with_context(|| {
             format!(
                 "{attr} is not an OCI layout directory: no `oci-layout` file among {} staged \
@@ -1659,8 +1632,8 @@ exit 0
         )
     }
 
-    /// `parse` on a driver wired to a fake docker — the builder probe must not
-    /// need a real daemon.
+    /// `parse` on a driver that runs a fake docker, so that no test needs a real
+    /// daemon.
     async fn parse_in(
         sandbox: &Sandbox,
         addr: &str,
@@ -1691,9 +1664,9 @@ exit 0
         assert!(format!("{err:#}").contains("Platforms"), "got: {err:#}");
     }
 
-    /// The same machine has several accepted spellings. Carrying them verbatim
-    /// meant two cache entries for one image — and, once deps stage by platform,
-    /// a directory name a Dockerfile expanding `TARGETPLATFORM` could not find.
+    /// The same platform has several accepted spellings. Without this, two
+    /// spellings give two cache entries for one image, and per-platform deps are
+    /// staged in a directory that a Dockerfile's `TARGETPLATFORM` does not name.
     #[test]
     fn platform_spellings_normalize_to_one() {
         for (raw, want) in [
@@ -1707,8 +1680,8 @@ exit 0
             // A real variant is not a default and must survive.
             ("linux/arm/v7", "linux/arm/v7"),
             ("linux/amd64", "linux/amd64"),
-            // Unknown but well-formed: heph carries the user's own word rather
-            // than guessing, since BuildKit accepts platforms we have not heard of.
+            // Unknown but well-formed: heph keeps the user's own word, because
+            // BuildKit accepts platforms that heph does not know.
             ("linux/riscv64", "linux/riscv64"),
             ("windows/amd64", "windows/amd64"),
         ] {
@@ -1813,7 +1786,7 @@ exit 0
     }
 
     /// Renaming a dep, or moving it to another package, keeps the def hash.
-    /// The names the consumer gives, and how many deps each holds, do not.
+    /// Changing a name the consumer gives, or how many deps it holds, moves it.
     #[tokio::test]
     async fn the_deps_stay_out_of_the_hash() {
         let build = built_from(":df", [":x", ":y"], [":p", ":q"], [":amd", ":arm"]).await;
@@ -1898,8 +1871,8 @@ exit 0
         assert_eq!(argv.last().expect("last"), "/sbx/ws");
     }
 
-    /// With no explicit `platforms`, the argv states the platform the hash
-    /// promised rather than letting the builder pick again at run time.
+    /// With no explicit `platforms`, the argv states the platform that was
+    /// hashed. Without this, the builder would pick again at run time.
     #[test]
     fn build_argv_passes_the_resolved_builder_platform() {
         let def = DockerBuildDef {
@@ -2010,14 +1983,13 @@ exit 0
             None,
         );
         assert!(argv.join(" ").contains("type=docker,dest=/c/img.tar"));
-        // `format` selects the exporter and nothing else: the build context is
-        // the workspace root for a docker-format image exactly as for an OCI
-        // one, so `COPY` paths mean the same thing under both.
+        // `format` only selects the exporter. The build context is the workspace
+        // root for both formats, so `COPY` paths mean the same under both.
         assert_eq!(argv.last().expect("last"), "/c");
     }
 
-    /// Metadata without `containerimage.digest` fails loudly rather than writing
-    /// an empty digest output.
+    /// Metadata without `containerimage.digest` is an error, not an empty digest
+    /// output.
     #[test]
     fn parse_metadata_digest_extracts_containerimage_digest() {
         let meta = r#"{"containerimage.digest":"sha256:abc","image.name":"x"}"#;
@@ -2084,9 +2056,9 @@ exit 0
     }
 
     /// With no explicit `platforms`, the image depends on the probe target, and
-    /// the platform reaches the key as that dep's content hash. Without the dep
+    /// the platform reaches the key as that dep's content hash. Without the dep,
     /// an arm64 host and an amd64 host compute the same key for different image
-    /// bytes — the remote key carries no arch segment.
+    /// bytes, because the remote key has no segment for the architecture.
     #[tokio::test]
     async fn empty_platforms_depends_on_the_probe() {
         let sbx = Sandbox::new("app");
@@ -2102,10 +2074,10 @@ exit 0
         assert!(probe.runtime, "run() reads the platform out of it");
     }
 
-    /// Deps that are not `context` must land outside the build context. Without
-    /// an unpack root they materialize at the sandbox ws dir, which is what
-    /// buildx is handed as the context — so heph's probe file and a base layout
-    /// (hundreds of MB) would both ride into the user's build.
+    /// Deps that are not `context` must be staged outside the build context.
+    /// Without an unpack root they materialize at the sandbox workspace dir,
+    /// which buildx gets as the context. heph's probe file and a base layout
+    /// (hundreds of MB) would then both be sent to the user's build.
     #[tokio::test]
     async fn non_context_deps_stay_out_of_the_build_context() {
         let sbx = Sandbox::new("app");
@@ -2163,8 +2135,8 @@ exit 0
     #[tokio::test]
     async fn explicit_platforms_skips_the_probe() {
         let sbx = Sandbox::new("app");
-        // No fake installed under this name: were `parse` still shelling out,
-        // this would fail to spawn rather than pass.
+        // No fake is installed under this name, so a `parse` that ran docker
+        // would fail to spawn it.
         let d = Driver::with_binary(sbx.dir.path().join("absent-docker").to_string_lossy());
         let resp = d
             .parse(
@@ -2191,9 +2163,9 @@ exit 0
         );
     }
 
-    /// `builder` reaches buildx as `--builder`. Without it a multi-platform
-    /// build is stuck with whatever builder the shell happens to have selected,
-    /// which is exactly what the cleared environment forbids.
+    /// `builder` reaches buildx as `--builder`. Without it, a multi-platform
+    /// build can only use buildx's current builder, because the cleared
+    /// environment holds no `BUILDX_BUILDER`.
     #[test]
     fn build_argv_selects_the_named_builder() {
         let def = DockerBuildDef {
@@ -2227,9 +2199,9 @@ exit 0
         assert!(argv.join(" ").contains("--builder multi"), "{argv:?}");
     }
 
-    /// Two builders can produce different images from the same context — a
-    /// different BuildKit, a different default platform, a different layer
-    /// cache — so they must not share a cache entry.
+    /// Two builders can produce different images from the same context, because
+    /// their BuildKit, default platform or layer cache differs. So they must not
+    /// share a cache entry.
     #[tokio::test]
     async fn hash_differs_per_builder() {
         let sbx = Sandbox::new("app");
@@ -2336,9 +2308,9 @@ exit 0
         assert_eq!(inputs, want.into());
     }
 
-    /// `|` is legal in a group's name and in a platform, so the ids must not
-    /// rest on it: two deps under one id are one set, and trading their
-    /// contents would be served the old image.
+    /// `|` is legal in a group's name and in a platform, so it cannot be all that
+    /// separates them in an id. Two deps under one id are one set: after they
+    /// trade their contents, the cache would still serve the old image.
     #[test]
     fn a_platform_and_a_group_make_an_id_of_their_own() {
         assert_ne!(
@@ -2351,8 +2323,8 @@ exit 0
         );
     }
 
-    /// `SRC_<GROUP>` lists what the group's deps staged by path, whatever order
-    /// they were staged in: the key does not hold it.
+    /// `SRC_<GROUP>` lists the paths of the group's deps in sorted order. The key
+    /// does not hold the order they were staged in.
     #[tokio::test]
     async fn a_groups_src_arg_is_sorted() {
         let sbx = Sandbox::new("app");
@@ -2403,9 +2375,9 @@ exit 0
     }
 
     /// Two variants of one target produce the same workspace-relative path, so
-    /// they cannot both sit in `context`. Per-platform deps stage under their
-    /// own prefix, and the platform is in the origin id: trading two platforms'
-    /// deps changes the image.
+    /// they cannot both be in `context`. Per-platform deps are staged under their
+    /// own prefix. The platform is in the origin id, because trading the deps of
+    /// two platforms changes the image.
     #[tokio::test]
     async fn per_platform_deps_stage_under_their_platform() {
         let sbx = Sandbox::new("app");
@@ -2445,7 +2417,7 @@ exit 0
     }
 
     /// Adding or removing a platform changes the staged layout buildx sees, so
-    /// it must bust the key even when every dep is otherwise identical.
+    /// it must change the key even when every dep is otherwise identical.
     #[tokio::test]
     async fn the_platform_key_set_is_hashed() {
         let sbx = Sandbox::new("app");
@@ -2494,8 +2466,8 @@ exit 0
         .await;
         assert!(err.contains("not in `platforms`"), "got: {err}");
 
-        // A platform being built with no deps declared: without this the build
-        // fails on one leg of the fan-out, deep in a BuildKit log.
+        // A platform being built with no deps declared. Without this error, the
+        // build of that one platform fails, and only BuildKit's log says why.
         let err = parse_err(
             &sbx,
             "//app:img",
@@ -2568,7 +2540,7 @@ exit 0
         );
     }
 
-    /// Build args, in contrast, DO change the image → different hash.
+    /// Build args change the image, so they change the hash.
     #[tokio::test]
     async fn build_args_affect_hash() {
         let sbx = Sandbox::new("app");
@@ -2592,7 +2564,7 @@ exit 0
     }
 
     /// Reordering `secrets` produces the same image, so it must produce the same
-    /// key — otherwise an edit that changes nothing forces a full rebuild.
+    /// key. Otherwise an edit that changes nothing forces a full rebuild.
     #[tokio::test]
     async fn secret_order_does_not_affect_hash() {
         let sbx = Sandbox::new("app");
@@ -2657,8 +2629,8 @@ exit 0
         assert!(err.contains("absolute"), "got: {err}");
     }
 
-    /// `src=` reads a host file the docker CLI resolves against its own cwd —
-    /// outside the sandbox and outside the hash.
+    /// `src=` reads a host file that the docker CLI resolves against its own cwd.
+    /// The file is outside the sandbox and not in the hash.
     #[tokio::test]
     async fn parse_rejects_a_secret_with_a_src_source() {
         let sbx = Sandbox::new("app");
@@ -2677,7 +2649,7 @@ exit 0
         assert!(err.contains("src="), "got: {err}");
     }
 
-    /// docker would re-split `A=B=C` and take a different pair than written.
+    /// docker would split `A=B=C` again and take a different pair than written.
     #[tokio::test]
     async fn parse_rejects_a_build_arg_key_containing_eq() {
         let sbx = Sandbox::new("app");
@@ -2756,8 +2728,8 @@ exit 0
 
     /// A `bases` dep is staged as the *files* of an OCI layout, never as a
     /// directory entry, so the build context has to be recovered from the
-    /// layout's `oci-layout` marker. Resolving it to the first staged path
-    /// instead hands buildx a file, and every `FROM <base>` build fails.
+    /// layout's `oci-layout` marker. With the first staged path instead, buildx
+    /// would get a file, and every `FROM <base>` build would fail.
     #[tokio::test]
     async fn run_points_a_base_context_at_the_layout_directory() {
         let sbx = Sandbox::new("app");
@@ -2820,9 +2792,9 @@ exit 0
         );
     }
 
-    /// A `bases` entry naming a group of two images used to build on whichever
-    /// the group listed first. The key does not bind that order, so swapping
-    /// them served the old build.
+    /// A `bases` entry may not name a `group` of two images. Building on the one
+    /// the group lists first would be wrong: the key does not bind that order,
+    /// so after a swap the cache would serve the old build.
     #[tokio::test]
     async fn run_refuses_a_base_with_two_layouts() {
         let sbx = Sandbox::new("app");
@@ -2860,8 +2832,9 @@ exit 0
         assert_refuses_two_layouts(&format!("{err:#}"), "`bases` entry \"base\"", "//app:both");
     }
 
-    /// A base that is not a layout at all (a `docker_build` tar, say) must say so
-    /// rather than handing buildx a path it will fail on deep inside.
+    /// A base that is not a layout, such as a `docker_build` tar, is an error that
+    /// says so. Without this, buildx gets the path and fails on it with an error
+    /// that does not name the cause.
     #[tokio::test]
     async fn run_rejects_a_base_that_is_not_a_layout() {
         let sbx = Sandbox::new("app");
@@ -2904,9 +2877,8 @@ exit 0
         );
     }
 
-    /// Drive `run()` end to end against a fake docker: the build is invoked, the
-    /// digest is read back out of the metadata file, and it lands in the digest
-    /// output.
+    /// `run()` end to end against a fake docker: it invokes the build, reads the
+    /// digest from the metadata file, and writes it to the digest output.
     #[tokio::test]
     async fn run_builds_and_writes_the_digest_output() {
         let sbx = Sandbox::new("app");
@@ -2938,10 +2910,10 @@ exit 0
         );
     }
 
-    /// The builder's progress has to land in the target's `log.txt`: that file is
-    /// what the engine collects, what the failure box renders a tail of, and what
-    /// `heph log` serves. The live `stdout`/`stderr` sinks are `None` outside an
-    /// interactive run, so without this the whole build log goes nowhere.
+    /// The builder's progress must be written to the target's `log.txt`. The
+    /// engine collects that file, the failure box shows its tail, and `heph log`
+    /// serves it. The live `stdout`/`stderr` sinks are `None` outside an
+    /// interactive run, so without this the whole build log is lost.
     #[tokio::test]
     async fn run_writes_the_tool_output_to_the_target_log() {
         let sbx = Sandbox::new("app");
@@ -2976,10 +2948,10 @@ exit 0
         );
     }
 
-    /// A non-zero exit is a `ProcessFailed` over the target's log: the BuildKit
-    /// message reaches the user as the failure's log tail, the same shape an
-    /// `exec` target's failure has — not pasted into the error message, which
-    /// printed the whole build progress inline with it.
+    /// A non-zero exit is a `ProcessFailed` with the target's log. BuildKit's
+    /// message reaches the user as the tail of that log, as for an `exec` target.
+    /// It is not in the error message, which would print the build's progress a
+    /// second time.
     #[tokio::test]
     async fn run_failure_carries_the_log_not_the_output() {
         let sbx = Sandbox::new("app");
@@ -3068,7 +3040,7 @@ exit 0
         let resp = parse_in(&sbx, "//app:img", cfg(&[ctx()])).await;
         let gate = sbx.dir.path().join("gate");
         // The builder prints progress, then blocks until the test has seen that
-        // line in the writer: a log written only at exit would hang here.
+        // line in the writer. With a log written only at exit, this would hang.
         let bin = sbx.fake(
             "docker",
             &format!(
@@ -3115,7 +3087,7 @@ exit 0
 
     /// An `inspect`'s stdout is its answer, not its log: it is returned and
     /// never written to the log, on either host. A failure under
-    /// `log_capture` names no log path — the engine already has the output.
+    /// `log_capture` names no log path, because the engine already has the output.
     #[tokio::test]
     async fn an_inspect_answer_never_reaches_the_log() {
         let sbx = Sandbox::new("app");
@@ -3178,9 +3150,9 @@ exit 0
     }
 
     /// A failure whose stderr is empty takes its tail from stdout. When stdout
-    /// is not one of the log streams (an `inspect`'s answer) that tail never
-    /// reached the log, so the message is the one place it survives: it is
-    /// printed, under `log_capture` as on the own-file path.
+    /// is not one of the log streams (an `inspect`'s answer), that tail is in no
+    /// log. So the message prints it, under `log_capture` and with the plugin's
+    /// own log file.
     #[tokio::test]
     async fn a_tail_from_a_data_stream_stays_in_the_message() {
         let sbx = Sandbox::new("app");
@@ -3333,7 +3305,7 @@ exit 0
 
     /// The plain `docker` driver has no file exporters, so a `docker_build` build
     /// on it fails whatever `format` says. BuildKit names the exporter but not
-    /// the remedy — the driver has to add it, or the user is left guessing.
+    /// the remedy, so the driver must add it.
     #[tokio::test]
     async fn run_names_the_fix_when_the_builder_has_no_file_exporter() {
         let sbx = Sandbox::new("app");
@@ -3356,8 +3328,8 @@ exit 0
         let msg = format!("{err:#}");
         assert!(msg.contains("docker buildx create"), "got: {msg}");
         assert!(msg.contains("builder ="), "got: {msg}");
-        // BuildKit's own message is in the target's log, not pasted into the
-        // error: the hint is recognised from the tail the error keeps aside.
+        // BuildKit's own message is in the target's log, not in the error. The
+        // failure is recognised from the tail that the error does not print.
         assert!(!msg.contains("exporter is not supported"), "got: {msg}");
     }
 
@@ -3396,9 +3368,8 @@ exit 0
         );
     }
 
-    /// A missing binary is a routine first-run state (heph does not install
-    /// docker), so it must name the tool and the remedy rather than surfacing a
-    /// bare ENOENT.
+    /// heph does not install docker, so on a first run it is often missing. The
+    /// error must name the tool and the remedy, not only `ENOENT`.
     #[tokio::test]
     async fn run_names_the_missing_tool() {
         let sbx = Sandbox::new("app");
@@ -3438,9 +3409,9 @@ exit 0
         );
     }
 
-    /// Cancellation kills the child and reports a cancellation, not a failure:
-    /// the engine downcasts `CancelledError` and must not record an aborted
-    /// target as a genuine failure.
+    /// Cancellation kills the child and reports a cancellation, not a failure.
+    /// The engine recognises `CancelledError` by a downcast. Without it, the
+    /// engine records a cancelled target as failed.
     #[tokio::test]
     async fn run_cancellation_is_reported_as_cancelled() {
         let sbx = Sandbox::new("app");

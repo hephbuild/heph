@@ -1,5 +1,7 @@
-//! Proof of concept, may change or go: the plugin `wasm`. It has one host, `module`, whose guests
-//! are WebAssembly modules that give functions ([`crate::module`]).
+//! The plugin `wasm`. It has one host, `module`, whose guests are WebAssembly modules that provide
+//! functions ([`crate::module`]).
+//!
+//! This is a proof of concept. It may change or be removed.
 
 use crate::module::{Module, Type, VERSION};
 use plugin_sdk::anyhow::{self, Context as _, bail};
@@ -11,7 +13,7 @@ use plugin_sdk::value::{FnSignature, Param, ParamType, Value};
 use plugin_sdk::{CreateCx, Plugin, PluginDef, async_trait};
 use std::sync::Arc;
 
-/// For `export!`: once in the library, and once in the one that the tests load.
+/// For `export!`. The plugin's library uses it, and so does the library that the tests load.
 pub const DEF: PluginDef = PluginDef::new(build);
 
 pub fn build(cx: CreateCx) -> anyhow::Result<Plugin> {
@@ -19,7 +21,7 @@ pub fn build(cx: CreateCx) -> anyhow::Result<Plugin> {
     Ok(Plugin::new().adapter(Arc::new(Modules)))
 }
 
-/// The host.
+/// The host `module`.
 struct Modules;
 
 impl Adapter for Modules {
@@ -73,7 +75,7 @@ struct Call {
 
 #[async_trait]
 impl PluginFn for Call {
-    // It never waits, and the module's limits end it.
+    // This call has no `await`, so nothing can cancel it. The module's limits make sure that it ends.
     async fn call(&self, _: &FnCallContext<'_>, args: FnArgs) -> anyhow::Result<FnOutcome> {
         if !args.positional.is_empty() {
             bail!("it takes named arguments only");
@@ -116,7 +118,7 @@ fn to_json(value: Value) -> anyhow::Result<Json> {
             let entries = entries.into_iter().map(|(k, v)| Ok((k, to_json(v)?)));
             Json::Object(entries.collect::<anyhow::Result<_>>()?)
         }
-        // A later heph may have more.
+        // A later version of heph may have more kinds of value.
         other => bail!("JSON has no {}", other.render()),
     })
 }

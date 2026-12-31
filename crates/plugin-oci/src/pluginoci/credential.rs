@@ -3,12 +3,12 @@
 //!
 //! A credential presents it with `helper = {"presenter": "oci.docker",
 //! "registries": [...]}` (or `heph.oci.docker(...)`, the plugin's one BUILD
-//! function); the rest of that dict is this presenter's config, which it
-//! checks itself. A workspace that does not configure the `oci` plugin is
-//! refused at parse, naming the component.
+//! function). The rest of that dict is this presenter's config, which it
+//! checks itself. In a workspace that does not configure the `oci` plugin, the
+//! credential is refused at parse, and the error names the component.
 //!
 //! A token-only source (`bearer`) needs the helper's `username`, the name the
-//! registry takes the token under: without it the kind check refuses the
+//! registry takes the token under. Without it the kind check refuses the
 //! source at parse (the presenter's `requires`).
 
 use hcore::htvalue::Value;
@@ -103,7 +103,7 @@ const DOCKER_SUBDIR: &str = "docker";
 const REGISTRY_ENTRY: &str = "registry";
 const HELPER_ENTRY: &str = "helper";
 
-/// The material spellings accepted, first present wins.
+/// The field names accepted in the material. The first one present is used.
 const DOCKER_SECRET: &[&str] = &["token", "password", "secret", "value"];
 const USERNAME: &[&str] = &["username", "user"];
 
@@ -145,9 +145,9 @@ fn docker_helper_fields() -> Vec<HelperField> {
 #[derive(Debug)]
 pub struct Docker;
 
-/// A registry as compared: trimmed, one `https://` or `http://` scheme and one
-/// trailing `/` stripped, nothing else (T-P). The port is part of it; no IDNA
-/// mapping.
+/// A registry as compared: trimmed, with one `https://` or `http://` scheme and
+/// one trailing `/` stripped, and nothing else. The port is part of it, and
+/// there is no IDNA mapping.
 fn registry_key(s: &str) -> &str {
     let s = s.trim();
     let s = s
@@ -210,10 +210,10 @@ impl CredentialPresenter for Docker {
         }
     }
 
-    /// The material's own `username` wins; a configured `username` stands in
-    /// for one the material lacks. Without it, the material must carry one:
-    /// a bare token is refused at parse (or at acquire, for a source whose
-    /// yield is known only then), never answered under a made-up name.
+    /// The material's own `username` is used first, then the configured one.
+    /// Without a configured `username`, the material must carry one. A bare
+    /// token is refused at parse (or at acquire, for a source whose yield is
+    /// known only then), never answered under an invented name.
     async fn requires(&self, config: &serde_json::Value) -> anyhow::Result<Vec<AcceptedField>> {
         let cfg: DockerConfig = decode_config(COMPONENT, config)?;
         let username = accepts("username", USERNAME, cfg.username.is_none());
@@ -227,9 +227,10 @@ impl CredentialPresenter for Docker {
         ])
     }
 
-    /// A credHelpers map with no registry authenticates nothing. Each
-    /// registry is claimed: two credentials of one consumer presenting one
-    /// registry are refused, naming both, since Docker asks one helper.
+    /// A `credHelpers` map with no registry authenticates nothing. Each
+    /// registry is claimed. Docker asks one helper per registry, so two
+    /// credentials of one consumer that present the same registry are refused,
+    /// and the error names both.
     async fn check(&self, req: &CheckRequest) -> anyhow::Result<Vec<Claim>> {
         let cfg: DockerConfig = decode_config(COMPONENT, &req.config)?;
         no_deferred(COMPONENT, &req.config, &[])?;
@@ -259,12 +260,12 @@ impl CredentialPresenter for Docker {
             .collect())
     }
 
-    /// One section per registry, naming this credential's helper; the
-    /// config itself is the merge's.
+    /// One section per registry, naming this credential's helper.
+    /// [`merge`](Self::merge) writes the config itself.
     async fn present(&self, req: &PresentRequest) -> anyhow::Result<Rendered> {
         let cfg: DockerConfig = decode_config(COMPONENT, &req.config)?;
-        // heph's name for the shim, and the helper's from it: Docker finds the
-        // one by the other.
+        // heph names the shim, and the helper's name comes from it: Docker adds
+        // the prefix to the helper's name to find the shim.
         let shim = req.credential_shim(DOCKER_SHIM);
         let Some(helper) = shim.strip_prefix(HELPER_PREFIX) else {
             anyhow::bail!("Docker finds no credential helper called `{shim}`");
@@ -282,20 +283,21 @@ impl CredentialPresenter for Docker {
             .collect();
         Ok(Rendered {
             sections,
-            // Docker resolves a helper by executable name, so the shim has to
-            // exist under that exact name somewhere on PATH: this
-            // credential's own, which its sections name.
+            // Docker resolves a helper by executable name, so this credential's
+            // shim has to be on PATH under the exact name that its sections
+            // give.
             shims: vec![shim],
             ..Rendered::default()
         })
     }
 
-    /// One config per consumer, because `DOCKER_CONFIG` names one
-    /// directory: every `oci.docker` credential's registries, each pointing
-    /// at its own credential's helper, and `DOCKER_CONFIG` naming it.
+    /// One config per consumer, because `DOCKER_CONFIG` names one directory. It
+    /// holds the registries of every `oci.docker` credential, each pointing at
+    /// its own credential's helper.
     ///
-    /// A registry two credentials present is refused, naming both: Docker
-    /// asks one helper per registry, so one identity would silently lose.
+    /// A registry that two credentials present is refused, and the error names
+    /// both. Docker asks one helper per registry, so it would silently ignore
+    /// one of the identities.
     async fn merge(&self, req: &MergeRequest) -> anyhow::Result<Merged> {
         let mut by_registry: BTreeMap<&str, (&str, &str, &str)> = BTreeMap::new();
         for part in &req.parts {
@@ -315,7 +317,7 @@ impl CredentialPresenter for Docker {
                     Some((other, ..)) if *other != part.credential => {
                         anyhow::bail!("{other} and {} {}", part.credential, registry_clash(claim))
                     }
-                    // One credential listing a registry twice: the first
+                    // One credential lists a registry twice: keep the first
                     // spelling.
                     Some(_) => {}
                     None => {
@@ -327,8 +329,8 @@ impl CredentialPresenter for Docker {
         if by_registry.is_empty() {
             return Ok(Merged::default());
         }
-        // In registry order: the file is a function of the declarations,
-        // whatever order the credentials came in.
+        // In registry order, so the file does not depend on the order of the
+        // credentials.
         let cred_helpers: serde_json::Map<String, serde_json::Value> = by_registry
             .values()
             .map(|(_, registry, helper)| {
@@ -345,13 +347,14 @@ impl CredentialPresenter for Docker {
         })
     }
 
-    /// The bare registry URL arrives on stdin; the answer is three keys.
-    /// `Username` is the material's own, else the configured `username`
-    /// (which [`requires`](Self::requires) holds a token-only source to);
-    /// material with neither is refused, never answered under a made-up name.
-    /// The docker CLI's identity-token convention is `username = "<token>"`.
+    /// The bare registry URL arrives on stdin, and the answer has three keys.
+    /// `Username` is the material's own, else the configured `username`, which
+    /// [`requires`](Self::requires) demands for a token-only source. Material
+    /// with neither is refused, never answered under an invented name.
+    /// The docker CLI's convention for an identity token is
+    /// `username = "<token>"`.
     ///
-    /// The protocol carries no expiry field, so the tool re-asks only on its
+    /// The protocol carries no expiry field, so the tool asks again only on its
     /// next registry interaction.
     async fn respond(&self, req: &RespondRequest) -> anyhow::Result<Vec<u8>> {
         if is_write(req) {

@@ -3,16 +3,16 @@
 //! user-facing description is `docs/ARCHIVE.md`.
 //!
 //! **Layout.** An entry's name is the workspace-relative path its file was
-//! staged at — the path its producer declared, `pkg/out/bin/tool` — with
-//! `strip_prefix` removed and then `prefix` prepended. A file not under
-//! `strip_prefix` is an error, not left where it was: a partly-stripped
-//! archive is never what was meant.
+//! staged at, with `strip_prefix` removed and then `prefix` prepended. The
+//! staged path is the one its producer declared, e.g. `pkg/out/bin/tool`. A
+//! file that is not under `strip_prefix` is an error: nobody wants an archive
+//! where only some of the entries are stripped.
 //!
 //! **Reproducible by construction.** Everything the bytes depend on is in the
 //! def hash or is the deps' content: the writer sorts the entries, flattens
-//! owners and modes, and stamps every tar entry with mtime 0. Nothing is read
-//! from the environment — `SOURCE_DATE_EPOCH` is the `tar` coreutil's
-//! convention, and read here it would be an input no key covers.
+//! owners and modes, and stamps every tar entry with mtime 0. The driver reads
+//! nothing from the environment. The `tar` coreutil reads `SOURCE_DATE_EPOCH`,
+//! but here it would be an input that no key covers.
 
 use crate::{WritableFormatArg, check_rel, in_package, read_only, writable_spellings};
 use anyhow::Context as _;
@@ -42,17 +42,15 @@ pub const DRIVER_NAME: &str = "create";
 
 /// Bump to invalidate every archive when what the writer or the layout
 /// produces from the same files changes (header fields, compressor settings,
-/// entry naming).
-///
-/// 2: the def hash no longer holds the deps' addresses.
+/// entry naming). Before version 2, the def hash holds the deps' addresses.
 const CREATE_FORMAT_VERSION: u32 = 2;
 
-/// The mtime of every tar entry. Fixed: the bytes must be a function of the
-/// def and the deps alone.
+/// The mtime of every tar entry. It is fixed because the bytes must be a
+/// function of the def and the deps alone.
 const MTIME: u64 = 0;
 
-/// Every dep input's origin id. One for all of them: the files are packed
-/// together, and nothing distinguishes one dep's from another's but its path.
+/// The origin id of every dep input. All deps share it, because their files are
+/// packed together and only the path of a file matters, not its dep.
 const DEPS_ORIGIN: &str = "create:deps";
 
 /// Config for a `create` target.
@@ -130,13 +128,18 @@ impl Layout {
     }
 }
 
-/// `out`, or `<name>.<format>`, and the format: the option, else what `out`'s
-/// suffix implies. Both set and disagreeing (`format = "zip"`, `out =
-/// "x.tar.gz"`) is refused: whichever won, the file would lie about its
-/// content. An `out` whose suffix names no format takes the option, and so
-/// does one whose suffix names a format only `archive.extract` reads (`x.gz`,
-/// `x.txz`): those named none before `extract` read them, and still parse.
-/// With `out` alone, such a suffix is refused as read only.
+/// Returns the output file and the format. The file is `out`, or
+/// `<name>.<format>`. The format is the option, or what the suffix of `out`
+/// implies.
+///
+/// If both are set and disagree (`format = "zip"`, `out = "x.tar.gz"`), the
+/// target is refused: the name of the file would not match its content. An
+/// `out` whose suffix names no format takes the option.
+///
+/// So does an `out` whose suffix names a format that only `archive.extract`
+/// reads (`x.gz`, `x.txz`). This is for compatibility: BUILD files written
+/// before `extract` could read those formats use such names, and must still
+/// parse. With `out` alone, such a suffix is refused as read only.
 fn out_and_format(
     name: &str,
     out: Option<String>,
@@ -212,9 +215,8 @@ impl ManagedDriver for Driver {
         }
 
         let pkg = addr.package.clone();
-        // Sorted and deduplicated: the archive does not depend on the order
-        // the deps are listed in, or on one being listed twice, so neither
-        // may move the key.
+        // Sorted and deduplicated: the order of the deps and a dep listed
+        // twice do not change the archive, so they must not change the key.
         let deps: BTreeMap<String, TargetAddr> = spec
             .deps
             .iter()
@@ -245,10 +247,11 @@ impl ManagedDriver for Driver {
         } = &def;
         let mut h = Xxh3::new();
         h.update(&CREATE_FORMAT_VERSION.to_le_bytes());
-        // How many deps, not which: each one's record in the key binds its
-        // files' bytes and staged paths, which name the entries, and the
-        // `|group` and `[filters]` that pick them. The run sees nothing of
-        // their addresses, and packs by path, so nothing of their order.
+        // Only the number of deps is hashed, not their addresses. The record of
+        // each dep in the key binds the bytes and the staged paths of its
+        // files, and the `|group` and `[filters]` that pick them. The run does
+        // not see the addresses. It packs by path, so the order of the deps
+        // has no effect.
         h.update(&(deps.len() as u64).to_le_bytes());
         h.update(format.as_str().as_bytes());
         h.update(b"\0");
@@ -296,7 +299,7 @@ impl ManagedDriver for Driver {
                 hash,
                 // A pure function of the deps' bytes (and `hash` above).
                 cache: spec.cache.into(),
-                // Not in `hash` above: a declaration moves no key.
+                // Not in `hash` above: `resources` must not change a key.
                 resources: spec.resources,
                 ..Default::default()
             },
@@ -335,7 +338,7 @@ impl ManagedDriver for Driver {
         let dest = req.sandbox_pkg_dir.join(&def.out);
         let format = def.format;
 
-        // Reading, compressing and writing is blocking work; off the async
+        // Reading, compressing and writing block, so they run off the async
         // workers. The token is polled between entries and on every read, so
         // a cancelled run stops within one chunk.
         let token = ctoken.clone_arc();
@@ -362,10 +365,11 @@ impl ManagedDriver for Driver {
     }
 }
 
-/// Every staged file the `lists` name, as archive members under `layout`.
-/// Each list is a dep input's: absolute paths under its `unpack_root` (the
-/// sandbox workspace), which a path is made relative to. A file two lists
-/// both name (two deps staging one source file) is packed once.
+/// Every staged file that the `lists` name, as archive members under `layout`.
+/// Each list belongs to a dep input. It holds absolute paths under the input's
+/// `unpack_root` (the sandbox workspace), and each path is made relative to
+/// that root. A file that two lists name (two deps stage one source file) is
+/// packed once.
 fn members(lists: &[(InputList, PathBuf)], layout: &Layout) -> anyhow::Result<Vec<Member>> {
     // Workspace-relative path → source, every staged file once. One path
     // staged from two different sources (two roots) is ambiguous and refused.
@@ -427,9 +431,9 @@ fn members(lists: &[(InputList, PathBuf)], layout: &Layout) -> anyhow::Result<Ve
 }
 
 /// Create the archive file at `dest` (`out` in the package), which must not
-/// exist. A dep that staged a file there would have it truncated before it is
-/// read: refused by name when it is a member, and by `create_new` for anything
-/// else already at `out`.
+/// exist. Otherwise a file that a dep staged there would be truncated before it
+/// is read. A member at `dest` is refused by name, and `create_new` refuses
+/// anything else that is already there.
 fn create_out(dest: &std::path::Path, out: &str, members: &[Member]) -> anyhow::Result<File> {
     if let Some(m) = members.iter().find(|m| m.source == dest) {
         anyhow::bail!(
@@ -455,11 +459,11 @@ fn create_out(dest: &std::path::Path, out: &str, members: &[Member]) -> anyhow::
 /// How many paths the "not under `strip_prefix`" error lists.
 const LISTED: usize = 5;
 
-/// Every one of `staged` (sorted) is under `strip`; if not, the error lists
-/// the first few that are not and suggests the deepest directory they all
-/// share. Staged paths are workspace-relative (`pkg/out/bin/tool`), which an
-/// author rarely has in mind when writing `strip_prefix`, so the error shows
-/// them.
+/// Checks that every one of `staged` (sorted) is under `strip`. If not, the
+/// error lists the first few that are not, and suggests the deepest directory
+/// that all of `staged` share. Staged paths are workspace-relative
+/// (`pkg/out/bin/tool`). Authors rarely expect that when they write
+/// `strip_prefix`, so the error shows the paths.
 fn check_under<'s>(
     strip: &str,
     staged: impl Iterator<Item = &'s str> + Clone,
@@ -556,7 +560,7 @@ mod tests {
     }
 
     fn def_of(def: &TargetDef) -> CreateDef {
-        // Across the ABI the def travels serialized; read it back that way.
+        // The def crosses the plugin protocol serialized, so read it back that way.
         serde_json::from_value(serde_json::to_value(def.def_de::<CreateDef>()).unwrap()).unwrap()
     }
 
@@ -667,8 +671,9 @@ mod tests {
                 "pkg/t.bin",
                 Format::Tar,
             ),
-            // An `out` whose suffix names only a read-only format names none
-            // here, as it did before `archive.extract` read those formats.
+            // An `out` whose suffix names a read-only format takes the option,
+            // too. Without this, BUILD files older than `archive.extract`'s
+            // support for those formats would fail to parse.
             (
                 vec![("out", s("x.gz")), ("format", s("tar.gz"))],
                 "pkg/x.gz",
@@ -718,7 +723,7 @@ mod tests {
                 "cannot write a \"tar.xz\"",
             ),
             (vec![a(), ("out", s("t.gz"))], "cannot write a \"gz\""),
-            // `format` and `out`'s suffix disagree: the file would lie.
+            // `format` and the suffix of `out` disagree.
             (
                 vec![a(), ("format", s("zip")), ("out", s("x.tar.gz"))],
                 "`format` is \"zip\" but `out` \"x.tar.gz\" names a \"tar.gz\"",
@@ -759,9 +764,9 @@ mod tests {
         }
     }
 
-    /// A `strip_prefix` the staged files are not under says which files and
-    /// what would have worked: authors think of the output dir, the files
-    /// are staged workspace-relative.
+    /// The error for a wrong `strip_prefix` says which files are not under it
+    /// and what would work. Authors think of the output dir, but the files are
+    /// staged workspace-relative.
     #[test]
     fn a_wrong_strip_prefix_lists_the_files_and_suggests_one() {
         let staged = [
@@ -794,8 +799,8 @@ mod tests {
             "{msg}"
         );
 
-        // Some under, some not: only the strays are listed, and the
-        // suggestion is what all of them share.
+        // Some files are under it and some are not. The error lists only those
+        // that are not, and suggests the directory that all the files share.
         let msg = format!(
             "{:#}",
             check_under("pkg/out/bin", staged.iter().copied()).unwrap_err()
@@ -807,7 +812,7 @@ mod tests {
         assert!(!msg.contains("\n  pkg/out/bin/a"), "{msg}");
         assert!(msg.contains("`strip_prefix = \"pkg/out\"`"), "{msg}");
 
-        // Nothing shared: no suggestion to make.
+        // The files share no directory, so there is no suggestion.
         let msg = format!(
             "{:#}",
             check_under("pkg", ["pkg/a", "other/b"].into_iter()).unwrap_err()
@@ -815,13 +820,13 @@ mod tests {
         assert!(msg.contains("share no directory"), "{msg}");
         assert!(!msg.contains("did you mean"), "{msg}");
 
-        // A byte-prefix near miss is not under; all under is fine.
+        // `pkg/outer` starts with the bytes of `pkg/out`, but is not under it.
         assert!(check_under("pkg/out", ["pkg/outer/a"].into_iter()).is_err());
         check_under("pkg/out", staged.iter().copied()).unwrap();
     }
 
-    /// `out` never overwrites a dep's staged file: the archive would be
-    /// written over a member before the member is read.
+    /// Without this, the archive would be written over a member before the
+    /// member is read.
     #[test]
     fn out_never_overwrites_a_staged_file() {
         let dir = tempfile::tempdir().unwrap();
@@ -841,7 +846,7 @@ mod tests {
             msg.contains("`out` \"t.tar\" is the path a dep staged entry pkg/t.tar at"),
             "{msg}"
         );
-        // Staged there but not packed (filtered out): still not overwritten.
+        // A file that is staged there but not packed is not overwritten either.
         let msg = format!("{:#}", create_out(&staged, "t.tar", &[]).unwrap_err());
         assert!(msg.contains("a dep staged that path"), "{msg}");
         assert_eq!(std::fs::read_to_string(&staged).unwrap(), "dep's bytes");
@@ -888,7 +893,8 @@ mod tests {
             "tool-1.0/bin/t"
         );
         assert_eq!(name(&layout(None, Some("p")), "pkg/a").unwrap(), "p/pkg/a");
-        // Outside the prefix, on a byte-prefix near miss, and the prefix itself.
+        // A path outside the prefix, one that only starts with its bytes, and the
+        // prefix itself.
         for (path, want) in [
             ("other/a", "not under"),
             ("pkg/outer/a", "not under"),
@@ -902,7 +908,7 @@ mod tests {
         }
     }
 
-    /// The run's half of the layout, on list files as the sandbox writes them.
+    /// Applies the layout to list files as the sandbox writes them.
     #[test]
     fn members_come_from_every_list_once_each() {
         let dir = tempfile::tempdir().unwrap();
@@ -925,7 +931,7 @@ mod tests {
             strip_prefix: Some("pkg/out".to_string()),
             prefix: None,
         };
-        // As a plugin on the numbered protocol lists them.
+        // The same lists as a plugin gets them over the plugin protocol.
         let by_file = lists
             .each_ref()
             .map(|(list, root)| (list.by_file().unwrap(), root.clone()));
@@ -955,9 +961,9 @@ mod tests {
         assert!(msg.contains("nothing to pack"), "{msg}");
     }
 
-    /// Two lists under different roots that stage the same workspace-relative
-    /// path from different sources: which one is the entry is ambiguous, so
-    /// it is refused, naming both sources and the path.
+    /// Two lists under different roots stage the same workspace-relative path
+    /// from different sources. Either could be the entry, so the error names
+    /// both sources and the path.
     #[test]
     fn one_path_staged_from_two_sources_is_refused() {
         let dir = tempfile::tempdir().unwrap();

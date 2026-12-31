@@ -1,14 +1,15 @@
 //! The `relocate` driver: re-export the files of one dep at other paths.
 //!
 //! Its artifacts are [`ContentView`](outputartifact::ContentView)s: zero-copy
-//! windows onto the dep's artifacts with rewritten paths. The target is not
-//! cacheable, so no revision, blob or remote push is ever made for it; the dep
-//! stays cached as it was, and the paths are worked out again on each build.
+//! views of the dep's artifacts with rewritten paths. The target is not
+//! cacheable, so no revision, blob or remote push is ever made for it. The dep
+//! stays cached as it was, and each build works out the paths again.
 //!
-//! It is a real target, never `transparent`: a transparent one is expanded away
-//! before its consumers' `hashin` is computed, and a path option moves no
-//! dep's hashout, so a consumer would reuse what it built with the old paths.
-//! As a real target, its views' hashouts carry the paths into the key.
+//! It is a real target, never `transparent`. The engine replaces a transparent
+//! target by its deps before it computes a consumer's `hashin`, and a path
+//! option moves no dep's hashout. A consumer would then reuse what it built
+//! with the old paths. The hashouts of a real target's views carry the paths
+//! into the key.
 //!
 //! Each run lists every artifact of the dep once, support files included even
 //! when no path moves (`include` alone): a view is built from its files' paths,
@@ -106,10 +107,10 @@ struct Source {
 ///
 /// `files` holds the producer, source path and destination of every file, the
 /// support files included. One source path of one producer is one file, however
-/// often it is reached, and so is one of two fs targets, which only expose the
-/// workspace: the rule a sandbox has for its inputs. A consumer's own check
-/// cannot stand in for this one, since it sees every file here as this
-/// target's.
+/// often it is reached. One source path of two fs targets is one file too,
+/// because they only expose the workspace. A sandbox has the same rule for its
+/// inputs. A consumer's own check cannot replace this one, because it sees every
+/// file here as this target's.
 fn refuse_collisions<'a>(
     files: impl Iterator<Item = (&'a Addr, &'a Path, &'a Path)>,
 ) -> anyhow::Result<()> {
@@ -384,7 +385,7 @@ impl hplugin::driver::Driver for Driver {
             })
             .collect();
         // Listing an artifact scans it in the cache and can wait for a write
-        // to it, which must park no runtime worker.
+        // to it, which must not block a runtime worker.
         let artifacts = hcore::blocking::run(move || {
             views(&options, sources).with_context(|| format!("relocate {addr}"))
         })

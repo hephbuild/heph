@@ -33,7 +33,7 @@ pub const DRIVER_NAME: &str = "extract";
 /// file name and mode). A change to how an omitted `format` is inferred bumps
 /// [`INFERENCE_VERSION`] instead, which moves only the inferring targets.
 ///
-/// 2: the def hash no longer holds `src`'s address.
+/// Version 2 keeps `src`'s address out of the def hash.
 const EXTRACT_FORMAT_VERSION: u32 = 2;
 
 /// Bump when the rules that infer an omitted `format` change
@@ -43,10 +43,10 @@ const EXTRACT_FORMAT_VERSION: u32 = 2;
 /// when `format` is omitted, so a target that names its format keeps its
 /// key.
 ///
-/// 2: `.tar.xz`/`.txz` and `.gz` suffixes, the xz signature, and the longest
-/// suffix winning; a `.gz` whose inflated head carries tar's `ustar` magic
-/// at offset 257 is a `tar.gz` (as it sniffed under 1), any other `.gz` a
-/// bare `gz`.
+/// Version 2 knows the `.tar.xz`/`.txz` and `.gz` suffixes and the xz
+/// signature, and the longest suffix wins. A `.gz` whose inflated head has
+/// tar's `ustar` magic at offset 257 is a `tar.gz`, as under version 1. Any
+/// other `.gz` is a bare `gz`.
 const INFERENCE_VERSION: u32 = 2;
 
 /// Bump when what a glob pattern matches changes: a wax upgrade, or a change
@@ -55,10 +55,12 @@ const INFERENCE_VERSION: u32 = 2;
 /// `bin/*` match something else would serve the old tree. Hashed inside each
 /// pattern section (`include`, an `executable` list), so a target without
 /// patterns keeps its key. `harchive`'s `matching_is_pinned` test fails when
-/// an answer moves. With `support_files`, the bridge also collects both
-/// lists as `glob`-crate output globs ([`check_collectable`] keeps them to
-/// syntax both read alike); a `glob` change there moves exec's output globs
-/// the same way, keyed by no version either.
+/// an answer moves.
+///
+/// With `support_files`, the bridge also collects both lists as output globs
+/// of the `glob` crate. [`check_collectable`] keeps them to syntax that both
+/// crates read alike. No version keys a change in the `glob` crate, here or
+/// for exec's output globs.
 const GLOB_VERSION: u32 = 1;
 
 /// The dep input's origin id.
@@ -204,9 +206,8 @@ impl hplugin::htspec::FromSpecValue for ExecutableArg {
     }
 }
 
-/// What a wrong `executable` value is told, word for word what
-/// `heph.gh.release_asset`'s says (`crates/plugin-gh/src/release.rs`): the
-/// one option, two entry points.
+/// The error for a wrong `executable` value. `heph.gh.release_asset` takes
+/// the same option and gives the same text (`crates/plugin-gh/src/release.rs`).
 const EXECUTABLE_TYPE_ERROR: &str =
     "`executable` must be a bool, a glob pattern or a list of glob patterns";
 
@@ -371,14 +372,14 @@ impl ManagedDriver for Driver {
         hash_format(&mut h, *format, INFERENCE_VERSION);
         h.update(&strip_components.to_le_bytes());
         h.update(out.as_bytes());
-        // Each only when set, so every key from before the option stays put.
-        // `out` holds no NUL (`check_rel`), so the separator keeps the two
-        // apart. `True` is exactly what it hashed as before patterns existed;
-        // a pattern list follows the marker with a tag byte a bare `True`
-        // never has after it (nothing, or `include`'s NUL). Each pattern
-        // section carries `GLOB_VERSION` (`hash_patterns`): the key holds the
-        // patterns' text, and a wax upgrade that changes what one matches
-        // bumps it.
+        // Each option is hashed only when set, so a target without it keeps
+        // the key that older versions of heph recorded. `out` holds no NUL
+        // (`check_rel`), so the separator keeps the two apart. `True` adds
+        // only the marker, which is also what older versions hashed. A
+        // pattern list adds a tag byte after the marker. A bare `True` never
+        // has that byte after it: it has nothing, or `include`'s NUL. Each
+        // pattern section holds `GLOB_VERSION` (`hash_patterns`), because the
+        // key holds only the text of the patterns, not what they match.
         match executable {
             ExecutableArg::Bool(false) => {}
             ExecutableArg::Bool(true) => h.update(b"\0executable"),
@@ -562,10 +563,10 @@ fn check_inferred(
 
 /// The format of the archive at `path`, for an `extract` with no `format`:
 /// its file name's suffix, else its leading bytes. A `.gz` name is a bare
-/// `gz` unless the stream inflates to a tar (`harchive::gz_holds_tar`), as
-/// a `.gz`-named tarball sniffed as a `tar.gz` before names inferred `gz`.
-/// The name and the bytes are the dep's content, which its hashout covers,
-/// so the answer is keyed.
+/// `gz` unless the stream inflates to a tar (`harchive::gz_holds_tar`). Such
+/// a tarball is a `tar.gz`, as in older versions of heph. The name and the
+/// bytes are the dep's content, which its hashout covers, so the answer is
+/// keyed.
 fn infer_format(path: &std::path::Path) -> anyhow::Result<Format> {
     use std::io::Read as _;
 
@@ -844,9 +845,8 @@ mod tests {
         e.finish().unwrap()
     }
 
-    /// A `.gz` that inflates to a tar is a `tar.gz`, as it sniffed before
-    /// `.gz` named a bare `gz`; any other `.gz` is a bare `gz`. The name
-    /// alone decides no more than that.
+    /// A `.gz` that inflates to a tar is a `tar.gz`, as in older versions of
+    /// heph. Any other `.gz` is a bare `gz`.
     #[test]
     fn a_gz_name_is_a_tar_gz_when_it_inflates_to_a_tar() {
         let dir = tempfile::tempdir().unwrap();
@@ -1001,8 +1001,8 @@ mod tests {
         ));
     }
 
-    /// `heph.gh.release_asset` declares this option with its own type, and
-    /// says the same: the two are pinned to the same literal.
+    /// `heph.gh.release_asset` declares this option with its own type. Its
+    /// test pins the same types and the same error text as this one.
     #[test]
     fn executable_accepts_and_refuses_as_release_asset_does() {
         use hplugin::htspec::FromSpecValue as _;
@@ -1045,8 +1045,8 @@ mod tests {
     }
 
     /// `executable = True` holds for every format, named or inferred, and is
-    /// keyed only when set: `True` is exactly the bytes it hashed as when it
-    /// was a gz's bool.
+    /// keyed only when set. `True` hashes the same bytes as in older versions
+    /// of heph, where the option was a bool for a gz only.
     #[tokio::test]
     async fn executable_holds_for_every_format_and_is_keyed_only_when_set() {
         let def = |cfg: Vec<(&'static str, Value)>| async move {
@@ -1129,9 +1129,9 @@ mod tests {
         ));
     }
 
-    /// `support_files` reaches the def sorted and deduped, moves the hash
-    /// only when set (order-free), and makes `run` pack the directory
-    /// itself: the bridge is told to collect nothing.
+    /// `support_files` reaches the def sorted and deduped, and moves the hash
+    /// only when set, whatever its order. With it, the bridge collects the
+    /// output and the support files by glob, not the whole directory.
     #[tokio::test]
     async fn support_files_reach_the_def_and_hash_and_declare_the_collection() {
         let base = [

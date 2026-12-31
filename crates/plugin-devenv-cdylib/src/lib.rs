@@ -3,12 +3,10 @@
 //! One driver, `devenv_runner`, and nothing else: no provider (devenv targets
 //! are declared in BUILD files like anything else) and no exec runner.
 //!
-//! The absent exec runner is the point. Agent mode — holding one `devenv shell`
-//! open for a whole build and running targets inside it — is the host's builtin
-//! `session` runner, which this plugin selects from the `runner.json` it emits.
-//! A plugin only implements a runner when it has a lifecycle of its own to
-//! manage, and devenv does not: a held shell is exactly what `session` already
-//! is.
+//! There is no exec runner on purpose. The host's builtin `session` runner holds
+//! one `devenv shell` open for a whole build and runs targets inside it. This
+//! plugin selects it in the `runner.json` it emits. A plugin only implements a
+//! runner when it has a lifecycle of its own to manage, and devenv does not.
 
 use hplugin_devenv::plugindevenv;
 use plugin_sdk::{CreateCx, Plugin, PluginDef};

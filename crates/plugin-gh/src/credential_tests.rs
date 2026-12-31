@@ -43,7 +43,8 @@ fn git_output_always_ends_with_the_blank_line_that_terminates_it() {
     assert!(out.ends_with("\n\n"), "{out:?}");
 }
 
-/// T-P, the git half (docker's is `oci.docker`'s).
+/// The git helper answers only a request for `https` and a declared host. The
+/// docker helper's test is with the `oci.docker` presenter.
 #[test]
 fn printer_matches_requests() {
     let m = material(&[("token", "t")], None);
@@ -255,8 +256,8 @@ fn one_host_from_two_credentials_is_refused_naming_both() {
     assert_eq!(keys, ["github.com", "ghe.corp.example"]);
 }
 
-/// The checks the auth plugin's `Helper` used to make for git: at least one
-/// host, no unknown key, no deferred value.
+/// The check needs at least one host, and refuses an unknown key and a deferred
+/// value.
 #[test]
 fn the_check_refuses_no_hosts_an_unknown_key_and_a_deferred_value() {
     let check = |cfg: serde_json::Value| testing::check(&Git, cfg, &[], &[]);

@@ -33,9 +33,9 @@ const PKG: &str = "@heph/fs";
 pub const DRIVER_NAME: &str = "fs";
 
 /// Extended-attribute name the engine stamps on net-new codegen files written
-/// back to the tree (value = the generator's addr), for an N-1 heph and
-/// `heph tool codegen import`. Set only: no reader here looks at it; the
-/// codegen index decides what is generated (see [`codegen`]).
+/// back to the tree (value = the generator's addr), for an older heph and
+/// `heph tool codegen import`. Nothing in this plugin reads it: the codegen
+/// index decides what is generated (see [`codegen`]).
 pub use hwalk::codegen_index::import::CODEGEN_XATTR;
 
 mod codegen;
@@ -49,16 +49,14 @@ pub use wax::escape;
 
 use hwalk::HEPH_DIR_PREFIX;
 
-/// True if `path` resolves inside a `.heph*` directory (e.g. `.heph/cache/...`),
-/// pointing at an engine-internal artifact — a materialized cache output, not raw
-/// workspace source — so it must be skipped by source reads like a stamped
-/// codegen file.
+/// True if `path` resolves inside a `.heph*` directory (e.g. `.heph/cache/...`).
+/// Such a path is a cache output the engine materialized, not workspace source,
+/// so source reads must skip it like a generated file.
 ///
 /// This holds whether `path` is *itself* a symlink into the cache (`gen ->
 /// .heph/…`) **or** lies *under* such a symlinked directory (`gen/some/file.txt`,
 /// a real file reached through the `gen` link). [`std::fs::canonicalize`] resolves
-/// every symlink along the path — ancestors included — so a file transitively
-/// inside the cache is detected, not just a leaf symlink.
+/// every symlink along the path, ancestors included.
 ///
 /// A dangling link, a nonexistent path, or any IO error is treated as "not a heph
 /// path" so source reads never break on such trees.
@@ -80,18 +78,17 @@ fn has_heph_component(resolved: &std::path::Path) -> bool {
 /// [`resolves_into_heph_dir`] for a directory entry, given the answer already
 /// computed for its parent directory.
 ///
-/// `canonicalize` resolves every component, so calling it per file re-walks the
-/// same ancestor chain once per entry. A glob over a package subtree visits many
-/// files per directory — on a 500-package Go corpus the walk makes ~6.4k file
-/// visits over 1.2k distinct files — and `canonicalize` showed up at 1.9% of a
-/// fully-cached run's CPU.
+/// `canonicalize` resolves every component, so calling it per file resolves the
+/// same ancestors again for each entry. A glob over a package subtree visits many
+/// files per directory: on a 500-package Go corpus, ~6.4k file visits over 1.2k
+/// distinct files. Called per file, `canonicalize` takes 1.9% of the CPU of a
+/// fully-cached run there.
 ///
-/// The parent's answer settles a **non-symlink** entry outright: when `name` is
+/// The parent's answer is enough for a **non-symlink** entry: when `name` is
 /// not itself a link, `canonicalize(dir/name)` is exactly
 /// `canonicalize(dir).join(name)`, so its components are the parent's plus
-/// `name`. Both are still checked. A symlink entry may point anywhere, so it
-/// falls back to resolving the full path — which is the case the check exists
-/// for (`gen -> .heph/…`).
+/// `name`. Both are still checked. A symlink entry may point anywhere, so its
+/// full path is resolved. The check exists for that case (`gen -> .heph/…`).
 fn entry_resolves_into_heph_dir(
     abs: &std::path::Path,
     name: &str,
@@ -153,15 +150,15 @@ fn split_excludes(raw: &str) -> Vec<String> {
 }
 
 /// The fs addr reading an output path: [`file_addr`] for a file, a glob for a
-/// glob or a directory. The one mapping both `introspect:outputs` and the
-/// in-place guard use, so an `in_place` output and the input that reads it
-/// land on the same addr.
+/// glob or a directory. Both `introspect:outputs` and the in-place guard use
+/// this mapping, so an `in_place` output and the input that reads it have the
+/// same addr.
 ///
 /// An fs glob is a `wax` pattern while an output glob is the `glob` crate's
 /// (see `PathContent`), so a glob is translated ([`fs_pattern_of_output_glob`])
-/// and a directory escaped ([`escape_fs_literal`]): handed over verbatim, the
-/// package `app/[slug]` reads as a class to one and is a compile error to the
-/// other. A path in neither dialect's metacharacters comes through unchanged.
+/// and a directory escaped ([`escape_fs_literal`]). Without that, the package
+/// `app/[slug]` reads as a class to one and is a compile error to the other. A
+/// path without metacharacters of either dialect comes through unchanged.
 ///
 /// Fails on an output glob with no fs glob spelling
 /// ([`fs_pattern_of_output_glob`]); the collector rejects or misreads the
@@ -201,21 +198,21 @@ pub fn escape_fs_literal(literal: &str) -> String {
 /// An output glob (the `glob` crate's dialect) as the fs glob (`wax`)
 /// matching the same paths.
 ///
-/// Wildcards, `/` and classes carry over; a literal that is a wax
-/// metacharacter is escaped, and a one-character class of `[ ] * ?` — how
-/// [`hplugin::driver::targetdef::path::escape_glob_literal`] spells those —
-/// becomes the backslash form, so the translation of an escaped literal is
-/// exactly [`escape_fs_literal`] of it.
+/// Wildcards, `/` and classes carry over, and a literal that is a wax
+/// metacharacter is escaped. A one-character class of `[ ] * ?` becomes the
+/// backslash form. That class is how
+/// [`hplugin::driver::targetdef::path::escape_glob_literal`] spells those
+/// characters, so the translation of an escaped literal is exactly
+/// [`escape_fs_literal`] of it.
 ///
 /// Fails rather than pass a pattern through untranslated, since a pattern
-/// valid in both dialects can mean different things in each: an unclosed
-/// class, which the collector rejects, and a `\` in a class, which wax cannot
-/// spell (`glob` reads `[a\]b]` as `[a\]` then `b]`; wax as one class of `a ]
-/// b`).
+/// valid in both dialects can mean different things in each. It fails on an
+/// unclosed class, which the collector rejects, and on a `\` in a class, which
+/// wax cannot spell (`glob` reads `[a\]b]` as `[a\]` then `b]`; wax as one
+/// class of `a ] b`).
 ///
-/// What translation cannot remove, because the collector is not a pure
-/// `glob::Pattern` match, so the fs glob still differs from what was
-/// collected:
+/// The collector is not a pure `glob::Pattern` match, so the fs glob still
+/// differs from what was collected in two ways:
 /// - **A trailing `**`** (`gen/**`): the collector packs nothing for it (a
 ///   `**` that ends the pattern selects directories, and only files are
 ///   packed), while wax selects every file below `gen`.
@@ -329,7 +326,7 @@ pub fn is_fs_addr(addr: &Addr) -> bool {
 // ─── Provider ────────────────────────────────────────────────────────────────
 
 /// The `fs` provider: the source-file targets under `//@heph/fs`. Its BUILD
-/// functions are the plugin's, not its own — see [`functions`].
+/// functions are the plugin's, not its own; see [`functions`].
 #[derive(Default)]
 pub struct Provider;
 
@@ -423,7 +420,7 @@ impl EProvider for Provider {
 }
 
 /// The `fs` plugin's BUILD-file functions, `heph.fs.*`. `glob` walks with
-/// `skip` and `walker` — the same `Ignore` and walker as the `fs` provider, so
+/// `skip` and `walker`, the same `Ignore` and walker as the `fs` provider, so
 /// BUILD-time expansion prunes exactly what the provider and driver prune.
 ///
 /// `glob` and `parent` read the tree under the root (the documented
@@ -435,7 +432,7 @@ pub fn functions(skip: &Arc<Ignore>, walker: &Arc<CachedWalker>) -> Vec<PluginFn
 }
 
 /// [`functions`] whose `glob` reads the codegen index through `codegen`: the
-/// same snapshot lookup as the fs driver's glob, with no engine call (J6).
+/// same snapshot lookup as the fs driver's glob, with no engine call.
 pub fn functions_with(
     skip: &Arc<Ignore>,
     walker: &Arc<CachedWalker>,
@@ -470,7 +467,7 @@ pub fn functions_with(
             },
             PluginFnDef {
                 name: "join".to_string(),
-                // Variadic `join(a, b, c)` — Go `path.Join` style.
+                // Variadic `join(a, b, c)`, as Go's `path.Join`.
                 signature: FnSignature {
                     positional: vec![],
                     named: vec![],
@@ -523,12 +520,12 @@ pub fn functions_with(
 
 // ─── Exposed functions ─────────────────────────────────────────────────────────
 
-/// `heph.fs.glob(pattern)` — expand `pattern` (resolved relative to the calling
-/// package) against the workspace filesystem and return matched file paths relative
-/// to that package. Uses the exact same `wax` walk as the `fs` driver
+/// `heph.fs.glob(pattern)`: expands `pattern` (resolved relative to the calling
+/// package) against the workspace filesystem and returns matched file paths
+/// relative to that package. Uses the same `wax` walk as the `fs` driver
 /// ([`compile_glob`] + [`walk_glob`]), so BUILD-time expansion matches what the
 /// driver globs at execution time: brace alternation, `.`/`..` normalization, and
-/// the engine's skip dirs/globs. Result is sorted.
+/// the engine's skip dirs/globs. The result is sorted.
 struct GlobFn {
     skip: Arc<Ignore>,
     walker: Arc<CachedWalker>,
@@ -541,19 +538,19 @@ impl PluginFn for GlobFn {
         // Arg shape is enforced by the declared signature before we get here.
         let pattern = str_arg("heph.fs.glob", &args)?;
 
-        // Only `pattern` is pattern text: the package is escaped, or
-        // `app/[slug]` reads as a class and the call finds nothing.
+        // Only `pattern` is pattern text, so the package is escaped. Without
+        // that, `app/[slug]` reads as a class and the call finds nothing.
         let escaped_pkg = escape_fs_literal(ctx.pkg);
         let resolved = hmodel::htpkg::join_rel_checked(&escaped_pkg, pattern)
             .context("heph.fs.glob: normalizing pattern")?;
         refuse_leaving_package(ctx.pkg, &escaped_pkg, pattern, &resolved)?;
 
-        // No user excludes, so `request_id` is irrelevant (the built-in exclude
-        // path is taken). Reuses the driver's compiled glob + walk verbatim.
+        // There are no user excludes, so `compile_glob` does not use the
+        // `request_id` it is given here.
         let compiled = compile_glob(&self.skip, "heph.fs.glob", &resolved, &[])?;
-        // The same snapshot read as the driver's glob: no engine call, no
-        // evaluation, no second pass. No request: events have nowhere to go,
-        // warnings dedupe per engine.
+        // The same snapshot read as the driver's glob: no engine call and no
+        // evaluation. There is no request, so the report's events are dropped
+        // and each path is reported once per engine.
         let (artifacts, excluded) = walk_glob(&self.walker, ctx.root, &compiled, &self.codegen)?;
         codegen::report(&self.codegen, None, &excluded);
 
@@ -584,11 +581,11 @@ impl PluginFn for GlobFn {
     }
 }
 
-/// `heph.fs.glob` answers in paths relative to the calling package, so a
-/// pattern that `..`s out of it has no answer that reads right: its matches
-/// came back root-relative (`q/q.txt` from `p`), which every caller read as
-/// `p/q/q.txt`, a different and missing file (OPT-22). Refused, naming where
-/// the files are; `../p/*` that comes back into the package stays valid.
+/// Refuses a `heph.fs.glob` pattern that leaves the calling package through
+/// `..`, and says where the files are. The function answers in paths relative
+/// to the package, so a match outside it can only be root-relative: `q/q.txt`
+/// from `p`, which a caller reads as `p/q/q.txt`, a different and missing file.
+/// A pattern that comes back into the package (`../p/*`) is valid.
 ///
 /// `escaped_pkg` and `resolved` are pattern text (the package escaped by
 /// [`escape_fs_literal`]), compared component-wise so `p` does not contain `pq`.
@@ -622,7 +619,7 @@ fn refuse_leaving_package(
 
 /// Lexical path cleanup, matching Go's `path.Clean`: collapses `.` and inner
 /// `..`, drops redundant slashes, and preserves a leading `..`/`/`. Returns "."
-/// for an empty result. Purely lexical — never touches the filesystem.
+/// for an empty result. Never touches the filesystem.
 fn path_clean(path: &str) -> String {
     let rooted = path.starts_with('/');
     let mut out: Vec<&str> = Vec::new();
@@ -647,8 +644,8 @@ fn path_clean(path: &str) -> String {
     }
 }
 
-/// `heph.fs.join(*elems)` — join path elements (variadic strings) with `/` and
-/// clean the result (Go `path.Join` semantics). Empty elements are skipped;
+/// `heph.fs.join(*elems)`: joins path elements (variadic strings) with `/` and
+/// cleans the result (Go `path.Join` semantics). Empty elements are skipped;
 /// all-empty yields "".
 fn path_join(elems: &[&str]) -> String {
     let non_empty: Vec<&str> = elems.iter().copied().filter(|e| !e.is_empty()).collect();
@@ -658,7 +655,7 @@ fn path_join(elems: &[&str]) -> String {
     path_clean(&non_empty.join("/"))
 }
 
-/// `heph.fs.dir(path)` — everything but the last element, cleaned (Go
+/// `heph.fs.dir(path)`: everything but the last element, cleaned (Go
 /// `path.Dir`). Returns "." when there is no directory part.
 fn path_dir(path: &str) -> String {
     match path.rfind('/') {
@@ -668,7 +665,7 @@ fn path_dir(path: &str) -> String {
     }
 }
 
-/// `heph.fs.base(path)` — the last element of `path` (Go `path.Base`). Trailing
+/// `heph.fs.base(path)`: the last element of `path` (Go `path.Base`). Trailing
 /// slashes are stripped first; returns "." for empty and "/" for all-slashes.
 fn path_base(path: &str) -> String {
     if path.is_empty() {
@@ -731,19 +728,18 @@ impl PluginFn for BaseFn {
     }
 }
 
-/// `heph.fs.parent(filename)` — walk up from the calling package's directory,
-/// through each ancestor up to the workspace root, and return the
-/// workspace-root-relative path of the closest `filename`. The search is bounded
-/// at the root so it never wanders the host filesystem (hermeticity), and the
-/// starting directory itself is checked first. Returns `null` when no ancestor
-/// holds the file.
+/// `heph.fs.parent(filename)`: looks in the calling package's directory, then in
+/// each ancestor up to the workspace root, and returns the
+/// workspace-root-relative path of the closest `filename`. The search stops at
+/// the root, so the answer never depends on the host filesystem outside the
+/// workspace. Returns `null` when none of these directories holds the file.
 struct ParentFn;
 
 #[async_trait]
 impl PluginFn for ParentFn {
     async fn call(&self, ctx: &FnCallContext<'_>, args: FnArgs) -> anyhow::Result<FnOutcome> {
         let filename = str_arg("heph.fs.parent", &args)?;
-        // A bare name is required — a nested path would make "closest parent"
+        // A bare name is required: a nested path would make "closest parent"
         // ambiguous and could escape the package with `..`.
         if filename.is_empty() || filename.contains('/') {
             anyhow::bail!(
@@ -763,8 +759,8 @@ impl PluginFn for ParentFn {
                 })?;
                 return Ok(Value::String(s.to_string()).into());
             }
-            // `pop` returns false at the root of the relative path — stop there
-            // rather than climbing above the workspace root.
+            // `pop` returns false at the root of the relative path. Stopping there
+            // keeps the search inside the workspace root.
             if !dir.pop() {
                 return Ok(Value::Null().into());
             }
@@ -790,9 +786,9 @@ fn compile_any(patterns: &[String]) -> anyhow::Result<Arc<wax::Any<'static>>> {
     ))
 }
 
-/// Returns the leading literal path prefix of `pattern` — the run of complete
-/// components that contain no unescaped glob metacharacters — **unescaped**,
-/// with its length in `pattern`'s bytes.
+/// Returns the leading literal path prefix of `pattern`, **unescaped**, with its
+/// length in `pattern`'s bytes. The prefix is the run of complete components
+/// that contain no unescaped glob metacharacters.
 ///
 /// Used as the walk root so a pattern like `mgmt/protos/x/**/*` scans only
 /// `<root>/mgmt/protos/x` instead of the whole workspace. A fully-literal
@@ -850,7 +846,7 @@ fn literal_prefix(pattern: &str) -> (std::borrow::Cow<'_, str>, usize) {
 
 struct CompiledGlob {
     /// The whole normalized pattern. Read only for the one match the split
-    /// below cannot answer on its own — see [`pattern_matches`].
+    /// below cannot answer on its own; see [`pattern_matches`].
     pattern: String,
     glob: GlobMatcher,
     not: Arc<wax::Any<'static>>,
@@ -877,15 +873,14 @@ enum GlobMatcher {
     Whole(Arc<wax::Glob<'static>>),
 }
 
-/// Process-global cache of compiled globs, keyed by the string compiled —
-/// usually the pattern past its literal prefix ([`split_literal_prefix`]).
+/// Process-global cache of compiled globs, keyed by the string compiled. That
+/// is usually the pattern past its literal prefix ([`split_literal_prefix`]).
 ///
 /// Each `wax::Glob::new` builds a regex NFA, and the go provider roots one
 /// source glob per package (`<pkg>/**/*`, `compute_pkg_src_addrs`), so
 /// patterns that differ only in their literal prefix are the common case.
-/// Keyed on the remainder, a workspace compiles a handful (`**/*`, `**/*.go`,
-/// …) once each. Read-mostly: the lock is contended only on first sight of
-/// each key.
+/// Keyed on the remainder, a workspace compiles a few (`**/*`, `**/*.go`, …)
+/// once each. Only the first use of a key takes the write lock.
 fn glob_cache() -> &'static RwLock<FxHashMap<String, Arc<wax::Glob<'static>>>> {
     static CACHE: OnceLock<RwLock<FxHashMap<String, Arc<wax::Glob<'static>>>>> = OnceLock::new();
     CACHE.get_or_init(|| RwLock::new(FxHashMap::default()))
@@ -922,7 +917,7 @@ fn split_literal_prefix(pattern: &str) -> (std::borrow::Cow<'_, str>, &str) {
 /// under the literal prefix, and the compiled remainder matches what follows.
 ///
 /// Equivalent to matching the whole pattern against `rel` for every pattern
-/// [`compile_glob`] accepts — which are exactly the patterns wax accepts. The
+/// [`compile_glob`] accepts, which are exactly the patterns wax accepts. The
 /// prefix holds no wax syntax that could match anything but itself, so the
 /// regex is needed only past it. `test_pattern_matches_agrees_with_whole_pattern`
 /// holds it to wax's answer.
@@ -939,12 +934,12 @@ fn pattern_matches(compiled: &CompiledGlob, rel: &std::path::Path) -> anyhow::Re
         GlobMatcher::Literal => tail.as_os_str().is_empty(),
         GlobMatcher::Whole(glob) => glob.is_match(rel),
         GlobMatcher::Remainder(glob) if tail.as_os_str().is_empty() => {
-            // `rel` *is* the prefix, which only `walk_glob`'s file-root branch
-            // asks: the walk root names a file and the pattern continues below
-            // it (`go.mod/**`). Whether that matches is wax's call on the whole
-            // pattern — `pkg/**` matches `pkg`, `pkg/*` does not — and the
-            // remainder alone answers differently (`*` matches an empty path).
-            // Rare enough to compile the whole pattern for.
+            // `rel` *is* the prefix. Only `walk_glob`'s file-root branch asks
+            // this: the walk root names a file and the pattern continues below
+            // it (`go.mod/**`). Only the whole pattern gives wax's answer:
+            // `pkg/**` matches `pkg`, `pkg/*` does not. The remainder alone
+            // answers differently (`*` matches an empty path). The case is
+            // rare, so compiling the whole pattern for it is acceptable.
             cached_glob(&compiled.pattern)
                 .with_context(|| format!("invalid glob pattern '{}'", compiled.pattern))?
                 .is_match(rel)
@@ -955,13 +950,13 @@ fn pattern_matches(compiled: &CompiledGlob, rel: &std::path::Path) -> anyhow::Re
 
 /// `rel` past the literal `prefix`, or `None` when `rel` does not lie under it.
 ///
-/// Byte-wise, with the boundary checked by hand, so a near-miss (`pkg` against
-/// `pkgx/f`) is a miss and an empty prefix strips nothing. Not
+/// Compares bytes and checks the component boundary itself, so `pkg` does not
+/// match `pkgx/f`, and an empty prefix strips nothing. Not
 /// `Path::strip_prefix`: that parses components on both sides, which costs more
 /// per walked entry than the regex match it guards (measured 2x the whole
-/// match). Byte-wise is exact here because `rel` is the walk root (`prefix`
-/// itself) followed by directory entry names, and wax matches the same raw
-/// bytes. `prefix` is the unescaped path ([`literal_prefix`]), so it compares
+/// match). Comparing bytes is exact here because `rel` is the walk root
+/// (`prefix` itself) followed by directory entry names, and wax matches the same
+/// raw bytes. `prefix` is the unescaped path ([`literal_prefix`]), so it compares
 /// to entry paths as they are on disk: `app/[slug]`, never `app/\[slug\]`.
 /// A prefix with a trailing `/` (`heph.fs.glob("sub/")`) is always a
 /// fully-literal pattern, so the walk only asks about `rel == prefix`.
@@ -980,14 +975,12 @@ fn strip_literal_prefix<'r>(rel: &'r std::path::Path, prefix: &str) -> Option<&'
     Some(std::path::Path::new(std::ffi::OsStr::from_bytes(tail)))
 }
 
-/// Per-request cache of compiled exclude `Any` unions.
+/// One request's compiled excludes: sorted user-exclude set → compiled `Any`.
 ///
-/// Outer key is the `request_id`; inner key is the sorted user-exclude set.
-/// Within a request, targets sharing the same excludes (common when a rule
-/// template fans out across packages) reuse one `wax::any` regex union. Built-in
-/// excludes are constant and prepended on build, so the user set alone keys the
-/// inner entry.
-/// One request's excludes: sorted-exclude-set key → compiled `Any`.
+/// Within a request, targets sharing the same excludes (common when one rule
+/// declares targets in many packages) reuse one `wax::any` regex union. The
+/// built-in excludes are constant and added when the union is compiled, so they
+/// are not in the key.
 type ExcludeBucket = FxHashMap<String, Arc<wax::Any<'static>>>;
 /// request_id → its [`ExcludeBucket`].
 type ExcludeCache = FxHashMap<String, ExcludeBucket>;
@@ -997,15 +990,13 @@ fn exclude_any_cache() -> &'static RwLock<ExcludeCache> {
     CACHE.get_or_init(|| RwLock::new(ExcludeCache::default()))
 }
 
-/// Per-request cache of glob walk results.
+/// One request's glob walk results, keyed by `(root, pattern, excludes)`.
 ///
-/// fs-glob targets are `CacheConfig::off()`, so without this `run` re-walks the
-/// tree (walkdir + per-entry stat) on every call. Within one request the on-disk
-/// tree is immutable, so the artifact set for a given `(root, pattern, excludes)`
-/// is stable — memoize it and skip the walk on repeat calls. Keyed by
-/// `request_id` (outer) and `(root, pattern, excludes)` (inner) so it never
-/// reuses a stale tree across requests. A request's bucket goes when the
-/// request ends ([`forget_request`]), as the exclude cache's does.
+/// fs-glob targets are `CacheConfig::off()`, so without this `run` walks the
+/// tree again on every call. Within one request the on-disk tree is immutable,
+/// so the artifacts for a given key do not change. Another request never reuses
+/// them, because its tree can differ. The bucket is dropped when the request
+/// ends ([`forget_request`]), as the exclude cache's is.
 type GlobResultBucket = FxHashMap<String, Arc<Vec<OutputArtifact>>>;
 /// request_id → its [`GlobResultBucket`].
 type GlobResultCache = FxHashMap<String, GlobResultBucket>;
@@ -1019,8 +1010,8 @@ fn glob_result_cache() -> &'static RwLock<GlobResultCache> {
 /// it when the request ends, so the caches hold only live requests rather than
 /// growing for the life of the process.
 ///
-/// Request ids are unique per process, not per engine, so this touches no
-/// other request's bucket — even one of another engine sharing these
+/// Request ids are unique in the process, not only in one engine, so this
+/// touches no other request's bucket, even one of another engine sharing these
 /// process-wide caches.
 pub fn forget_request(request_id: &str) {
     exclude_any_cache().write().remove(request_id);
@@ -1092,13 +1083,12 @@ fn compile_glob(
     pattern: &str,
     exclude: &[String],
 ) -> anyhow::Result<CompiledGlob> {
-    // Validity is the whole pattern's, as wax judges it — not the remainder's.
+    // A pattern is valid when wax accepts the whole of it, not the remainder.
     // The literal prefix is cut on heph's metacharacter set, which is not wax's
     // (`a(b`, `a:b` and `$` are wax syntax that `literal_prefix` treats as
-    // literal), and a cut can also remove the left neighbour a wax rule checks
-    // (`pkg/{**/a,b}` is rejected, `{**/a,b}` is not). Parsing the whole without
-    // compiling it keeps the accepted set exactly what it was, at a fraction of
-    // a compile.
+    // literal). A cut can also remove the left neighbour a wax rule checks
+    // (`pkg/{**/a,b}` is rejected, `{**/a,b}` is not). Parsing the whole pattern
+    // costs a fraction of compiling it.
     hwalk::check_glob(pattern).with_context(|| format!("invalid glob pattern '{pattern}'"))?;
 
     let (prefix, remainder) = split_literal_prefix(pattern);
@@ -1107,8 +1097,8 @@ fn compile_glob(
         "" => GlobMatcher::Literal,
         remainder => match cached_glob(remainder) {
             Ok(glob) => GlobMatcher::Remainder(glob),
-            // Not a verdict on the pattern: the whole decides, and its error
-            // is the one the user sees.
+            // This does not mean the pattern is invalid. The whole pattern
+            // decides, and its error is the one the user sees.
             Err(_) => GlobMatcher::Whole(
                 cached_glob(pattern)
                     .with_context(|| format!("invalid glob pattern '{pattern}'"))?,
@@ -1144,15 +1134,15 @@ fn compile_glob(
 /// Recursion runs through the shared [`CachedWalker`]: every `readdir` and every
 /// file content hash is served from the cross-run fswalk cache when the tree is
 /// unchanged. Filtering (glob match, excludes, skip-dir pruning, generated
-/// files) is applied here — the walker itself is consumer-agnostic. Starts at
-/// the pattern's literal prefix so a rooted pattern (`a/b/**/*`) scans only
+/// files) is applied here; the walker knows nothing of it. Starts at the
+/// pattern's literal prefix so a rooted pattern (`a/b/**/*`) scans only
 /// `<root>/a/b`, not the whole tree.
 ///
-/// Generated files: one codegen index snapshot per walk, asked per matched
-/// file, with the section's territory carried down the walk like
-/// `dir_in_heph`; `Generated` and `Modified` are left out and returned beside
-/// the artifacts for the caller to report. After the walk, a commit since the
-/// snapshot is rechecked against the kept paths.
+/// Generated files: the walk takes one codegen index snapshot and asks it per
+/// matched file. It carries the section's territory down like `dir_in_heph`.
+/// `Generated` and `Modified` files are left out and returned beside the
+/// artifacts for the caller to report. After the walk, the kept paths are
+/// checked against any commit made since the snapshot.
 fn walk_glob(
     walker: &CachedWalker,
     root: &std::path::Path,
@@ -1173,17 +1163,17 @@ fn walk_glob(
     // which case the walk root is that single file, not a directory to descend.
     match std::fs::metadata(&walk_root) {
         Ok(m) if m.is_dir() => {
-            // "Does this path resolve inside a `.heph*` dir" is carried down the
-            // walk instead of being re-derived per entry. `canonicalize` resolves
-            // every component, so asking it per file re-walks the same ancestor
-            // chain once per entry; carried, the whole walk pays one call for the
-            // root plus one per symlink it meets.
+            // The walk carries "does this path resolve inside a `.heph*` dir" down
+            // from parent to child. `canonicalize` resolves every component, so
+            // calling it per file resolves the same ancestors again each time.
+            // Carried, the whole walk pays one call for the root plus one per
+            // symlink it meets.
             //
-            // Sound because `read_dir` reports a symlink as `Symlink`, never as
-            // `Dir` — so every directory pushed here is a real one, and for a real
-            // directory `canonicalize(dir/name)` is `canonicalize(dir).join(name)`.
-            // Its components are therefore the parent's plus `name`, which is
-            // exactly what the two operands below test.
+            // This is correct because `read_dir` reports a symlink as `Symlink`,
+            // never as `Dir`, so every directory pushed here is a real one. For a
+            // real directory `canonicalize(dir/name)` is
+            // `canonicalize(dir).join(name)`, so its components are the parent's
+            // plus `name`.
             let root_in_heph = resolves_into_heph_dir(&walk_root);
             // Section territory is carried the same way: a directory a line
             // covers makes every entry under it territory without a match.
@@ -1208,8 +1198,8 @@ fn walk_glob(
                         entry.kind,
                         hwalk::EntryKind::File | hwalk::EntryKind::Symlink
                     ) {
-                        // A symlink-to-dir is rejected by `file_hash` (which follows
-                        // and errors on a dir), matching the old walk.
+                        // A symlink to a directory is left out: `file_hash` follows
+                        // it and errors on a directory.
                         emit_glob_file(
                             walker,
                             root,
@@ -1285,8 +1275,8 @@ fn emit_glob_file(
     let Some(rel_str) = rel.to_str() else {
         anyhow::bail!("glob entry path is not valid UTF-8: {}", rel.display());
     };
-    // A generated file is sourced from its generator only: reading it here
-    // would double-source the generated content.
+    // A generated file comes from its generator only. Reading it here too would
+    // give a consumer the same content from two sources.
     if let Some((lookup, parent_territory)) = codegen
         && let Some(ex) = lookup.exclusion(rel_str, parent_territory)?
     {
@@ -1367,9 +1357,9 @@ fn memoize_glob_walk(
 /// none for a path into a `.heph*` dir. Synchronous: one codegen index
 /// lookup, a stat and, on a walker miss, a full read and hash.
 ///
-/// A generated path is never re-read as raw source: it fails for one heph
-/// recorded ([`CodegenFileError`]) and yields nothing for an unrecorded
-/// section match, with a warning.
+/// A generated path is never read as source. One that heph recorded is an error
+/// ([`CodegenFileError`]). One that only a section line covers yields nothing,
+/// with a warning.
 fn file_artifacts(
     walker: &CachedWalker,
     root: &std::path::Path,
@@ -1457,7 +1447,8 @@ impl Driver {
         }
     }
 
-    /// Read generated files through `codegen` (without it, nothing is).
+    /// Leaves out the files `codegen` says heph generated. Without it, every file
+    /// is source.
     #[must_use]
     pub fn with_codegen(mut self, codegen: FsCodegen) -> Self {
         self.codegen = codegen;
@@ -1619,13 +1610,13 @@ impl hplugin::driver::Driver for Driver {
         let def = req.target.def::<FsDef>();
         let root = &req.tree_root_path;
 
-        // The stat, `read_dir` and hash below are synchronous filesystem work:
-        // run inline, each would park a runtime worker for its whole duration,
-        // and fs targets reserve no cpu, so enough concurrent ones would park
-        // every worker and stall the reactor (#180). They run on the bounded
-        // blocking pool instead. Neither the walker (parking_lot mutexes, an
-        // r2d2 sqlite pool) nor the walk awaits or waits on another
-        // `hcore::blocking` job, so nothing here nests.
+        // The stat, `read_dir` and hash below are synchronous filesystem work, so
+        // they run on the bounded blocking pool. Run inline, each would block a
+        // runtime worker for its whole duration. Fs targets reserve no cpu, so
+        // enough concurrent ones would block every worker and stall the reactor.
+        // Neither the walker (parking_lot mutexes, an r2d2 sqlite pool) nor the
+        // walk waits on another `hcore::blocking` job, so these jobs never nest.
+        // https://github.com/hephbuild/heph/pull/180
         let root = root.to_path_buf();
         match def {
             FsDef::File { path } => {
@@ -1653,8 +1644,8 @@ impl hplugin::driver::Driver for Driver {
                 compiled,
             } => {
                 // Within a request the tree is immutable, so the walk result for
-                // this `(root, pattern, excludes)` is memoized — repeat calls
-                // skip even the walker round-trips, and the hop to the pool.
+                // this `(root, pattern, excludes)` is memoized. Repeat calls skip
+                // the walker and the blocking pool.
                 let key = glob_walk_key(&root, pattern, exclude);
                 let artifacts = match memoized_glob_walk(req.request_id, &key) {
                     Some(artifacts) => artifacts,
@@ -1716,7 +1707,7 @@ mod tests {
         StdCancellationToken::new()
     }
 
-    /// `heph.fs.glob`'s package boundary (OPT-22), on the near misses.
+    /// `heph.fs.glob`'s package boundary, on the near misses.
     #[test]
     fn a_glob_may_not_leave_its_package() {
         let check = |pkg: &str, pattern: &str| {
@@ -1886,7 +1877,7 @@ mod tests {
         }
     }
 
-    /// `join` is variadic — each element is its own string positional.
+    /// `join` is variadic: each element is its own string positional.
     fn call_join(elems: Vec<&str>) -> String {
         let root = std::path::Path::new("/");
         let ctx = FnCallContext { pkg: "", root };
@@ -2140,7 +2131,7 @@ mod tests {
     #[tokio::test]
     async fn test_driver_parse_invalid_glob_fails() {
         let driver = Driver::default();
-        // Unmatched alternation — wax rejects at parse time.
+        // Unclosed alternation: wax rejects it at parse time.
         let config = std::collections::HashMap::from([(
             "p".to_string(),
             Value::String("ogen.{yml,yaml".to_string()),
@@ -2157,9 +2148,9 @@ mod tests {
     }
 
     /// An `fs.skip` set that parses but exceeds the regex size limit fails every
-    /// fs walk — the driver's glob, with and without user excludes, and
-    /// `heph.fs.glob` — naming the limit, rather than walking with nothing
-    /// pruned by glob.
+    /// fs walk, and the error names the limit. Otherwise the walk would prune
+    /// nothing by glob. The walks are `heph.fs.glob` and the driver's glob, with
+    /// and without user excludes.
     #[tokio::test]
     async fn test_an_uncompilable_skip_set_fails_the_glob() {
         let tmp = tempdir().unwrap();
@@ -2222,9 +2213,8 @@ mod tests {
         );
     }
 
-    /// An fs target that declares no `cpu` advertises 0 CPU (D3); a
-    /// declaration replaces that `cpu`, keeps its other pools, and moves no
-    /// def hash (U5).
+    /// An fs target that declares no `cpu` advertises 0 CPU. A declaration
+    /// replaces that `cpu`, keeps its other pools, and moves no def hash.
     #[tokio::test]
     async fn resources_default_light_and_declared_unhashed() {
         let parse = |extra: Option<Value>| async move {
@@ -2358,9 +2348,8 @@ mod tests {
 
     /// One file has one hashout however it was sourced: `fs:file` binds its
     /// path into the hashout exactly as a glob entry does, so `file("pkg/a.go")`
-    /// and a `glob()` matching only that file emit the same hashout — and it is
-    /// the path-bound form, not the bare content hash, so the same bytes at
-    /// another path hash differently.
+    /// and a `glob()` matching only that file emit the same hashout. It is not
+    /// the bare content hash: the same bytes at another path hash differently.
     #[tokio::test]
     async fn test_file_and_single_file_glob_share_a_hashout() {
         let driver = Driver::default();
@@ -2468,7 +2457,7 @@ mod tests {
         fs::write(&p, b"stable content").unwrap();
         let before = file_hashout(&p, false).unwrap();
         // Bump mtime far into the future without touching the bytes; the content
-        // hash must not move (mtime is no longer part of the identity).
+        // hash must not move (mtime is not part of the identity).
         let f = std::fs::OpenOptions::new().write(true).open(&p).unwrap();
         f.set_modified(SystemTime::now() + Duration::from_secs(60 * 60 * 24 * 365))
             .unwrap();
@@ -2482,7 +2471,7 @@ mod tests {
 
     /// `walk_glob` matches the right files (recursively), hashes them, and skips a
     /// file the codegen index recorded. Cross-run cache mechanics are tested in
-    /// `htwalk::cached_walker`.
+    /// `hwalk::cached_walker`.
     #[test]
     fn test_walk_glob_matches_and_skips_codegen() {
         let tmp = tempdir().unwrap();
@@ -2514,10 +2503,10 @@ mod tests {
         assert_eq!(excluded, vec!["sub/b.rs"]);
     }
 
-    /// End of walk (codegen index spec, Snapshot): another writer commits a
-    /// pending row for `b.rs` while the glob walks. The walk classified `b.rs`
-    /// from its snapshot, taken before that commit, so it kept it as `Source`;
-    /// the end-of-walk recheck must move it to excluded.
+    /// Another writer commits a pending row for `b.rs` while the glob walks. The
+    /// walk classified `b.rs` from its snapshot, taken before that commit, so it
+    /// kept it as `Source`. The recheck at the end of the walk must move it to
+    /// excluded.
     ///
     /// The commit is injected from the index's `lstat` of the recorded `a.rs`,
     /// which only the walk's own lookup of `a.rs` makes: after the snapshot,
@@ -2613,24 +2602,23 @@ mod tests {
         );
     }
 
-    /// The walk carries "resolves into a `.heph*` dir" down from each directory
-    /// rather than re-deriving it per entry, so a symlink pointing into the cache
-    /// must still be caught: it is the one entry kind the carried answer cannot
-    /// settle, and the whole check exists for it.
+    /// The walk skips a symlink that points into the cache. It carries "resolves
+    /// into a `.heph*` dir" down from each directory, and a symlink is the one
+    /// entry kind for which that carried answer is not enough.
     #[cfg(unix)]
     #[test]
     fn test_walk_glob_skips_a_symlink_into_the_cache_beside_plain_files() {
         let tmp = tempdir().unwrap();
         let root = tmp.path();
-        // The cache lives outside the walked tree so the walk cannot reach it by
-        // descent — only by following the link.
+        // The cache lives outside the walked tree so the walk can reach it only
+        // by following the link.
         let cache = tempdir().unwrap();
         let cache_dir = cache.path().join(".heph3");
         fs::create_dir(&cache_dir).unwrap();
         fs::write(cache_dir.join("generated.rs"), b"generated").unwrap();
 
         fs::create_dir(root.join("sub")).unwrap();
-        // Plain files either side of the link: these take the carried answer.
+        // Plain files on both sides of the link: these take the carried answer.
         fs::write(root.join("sub").join("a.rs"), b"aaa").unwrap();
         fs::write(root.join("sub").join("z.rs"), b"zzz").unwrap();
         std::os::unix::fs::symlink(
@@ -2654,9 +2642,8 @@ mod tests {
         );
     }
 
-    /// A directory literally named `.heph*` inside the walked tree excludes its
-    /// contents too — the carried answer has to pick that up when the directory
-    /// is pushed, not only at the walk root.
+    /// A directory literally named `.heph*` excludes its contents anywhere in the
+    /// walked tree, not only at the walk root.
     #[test]
     fn test_walk_glob_skips_files_under_a_nested_heph_dir() {
         let tmp = tempdir().unwrap();
@@ -2783,11 +2770,10 @@ mod tests {
         assert_eq!(third.artifacts.len(), 3, "newly added c.rs is picked up");
     }
 
-    /// A glob over a tree containing a symlink-to-dir (matching the pattern) and a
-    /// dangling symlink must NOT error: `file_hashout` opens+reads, so these
-    /// would otherwise blow up with EISDIR/ENOENT. A symlink-to-FILE is sourced,
-    /// with its exec marker and content both taken from the followed target (so
-    /// it hashes identically to the target itself).
+    /// A glob whose pattern matches a symlink to a directory and a dangling
+    /// symlink must not error, although hashing them fails with EISDIR and
+    /// ENOENT. A symlink to a file is sourced, with its exec marker and content
+    /// both taken from the followed target.
     #[cfg(unix)]
     #[tokio::test]
     async fn test_driver_run_glob_follows_file_links_and_skips_dir_links() {
@@ -2819,7 +2805,6 @@ mod tests {
             root.to_path_buf(),
             &hashin,
         );
-        // The headline regression: must not error on the symlinked dir / dangling.
         let res = driver.run(req, &ctoken()).await.unwrap();
 
         let by_name: std::collections::HashMap<&str, &str> = res
@@ -3025,7 +3010,7 @@ mod tests {
         fs::write(tmp.path().join("pkg/main.rs"), b"").unwrap();
 
         // A `fs.skip` glob (`**/node_modules/**`) excludes the whole subtree at
-        // any depth — and prunes the dir so the walk never descends into it.
+        // any depth, and prunes the dir so the walk never descends into it.
         let skip = Arc::new(Ignore::new(&[], &["**/node_modules/**".to_string()]).unwrap());
         let driver = Driver::new(skip, Arc::new(CachedWalker::disabled()));
 
@@ -3315,9 +3300,9 @@ mod tests {
 
     #[tokio::test]
     async fn test_driver_run_glob_dot_segment_in_middle_matches() {
-        // Pattern with `/./` in the middle previously compiled in wax but
-        // matched nothing because wax walks on-disk paths that never contain
-        // literal `.` segments. Driver normalizes before compile.
+        // The driver normalizes a pattern before it compiles it. Without that, a
+        // pattern with `/./` in the middle compiles in wax but matches nothing,
+        // because on-disk paths never contain a literal `.` segment.
         let driver = Driver::default();
         let tmp = tempdir().unwrap();
         let nested = tmp.path().join("mgmt/protos/x/bsdiff/v1");
@@ -3364,8 +3349,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_driver_run_glob_parent_segment_in_middle_matches() {
-        // `a/b/../c` is equivalent to `a/c` on disk; wax does not collapse
-        // `..` so driver normalizes before compile.
+        // `a/b/../c` is equivalent to `a/c` on disk. Wax does not collapse
+        // `..`, so the driver normalizes the pattern before it compiles it.
         let driver = Driver::default();
         let tmp = tempdir().unwrap();
         fs::create_dir_all(tmp.path().join("mgmt/protos/x")).unwrap();
@@ -3666,9 +3651,9 @@ mod tests {
     }
 
     /// The one match the prefix split cannot decide alone: the walk root is a
-    /// file and the pattern continues below it. wax's answer for the whole
-    /// pattern is what counts — `go.mod/**` matches the file, `go.mod/*` does
-    /// not — not the remainder's answer for an empty path.
+    /// file and the pattern continues below it. The answer must be wax's for the
+    /// whole pattern (`go.mod/**` matches the file, `go.mod/*` does not), not the
+    /// remainder's answer for an empty path.
     #[test]
     fn test_walk_glob_file_at_literal_prefix_matches_as_whole_pattern() {
         let tmp = tempdir().unwrap();
@@ -3716,7 +3701,7 @@ mod tests {
     }
 
     /// `pattern_matches` must answer exactly what wax answers for the whole
-    /// pattern: the prefix split is an optimization, not a semantics change.
+    /// pattern: the prefix split is only an optimization.
     #[test]
     fn test_pattern_matches_agrees_with_whole_pattern() {
         use wax::Program as _;
@@ -3840,7 +3825,7 @@ mod tests {
     #[test]
     fn test_compile_glob_exclude_cache_is_per_request() {
         // Different request ids do not share exclude `Any`s, even for the same
-        // set — buckets are keyed by request.
+        // set: buckets are keyed by request.
         let skip = Arc::new(Ignore::default());
         let exclude = ["vendor/**".to_string()];
         let a = compile_glob(&skip, "req-iso-a", "**/*.go", &exclude).unwrap();
@@ -4211,8 +4196,8 @@ mod tests {
     }
 
     /// A real codegen index over `root` (its db under `root/.heph`) in which
-    /// `rel`, already on disk, is recorded as written by `addr` — through the
-    /// write protocol, as the engine's `copy` write-back records it.
+    /// `rel`, already on disk, is recorded as written by `addr`. It goes through
+    /// the write protocol, as the engine's `copy` write-back does.
     fn index_recording(root: &std::path::Path, rel: &str, addr: &str) -> Arc<CodegenIndex> {
         let walker = Arc::new(CachedWalker::disabled());
         let fs = Arc::new(hwalk::codegen_index::RealFs::new(walker));
@@ -4249,7 +4234,7 @@ mod tests {
         let wb = index
             .begin_write_back(TargetLockGuard::new(addr, Box::new(())), plan)
             .unwrap();
-        // Step 3 (the bytes) already happened: they are on disk.
+        // The bytes are already on disk, so there is nothing to write here.
         wb.settle(&|_| true).unwrap();
         index
     }
@@ -4498,9 +4483,9 @@ mod tests {
         symlink(&blob, &link_heph).unwrap();
         assert!(resolves_into_heph_dir(&link_heph));
 
-        // The load-bearing case: a real file reached *through* a symlinked
-        // directory (`gen -> .heph/cache/gen`). The leaf is not itself a
-        // symlink, but it transitively resolves inside the cache.
+        // A real file reached *through* a symlinked directory
+        // (`gen -> .heph/cache/gen`). The file is not itself a symlink, but it
+        // resolves inside the cache.
         let cache_gen = cache.join("gen");
         fs::create_dir_all(cache_gen.join("some")).unwrap();
         let deep = cache_gen.join("some").join("file.txt");
@@ -4541,10 +4526,9 @@ mod tests {
 
     /// Runs an fs target whose one match, `slow.txt`, is a symlink to a FIFO,
     /// alongside a 1ms heartbeat, and asserts the heartbeat never stalls. The
-    /// FIFO makes hashing block in `open` until a writer thread shows up
-    /// `STALL` later — a run of a known, deterministic duration with no huge
-    /// tree on disk. Inline on the only worker, the heartbeat stalls for all
-    /// of it.
+    /// FIFO makes hashing block in `open` until a writer thread opens it `STALL`
+    /// later, so the run has a known duration without a huge tree on disk. If
+    /// the run blocks the only worker, the heartbeat stalls for all of it.
     async fn assert_run_leaves_the_worker_free(key: &str, val: &str, request_id: &str) {
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::time::{Duration, Instant};

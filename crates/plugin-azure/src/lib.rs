@@ -1,26 +1,27 @@
-//! The azure plugin's remote cache backend: `az://`, `adl://`, `azure://`,
-//! `abfs://` and `abfss://` caches on Azure Blob Storage (and ADLS Gen2), over
-//! the `cache-objstore` kit with object_store's Azure store; and its BUILD
-//! function, `heph.azure.workload` ([`functions`]).
+//! The azure plugin's remote cache backend, and its BUILD function
+//! `heph.azure.workload` ([`functions`]). The backend serves `az://`,
+//! `adl://`, `azure://`, `abfs://` and `abfss://` caches on Azure Blob Storage
+//! and ADLS Gen2. It uses the `cache-objstore` kit with object_store's Azure
+//! store.
 //!
-//! What this plugin owns, and core no longer knows:
+//! What this plugin owns, and core does not know:
 //! - the schemes, and which material a credentialed cache takes (`bearer`);
-//! - the `HEPH_AZURE_*` namespace, the cache's own `HEPH_CACHE_<NAME>_*` one
-//!   (whose prefix the host hands it), and the ambient `AZURE_*` variables,
-//!   all read from the environment the host hands it in the open request,
-//!   never from the process;
-//! - which of those settings choose who signs ([`signs`]): none of them is
-//!   read, and one in heph's namespaces on a cache naming no credential is
-//!   refused ([`cache_objstore::SigningSetting`]);
+//! - the environment variables: the `HEPH_AZURE_*` namespace, the cache's own
+//!   `HEPH_CACHE_<NAME>_*` one (the host hands over its prefix), and the
+//!   ambient `AZURE_*` variables. It reads them from the environment in the
+//!   host's open request, never from the process;
+//! - which of those settings choose who signs ([`signs`]). It uses none of
+//!   them, and refuses one in heph's namespaces on a cache naming no
+//!   credential ([`cache_objstore::SigningSetting`]);
 //! - the `https://` hosts of Blob Storage, ADLS Gen2 and Fabric
 //!   ([`HTTPS_HOSTS`]), which the host refuses as a plain HTTP cache and
 //!   rewrites onto `az://<container>@<account host>/…`;
 //! - which cache options it takes: none.
 //!
 //! A cache naming a credential signs with that credential's bearer token and
-//! nothing else: no `HEPH_*` or ambient variable supplies a credential, and the
-//! token is asked of the host, which keeps and refreshes it. A cache naming
-//! none sends its requests unsigned.
+//! nothing else: no `HEPH_*` or ambient variable supplies a credential. The
+//! backend asks the host for the token, and the host keeps and refreshes it. A
+//! cache naming no credential sends its requests unsigned.
 
 use async_trait::async_trait;
 use cache_objstore::{
@@ -68,15 +69,15 @@ pub const HTTPS_HOSTS: [&str; 4] = [
 /// account: object_store reads it from the user part's host.
 const HTTPS_REWRITE: &str = "az://{first}@{host}/{rest}";
 
-/// The env-var prefix that scopes a setting to heph's Azure caches: the
-/// suffix is any name object_store's `AzureConfigKey` accepts, matched
+/// The prefix of an environment variable that sets heph's Azure caches only.
+/// The suffix is any name object_store's `AzureConfigKey` accepts, matched
 /// case-insensitively, so `HEPH_AZURE_ACCOUNT_NAME` is
 /// `AZURE_STORAGE_ACCOUNT_NAME`. The suffix is that name verbatim, never a
-/// shortened one: the full `HEPH_AZURE_AZURE_STORAGE_ACCOUNT_NAME` names the
-/// same setting, but `HEPH_AZURE_STORAGE_ACCOUNT_NAME` is refused
-/// (`storage_account_name` is no setting). One variable under it replaces the
-/// whole ambient environment; see [`SchemeEnv`]. A cache's own
-/// `HEPH_CACHE_<NAME>_` namespace outranks it.
+/// shortened one. The full `HEPH_AZURE_AZURE_STORAGE_ACCOUNT_NAME` names the
+/// same setting, but `HEPH_AZURE_STORAGE_ACCOUNT_NAME` is refused, because
+/// `storage_account_name` is not a setting. One variable with this prefix
+/// replaces the whole ambient environment; see [`SchemeEnv`]. A cache's own
+/// `HEPH_CACHE_<NAME>_` namespace takes precedence over it.
 pub const AZURE_ENV_PREFIX: &str = "HEPH_AZURE_";
 
 /// The label of these caches in telemetry and diagnostics.
@@ -262,9 +263,9 @@ fn store_uri(url: &Url) -> String {
     }
 }
 
-/// What an error says of a cache's URI: [`store_uri`], without the user part
-/// where that may be a login rather than a container: beside a password, or
-/// before a host that is a container itself (it has no dot).
+/// What an error says of a cache's URI: [`store_uri`], without a user part
+/// that may be a login and not a container. That is a user part beside a
+/// password, or before a host that is a container itself (it has no dot).
 fn shown_uri(url: &Url) -> String {
     let account = url.host_str().is_some_and(|host| host.contains('.'));
     if account && url.password().is_none() {
@@ -276,9 +277,9 @@ fn shown_uri(url: &Url) -> String {
 
 /// Whether an Azure setting chooses who signs: a key, a SAS, a token, a
 /// service principal, a managed identity, the CLI, a Fabric session, or the
-/// credential type. Where the account and container are and how to reach
-/// them is not. A setting object_store adds later counts as one until it is
-/// classified here.
+/// credential type. A setting that says where the account and container are,
+/// or how to reach them, does not. A setting that a later object_store adds
+/// counts as one that signs until it is classified here.
 pub fn signs(key: &AzureConfigKey) -> bool {
     !matches!(
         key,
@@ -294,10 +295,9 @@ pub fn signs(key: &AzureConfigKey) -> bool {
     )
 }
 
-/// The cache credential's bearer token as the store's credential, asked of
-/// the host on each request the store signs: the host keeps the material and
-/// refreshes it in place, so a token it renewed is the one the next request
-/// carries.
+/// The cache credential's bearer token as the store's credential. The store
+/// asks the host for it on each request it signs. The host keeps the material
+/// and refreshes it in place, so the next request carries a renewed token.
 fn azure_credential(material: &Material) -> anyhow::Result<AzureCredential> {
     bearer_token(material).map(|token| AzureCredential::BearerToken(token.to_owned()))
 }

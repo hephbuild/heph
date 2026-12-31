@@ -1,11 +1,11 @@
 //! The container rules: build an image, and move one between a registry, the
 //! local daemon and the cache. Depends on the contract + `heph-driver-support`.
 //!
-//! The plugin is named for the artifact — an OCI image — and each *driver* is
-//! named for what it needs from the host, because that is the part a user has to
-//! plan around. `docker_build` says it shells out to `docker buildx`; `oci_push`
-//! and `oci_pull` speak the distribution protocol in-process and need no host
-//! binary at all. See [`pluginoci`] for the split.
+//! The plugin is named for the artifact, an OCI image. Each *driver* is named for
+//! what it needs from the host, because a user has to plan for that.
+//! `docker_build` says it shells out to `docker buildx`. `oci_push` and
+//! `oci_pull` speak the distribution protocol in-process and need no host binary
+//! at all. See [`pluginoci`] for the split.
 //!
 //! Not compiled into the CLI: like the go plugin, this ships as a loadable
 //! cdylib (`crates/plugin-oci-cdylib`) published per os/arch with a

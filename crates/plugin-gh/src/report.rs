@@ -1,15 +1,12 @@
-//! Machine-readable surfaces: workflow annotations, the JSON document, and the
+//! Machine-readable output: workflow annotations, two JSON documents, and the
 //! `GITHUB_OUTPUT` scalars.
-//!
-//! Three consumers, three shapes:
 //!
 //! - **`::error::` annotations** reach a *human* while the job is still running.
 //!   They stream onto the run page and appear inline in the job log at the point
-//!   of failure, cost zero API calls, and are immune to rate limits. Nothing else
-//!   in Actions has all four properties, which is why they are the primary live
-//!   channel rather than a nicety.
+//!   of failure. They cost zero API calls and have no rate limit. Nothing else
+//!   in Actions has all four properties, so they are the primary live channel.
 //! - **The JSON document** is what an agent reads to decide what to do next.
-//!   Unbounded, written to a file.
+//!   It is unbounded and written to a file.
 //! - **The embedded JSON** is a *different, hard-capped* document for an agent
 //!   that can only fetch the comment through the API. See [`EMBED_MAX`].
 
@@ -21,17 +18,15 @@ pub(crate) const SCHEMA: &str = "heph.gha/1";
 
 /// Hard cap on the JSON embedded in a comment body.
 ///
-/// The embed is **not** the same document as the file. It lives inside a body
-/// GitHub caps at 65,536 characters — a budget already shared with the header,
-/// the failure boxes, and every other step's section in the same job. At 20k
-/// targets a naive embed of the full document is tens of KiB on its own and
-/// would consume the entire comment.
+/// The embed is **not** the same document as the file. It is inside a body that
+/// GitHub caps at 65,536 characters. The header, the failure boxes and every
+/// other step's section in the same job share that budget. At 20k targets the
+/// full document is tens of KiB and would fill the comment.
 ///
-/// So the embed carries counters, status, elapsed and **root addrs only** — no
-/// log tails, no slowest list, no package rollups — and is budgeted *first*,
-/// before any prose. That ordering matters: a truncated *fact* is recoverable for
-/// a human, but a truncated JSON document is **unparseable**, which breaks the
-/// very agent that depends on it.
+/// So the embed carries counters, status, elapsed and **root addrs only**: no
+/// log tails, no slowest list, no package rollups. It takes its budget *first*,
+/// before any prose. A human can recover from truncated prose, but an agent
+/// cannot parse a truncated JSON document.
 pub(crate) const EMBED_MAX: usize = 2048;
 
 /// Longest addr allowed into the embed.
@@ -55,12 +50,12 @@ fn status_str(t: &Tally, c: &Counters) -> &'static str {
     }
 }
 
-/// The full document — unbounded, for `jsonPath`.
+/// The full document, unbounded, for `jsonPath`.
 ///
-/// `failures` and `slowest` are sorted deterministically so two runs diff
-/// cleanly, and **collateral failures never appear**: they are `blocked_count`
-/// on their root. An agent reading this must not have to re-derive the
-/// root/collateral split any more than a human does.
+/// `slowest` is sorted, longest first. `failures` is in the order in which the
+/// root failures arrived. **Collateral failures never appear**: they are
+/// `blocked_count` on their root, so an agent does not have to separate roots
+/// from collateral itself.
 pub(crate) fn full_document(
     t: &Tally,
     c: &Counters,
@@ -128,9 +123,9 @@ fn root_json(r: &RootFailure) -> serde_json::Value {
 /// The compact document embedded in a comment body, guaranteed to fit
 /// [`EMBED_MAX`] **and to parse**.
 ///
-/// Root addrs are dropped oldest-first until it fits, and what was dropped is
-/// recorded *inside* the JSON — an agent reading a truncated view must be able
-/// to tell that it is truncated, and to find the complete document.
+/// Root addrs are dropped oldest-first until it fits, and the JSON itself
+/// records how many were dropped. An agent that reads a truncated view must be
+/// able to tell that it is truncated, and to find the complete document.
 /// `truncated` and `json_path` are therefore always present.
 pub(crate) fn embedded_document(
     t: &Tally,
@@ -181,15 +176,14 @@ pub(crate) fn embed_marker(json: &str) -> String {
 
 /// `::error::` workflow commands, one per **root** failure.
 ///
-/// Capped at the root count and never emitted for collateral: at 20k targets one
-/// broken leaf blocks thousands, and an annotation each would be 4,000+ lines of
-/// noise burying the one that matters.
+/// Never emitted for collateral. At 20k targets one broken leaf can block
+/// thousands, and one annotation for each would hide the one that matters.
 ///
-/// Target-level only — no `file=`/`line=`. heph cannot produce them:
+/// Target-level only, with no `file=`/`line=`. heph does not have them:
 /// `TargetFailure` carries an addr, a log tail and a cause chain, nothing more.
-/// Regexing `file:line` out of the log tail here would be a zoo of per-language
-/// heuristics living in a reporter, producing *wrong* annotations on the PR diff,
-/// which is worse than none. That waits on driver-emitted structured diagnostics.
+/// Searching the log tail for `file:line` would need a heuristic per language,
+/// and a wrong annotation on the PR diff is worse than none. Correct positions
+/// need structured diagnostics from the drivers.
 pub(crate) fn annotations(roots: &[RootFailure], limit: usize) -> Vec<String> {
     roots
         .iter()
@@ -222,10 +216,10 @@ pub(crate) fn annotations(roots: &[RootFailure], limit: usize) -> Vec<String> {
 
 /// Escape the characters that would terminate or corrupt a workflow command.
 ///
-/// A newline ends the command, so an unescaped multi-line message would spill
-/// the remainder into the log as literal text — and, worse, anything after a
-/// `::` in it could be interpreted as a *new* workflow command. The log tail is
-/// whatever the target printed, so it is untrusted input in this position.
+/// A newline ends the command, so the rest of an unescaped multi-line message
+/// would go into the log as literal text. Worse, anything after a `::` in it
+/// could be interpreted as a *new* workflow command. The log tail is whatever
+/// the target printed, so it is untrusted input here.
 fn escape_annotation(s: &str) -> String {
     s.replace('%', "%25")
         .replace('\r', "%0D")
@@ -233,9 +227,9 @@ fn escape_annotation(s: &str) -> String {
         .replace("::", "%3A%3A")
 }
 
-/// `key=value` lines for `$GITHUB_OUTPUT` — the GHA-native agent surface: free,
-/// no parsing, no rate limit, and readable by a downstream step as
-/// `${{ steps.build.outputs.heph_failed }}`.
+/// `key=value` lines for `$GITHUB_OUTPUT`. A later step reads them as
+/// `${{ steps.build.outputs.heph_failed }}`, with no API call, no parsing and no
+/// rate limit.
 pub(crate) fn github_outputs(
     t: &Tally,
     c: &Counters,
@@ -336,9 +330,8 @@ mod tests {
 
     #[test]
     fn the_embed_always_fits_and_always_parses() {
-        // The case that matters: many roots with huge messages, at 20k targets.
-        // A truncated fact is survivable; a truncated JSON object is not — it
-        // breaks the agent that depends on it.
+        // The hard case is many roots with huge messages, at 20k targets. An
+        // agent cannot parse a truncated JSON object.
         for roots in [0, 1, 10, 200] {
             let t = failing(roots, 4_117, 4_096);
             let c = t.counters();
@@ -351,8 +344,8 @@ mod tests {
             let v: serde_json::Value =
                 serde_json::from_str(&s).unwrap_or_else(|e| panic!("must parse ({roots}): {e}"));
             assert_eq!(v["schema"], SCHEMA);
-            // Mandatory regardless of truncation — without them a truncated view
-            // is a dead end.
+            // Always present: without them, the reader of a truncated view cannot
+            // find the full document.
             assert!(v.get("truncated").is_some(), "truncated always present");
             assert_eq!(
                 v["json_path"], "/tmp/h.json",
@@ -367,8 +360,8 @@ mod tests {
         let c = t.counters();
         let s = embedded_document(&t, &c, 1_000, Some("/tmp/h.json"));
         let v: serde_json::Value = serde_json::from_str(&s).expect("parses");
-        // Roots are capped at ROOTS_KEPT=10 in the tally and further trimmed here
-        // by the byte budget; either way the count must stay exact.
+        // The tally keeps at most `ROOTS_KEPT` (10) roots, and the byte budget
+        // can drop more of them. In both cases the count must stay exact.
         assert_eq!(v["targets"]["failed"], 10, "true count is never lost");
         if v["truncated"] == serde_json::Value::Bool(true) {
             assert!(
@@ -380,7 +373,7 @@ mod tests {
 
     #[test]
     fn the_embed_carries_no_log_tails() {
-        // The whole reason it is a separate document from the file.
+        // Log tails would not fit in the embed. The file has them.
         let t = failing(1, 0, 32);
         let c = t.counters();
         let s = embedded_document(&t, &c, 1_000, None);
@@ -420,9 +413,9 @@ mod tests {
 
     #[test]
     fn an_annotation_cannot_be_broken_by_target_output() {
-        // The log tail is whatever the target printed — untrusted in this
-        // position. A newline would end the workflow command, and a `::` could
-        // start a new one.
+        // The log tail is whatever the target printed, so it is untrusted here.
+        // A newline would end the workflow command, and a `::` could start a
+        // new one.
         let mut t = Tally::default();
         t.apply(&ev(
             0,
@@ -439,8 +432,8 @@ mod tests {
                 upstream_of: None,
                 exit_status: None,
                 exit_code: None,
-                // The injection attempt is the LAST line, which is the one the
-                // annotation actually quotes.
+                // The injection attempt is the last line, because the annotation
+                // quotes that line.
                 log_tail: Some(LogTailData {
                     text: "safe 100% done\n::error title=spoofed::not really failing".into(),
                     start_line: 1,
@@ -452,8 +445,8 @@ mod tests {
         let line = a.first().expect("one annotation");
         assert_eq!(line.lines().count(), 1, "single line: {line}");
         assert!(!line.contains('\n'), "no raw newline: {line}");
-        // A workflow command is `::error title=X::message` — exactly two `::` of
-        // its own. Any more would mean the payload injected one.
+        // A workflow command, `::error title=X::message`, has exactly two `::` of
+        // its own. A third one would come from the payload.
         assert_eq!(
             line.matches("::").count(),
             2,
