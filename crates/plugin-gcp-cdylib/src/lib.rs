@@ -5,9 +5,10 @@
 //! Application Default Credentials through the host's listener), a `gs://`
 //! remote cache backend (`gcp.gcs`) and BUILD functions
 //! (`heph.gcp.access_token`, `heph.gcp.token_env`,
-//! `heph.gcp.workload_identity`). No provider, no driver, no hook. The host
-//! registers them exactly as a builtin's, under the same declaration and
-//! render checks.
+//! `heph.gcp.workload_identity`, `heph.gcp.gcs_auth`, and
+//! `heph.gcp.gcs_object`, which declares targets). No provider, no driver, no
+//! hook. The host registers them exactly as a builtin's, under the same
+//! declaration and render checks.
 //!
 //! None of them reads anything of the configuration but the plugin's name, or
 //! the environment at create: the presenters and the functions are pure, and
@@ -45,6 +46,8 @@ mod tests {
                 "function access_token",
                 "function token_env",
                 "function workload_identity",
+                "function gcs_auth",
+                "function gcs_object",
                 "presenter gcp",
                 "presenter adc",
                 "backend gcs",

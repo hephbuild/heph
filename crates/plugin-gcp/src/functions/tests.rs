@@ -431,13 +431,22 @@ fn convenience_functions_are_pure() {
             .unwrap_or_else(|e| panic!("workload_identity: {e:#}"));
             let a = expand("token_env", &[("adc", Value::Bool(false))])
                 .unwrap_or_else(|e| panic!("token_env(adc = False): {e:#}"));
+            let g = expand("gcs_auth", &[]).unwrap_or_else(|e| panic!("gcs_auth: {e:#}"));
             let every: Vec<String> = functions("gcp").into_iter().map(|d| d.name).collect();
             assert_eq!(
                 every,
-                ["access_token", "token_env", "workload_identity"],
+                [
+                    "access_token",
+                    "token_env",
+                    "workload_identity",
+                    "gcs_auth",
+                    // What it declares: `gcs_object_is_pure`.
+                    "gcs_object",
+                ],
                 "every function is rendered"
             );
             json!({
+                "gcs_auth": g,
                 "access_token": v,
                 "token_env": p,
                 "token_env_no_adc": a,

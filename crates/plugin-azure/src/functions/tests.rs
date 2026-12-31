@@ -4,7 +4,9 @@
 )]
 
 use super::*;
-use hplugin::credential::declare::testing::{assert_pure_across_environments, call, canonical};
+use hplugin::credential::declare::testing::{
+    assert_pure_across_environments, call, call_with, canonical,
+};
 use serde_json::json;
 
 /// A function, its arguments, and what its refusal must say.
@@ -108,9 +110,21 @@ fn convenience_functions_are_pure() {
         || {
             let w = expand("workload", &[("client_id", s("c")), ("tenant_id", s("t"))])
                 .unwrap_or_else(|e| panic!("workload: {e:#}"));
+            let b = call_with(&def("blob_auth"), vec![s("acmetools")], &[])
+                .map(|v| canonical(&v))
+                .unwrap_or_else(|e| panic!("blob_auth: {e:#}"));
             let every: Vec<String> = functions("azure").into_iter().map(|d| d.name).collect();
-            assert_eq!(every, ["workload"], "every function is rendered");
-            json!({ "workload": w })
+            assert_eq!(
+                every,
+                [
+                    "workload",
+                    "blob_auth",
+                    // What it declares: `blob_is_pure`.
+                    "blob",
+                ],
+                "every function is rendered"
+            );
+            json!({ "workload": w, "blob_auth": b })
         },
     );
 }

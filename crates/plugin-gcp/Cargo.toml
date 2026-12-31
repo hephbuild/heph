@@ -21,6 +21,9 @@ object_store = { version = "0.14.2", default-features = false, features = ["gcp"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 url = "2.5.8"
+# `gcs_object`: the arguments and the targets it shares with the other functions
+# that download a file.
+fetch-declare = { path = "../fetch-declare" }
 
 [dev-dependencies]
 hplugin = { package = "plugin", path = "../plugin", features = ["test-support"] }

@@ -24,6 +24,9 @@ use percent_encoding::{AsciiSet, NON_ALPHANUMERIC};
 use std::collections::HashMap;
 use std::num::NonZeroU64;
 
+pub mod bearer;
+pub mod object;
+
 // The `htspec` derive macros expand to `crate::htvalue` / `crate::htspec`.
 pub(crate) use hcore::htvalue;
 pub(crate) use hplugin::htspec;

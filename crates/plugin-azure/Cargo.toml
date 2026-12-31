@@ -18,6 +18,10 @@ object_store = { version = "0.14.2", default-features = false, features = ["azur
 anyhow = "1.0.104"
 async-trait = "0.1.92"
 url = "2.5.8"
+# `blob`: the arguments and the targets it shares with the other functions that
+# download a file, and the decoding of a blob's https URL.
+fetch-declare = { path = "../fetch-declare" }
+percent-encoding = "2.3"
 
 [dev-dependencies]
 # `declare::testing`: a BUILD function called as the host calls it.

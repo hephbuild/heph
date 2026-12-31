@@ -1,8 +1,8 @@
-//! The azure plugin's remote cache backend, and its BUILD function
-//! `heph.azure.workload` ([`functions`]). The backend serves `az://`,
-//! `adl://`, `azure://`, `abfs://` and `abfss://` caches on Azure Blob Storage
-//! and ADLS Gen2. It uses the `cache-objstore` kit with object_store's Azure
-//! store.
+//! The azure plugin's remote cache backend, and its BUILD functions
+//! ([`functions`]). One of them, `heph.azure.blob(...)`, downloads one blob
+//! ([`blob`]). The backend serves `az://`, `adl://`, `azure://`, `abfs://` and
+//! `abfss://` caches on Azure Blob Storage and ADLS Gen2. It uses the
+//! `cache-objstore` kit with object_store's Azure store.
 //!
 //! What this plugin owns, and core does not know:
 //! - the schemes, and which material a credentialed cache takes (`bearer`);
@@ -42,6 +42,11 @@ use object_store::path::Path as ObjPath;
 use std::sync::Arc;
 use url::Url;
 
+// The `htspec` derive macros expand to `crate::htvalue` / `crate::htspec`.
+pub(crate) use hcore::htvalue;
+pub(crate) use hplugin::htspec;
+
+mod blob;
 pub mod functions;
 
 /// The material kind this backend accepts, by the name auth registers it

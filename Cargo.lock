@@ -2228,6 +2228,7 @@ dependencies = [
  "core",
  "percent-encoding",
  "plugin",
+ "url",
 ]
 
 [[package]]
@@ -5308,7 +5309,9 @@ dependencies = [
  "async-trait",
  "cache-objstore",
  "core",
+ "fetch-declare",
  "object_store",
+ "percent-encoding",
  "plugin",
  "plugin-testkit",
  "serde_json",
@@ -5465,6 +5468,7 @@ dependencies = [
  "async-trait",
  "cache-objstore",
  "core",
+ "fetch-declare",
  "object_store",
  "plugin",
  "plugin-testkit",
