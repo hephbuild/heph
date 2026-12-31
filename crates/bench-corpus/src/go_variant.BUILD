@@ -1,19 +1,17 @@
 # Written to `<corpus>/go/BUILD` by `heph-bench corpus`.
 #
-# Declares the Go build variant every target in the generated corpus is
-# parameterized by. The go provider has no implicit default variant — a package
-# with none in ancestry lists no build targets at all — so without this file the
-# whole `go/` subtree lists nothing, and a Tier B scenario matches zero targets,
-# builds nothing, and still exits 0.
+# Declares the Go variant that every target of the generated corpus is built in.
+# The go provider has no default variant: a package lists no build targets unless
+# it, or a package above it, declares one. Without this file, a Tier B scenario
+# matches no target in `go/`, builds nothing, and still exits 0.
 #
-# The platform is resolved at BUILD evaluation time rather than baked in when the
-# corpus is generated, so the generator keeps its "same seed + same params =>
-# byte-identical tree" promise and one corpus can be measured on any supported
-# target without being regenerated. Both builtins already return canonical Go
-# naming (`darwin`/`linux`, `arm64`/`amd64`).
+# The platform is read when heph evaluates this file, not when the corpus is
+# generated. So the same seed and parameters always give the same bytes, and one
+# corpus works on every supported platform. Both functions return Go's names
+# (`darwin`/`linux`, `arm64`/`amd64`).
 #
-# Not named plain `BUILD`: this lives in heph's own source tree, and the name it
-# is copied to is the only place it should ever be read as a package definition.
+# This file is not named `BUILD`, because it is in heph's own source tree. heph
+# must read it as a package definition only where it is copied to.
 provider_state(
     provider = "go",
     variants = {

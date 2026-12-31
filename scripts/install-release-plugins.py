@@ -1,26 +1,23 @@
 #!/usr/bin/env python3
 """Install every plugin published in a heph release into the user-global plugin dir.
 
-The `install-<name>-plugin` devenv scripts build a cdylib from *this tree* and
-write a manifest whose artifact is a sibling file on disk. That is the right
-thing while developing a plugin, and the wrong thing for an installed `heph`,
-which does without whatever of this tree it does not know yet, or refuses the
-plugin if that is a must (docs/PLUGIN_PROTOCOL.md).
+The `install-<name>-plugin` devenv scripts build a plugin from this tree, which
+is right while you develop it. An installed `heph` can be older than this tree.
+Then it does without what it does not know yet, or refuses the plugin if it
+cannot do without (docs/PLUGIN_PROTOCOL.md).
 
-This script takes the other route — it installs the manifests published
-*alongside the binary that is running*, so host and plugins always come from one
-build. A released `manifest: 1` names its assets by urls *relative to the
-manifest* (`plugin-go-lib_darwin_arm64.zst`), each with a checksum.
-Installed for a `path:` entry, those resolve beside the installed manifest on
-disk, so the variant this host selects is downloaded there too, verified against
-its checksum. So is every other asset, such as the go plugin's `heph-govet`
-(`plugin-go-govet_darwin_arm64.tar.zst`), which a `url:` entry would only
-download once something lints. heph checks each again and copies it into its
-plugin store when it first needs it; the files are never used in place.
+This script installs the plugins of the release that the installed `heph` is
+from, so heph and its plugins come from one build. A released manifest names its
+assets by urls relative to itself (`plugin-go-lib_darwin_arm64.zst`), each with a
+checksum. For a `path:` entry, heph looks for them beside the installed manifest.
+So this script downloads there every asset that this host selects, and checks its
+checksum. That includes the go plugin's `heph-govet`
+(`plugin-go-govet_darwin_arm64.tar.zst`), which heph would download for a `url:`
+entry only when something lints. heph checks each file again and copies it into
+its plugin store when it first needs it. It never uses the files in place.
 
-Which plugins get installed is not a list kept here — it is whatever the release
-actually published (`plugin-<name>.json` assets), so a new plugin needs no
-change to this script.
+The script installs every plugin that the release published
+(`plugin-<name>.json`), so a new plugin needs no change here.
 
 Usage:
     install-release-plugins [--version VER] [--dest DIR] [--bin HEPH] [--dry-run]
@@ -45,7 +42,7 @@ import urllib.request
 
 REPO = "hephbuild/heph-artifacts-v1"
 API = f"https://api.github.com/repos/{REPO}/releases/tags/"
-# `plugin-<name>.json` — the `.sha256` sidecar is fetched by name, not matched.
+# Does not match the `.sha256` file beside a manifest, which is fetched by name.
 MANIFEST_RE = re.compile(r"^plugin-([a-z_][a-z0-9_]*)\.json$")
 
 
@@ -198,9 +195,9 @@ def install_one(
     manifest = fetch(assets[manifest_name])
     digest = "sha256:" + hashlib.sha256(manifest).hexdigest()
 
-    # The sidecar is the manifest's own checksum — the value a workspace pins as
-    # `plugins[].checksum`. Verify it here so a truncated download is caught now
-    # rather than as an unexplained load failure later.
+    # The sidecar holds the checksum of the manifest, the value that a workspace
+    # pins as `plugins[].checksum`. Checking it here catches a truncated download,
+    # which would otherwise fail later, when heph loads the plugin.
     if sidecar_name in assets:
         want = fetch(assets[sidecar_name]).decode().strip()
         if want != digest:
@@ -248,9 +245,8 @@ def install_one(
             # A previous release's download, written by this script.
             os.remove(path)
         elif f.endswith((".so", ".dylib")):
-            # A dev install's cdylib, which a `local` manifest named. The new
-            # manifest does not, so it is dead weight; say so rather than
-            # deleting someone's build artifact.
+            # The library of a dev install, which the new manifest does not name.
+            # Somebody built it here, so report it and do not delete it.
             print(f"  note: {path} is now unused (built locally)")
     return plugin_dir
 
