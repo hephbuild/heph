@@ -1286,9 +1286,8 @@ pub mod targetdef {
         /// `apply_transitive` returns. It is for a driver whose run cannot mean
         /// anything else by that text, such as one that runs a shell.
         /// `docs/DEFERRED_VALUES.md` has the rule. **Never part of a def
-        /// hash**: it only refuses. The older plugin interface does not carry
-        /// it, so a def from there decodes to `false`. `inspect def --json`
-        /// leaves it out when `false`.
+        /// hash**: it only refuses. `inspect def --json` leaves it out when
+        /// `false`.
         #[serde(skip_serializing_if = "std::ops::Not::not")]
         pub strict_references: bool,
     }
