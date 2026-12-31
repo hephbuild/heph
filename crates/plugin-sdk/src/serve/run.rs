@@ -11,15 +11,19 @@ use hdriver_support::driver_managed::{
     InputList, ManagedDriver, ManagedRunInput, ManagedRunRequest,
 };
 use hmodel::htaddr::Addr;
+use hplugin::credential::{AnswerHelper, CredentialHelper, check_helper_operation};
 use hplugin::driver::targetdef::wants_source_map;
 use hplugin::driver::{
-    DeferredValue, InputHash, RunClock, RunClockState, RunDef, RunInput, RunRequest, RunResponse,
-    SourceMap, inputartifact,
+    CredentialMount, DeferredValue, InputHash, RunClock, RunClockState, RunDef, RunInput,
+    RunRequest, RunResponse, SourceMap, inputartifact,
+};
+use plugin_abi::convert::run::ask::{
+    AskCredential, ask_credential_reply_from_pb, ask_credential_to_pb,
 };
 use plugin_abi::convert::run::attached::{Event, NextInput, next_input_from_pb};
 use plugin_abi::convert::run::source_map::source_map_entry_from_pb;
 use plugin_abi::convert::run::{
-    Run, StagedEntries, StagedInput, run_failure_to_pb, run_output_to_pb,
+    Presented, Run, StagedEntries, StagedInput, run_failure_to_pb, run_output_to_pb,
 };
 use plugin_abi::op::Op;
 use plugin_abi::protocol::ops::run;
@@ -33,7 +37,7 @@ use std::io::{self, BufReader, Cursor, Read};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::task::{Context, Poll, ready};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt as _, ReadBuf};
 
@@ -101,7 +105,8 @@ async fn asked(
     }
     request.options = options;
     request.scratch = run.scratch;
-    request.credentials = run.credentials;
+    let presented = run.credentials.into_iter();
+    request.credentials = presented.map(|p| can_ask(p, &ours)).collect();
     let ready = run.templates.into_iter();
     let ready = ready.map(|t| (t.text.clone(), DeferredValue::ready(t.value())));
     request.deferred = ready.collect();
@@ -132,6 +137,39 @@ async fn asked(
     Ok(RunResponse::default()
         .with_artifacts(done.artifacts)
         .with_host_paths(done.host_paths))
+}
+
+/// The credential with the helper that asks heph, where it has one.
+fn can_ask(presented: Presented, ours: &Arc<run::Handle>) -> CredentialMount {
+    let Presented { mut mount, helper } = presented;
+    mount.helper = helper.map(|helper| {
+        CredentialHelper::new(Arc::new(AsksHeph {
+            ours: Arc::downgrade(ours),
+            helper,
+        }))
+    });
+    mount
+}
+
+/// The driver may keep it for longer than the run, so it does not hold the run.
+struct AsksHeph {
+    ours: Weak<run::Handle>,
+    helper: String,
+}
+
+#[async_trait::async_trait]
+impl AnswerHelper for AsksHeph {
+    async fn ask(&self, operation: Option<&str>, input: &[u8]) -> anyhow::Result<Vec<u8>> {
+        check_helper_operation(operation)?;
+        let ours = self.ours.upgrade().context("the run is over")?;
+        let asked = ours.ask_credential(ask_credential_to_pb(AskCredential {
+            helper: self.helper.clone(),
+            operation: operation.map(str::to_owned),
+            input: input.to_vec(),
+        }));
+        let asked = asked.map_err(|absent| anyhow::anyhow!("{absent}"))?;
+        Ok(ask_credential_reply_from_pb(asked.await?))
+    }
 }
 
 /// The clock that tells heph when to time the run. It holds `ours` weakly, because the driver may keep
@@ -561,6 +599,26 @@ mod tests {
         assert_eq!(map, Some(BTreeMap::new()));
         let linked = read(asks(), SourceMap::InPackage).expect("a linked driver's");
         assert_eq!(linked, None);
+    }
+
+    /// The limit is checked before anything goes to heph: here there is no run that could take it.
+    #[test]
+    fn an_operation_over_the_limit_is_not_sent_to_heph() {
+        use hplugin::credential::HELPER_OPERATION_MAX;
+
+        let ours = Weak::new();
+        let helper = "0".to_owned();
+        let asks = AsksHeph { ours, helper };
+        let ask = |bytes: usize| {
+            let word = "s".repeat(bytes);
+            let asked = futures::executor::block_on(asks.ask(Some(&word), b""));
+            asked.expect_err("no run").to_string()
+        };
+        assert_eq!(ask(HELPER_OPERATION_MAX), "the run is over");
+        assert_eq!(
+            ask(HELPER_OPERATION_MAX + 1),
+            "the operation of the helper request is over the 256-byte bound"
+        );
     }
 
     /// With two targets for one path, there is no way to choose the right one.

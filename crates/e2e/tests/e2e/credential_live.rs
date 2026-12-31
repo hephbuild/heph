@@ -130,7 +130,7 @@ fn helper_args(value: &str) -> anyhow::Result<(PathBuf, String)> {
 /// password line of the socket's answer.
 async fn ask_git(socket: PathBuf, token: String) -> anyhow::Result<String> {
     let answer = tokio::task::spawn_blocking(move || {
-        heph::engine::credential_socket::ask(
+        hdriver_support::credential_client::ask(
             &socket,
             &token,
             "gh.git",
@@ -157,7 +157,12 @@ fn entries_of(ws: &Workspace, addr: &str) -> anyhow::Result<Vec<(String, String,
         if path.extension().is_none_or(|x| x != "json") {
             continue;
         }
-        let v: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+        let text = match std::fs::read(&path) {
+            // The store deletes an entry that has lapsed, also after it is listed here.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            text => text.with_context(|| format!("read {}", path.display()))?,
+        };
+        let v: serde_json::Value = serde_json::from_slice(&text)?;
         if v.pointer("/addr").and_then(serde_json::Value::as_str) != Some(addr) {
             continue;
         }

@@ -24,7 +24,7 @@ use std::sync::Arc;
 type Ways = Vec<(String, Json)>;
 
 /// Every kind of error that any call can have, and a panic.
-fn ways() -> anyhow::Result<Ways> {
+pub fn ways() -> anyhow::Result<Ways> {
     let failures = runner::failures();
     let failures = failures.as_object().context("the failures")?;
     let step = |(addr, steps): (&String, &Json)| (addr.replace("//p:", ""), steps[0].clone());

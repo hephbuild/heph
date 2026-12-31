@@ -2528,7 +2528,7 @@ async fn a_credential_commands_helper_refreshes_its_nested_credential_without_a_
     // process asks. An ask that hangs must not block the runtime's shutdown.
     let (tx, rx) = tokio::sync::oneshot::channel();
     std::thread::spawn(move || {
-        let _ = tx.send(crate::engine::credential_socket::ask(
+        let _ = tx.send(hdriver_support::credential_client::ask(
             &socket,
             &secret,
             &presenter,

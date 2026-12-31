@@ -72,6 +72,22 @@ impl Scrub {
         self.needles = OnceLock::new();
     }
 
+    /// Also scrubs `values`, and returns whether one of them is new. A helper
+    /// gives the same answer many times in a run, so known values are skipped.
+    pub(crate) fn add_new(&mut self, values: impl IntoIterator<Item = String>) -> bool {
+        let before = self.values.len();
+        for v in values {
+            if !self.values.contains(&v) {
+                self.values.push(v);
+            }
+        }
+        let added = self.values.len() > before;
+        if added {
+            self.needles = OnceLock::new();
+        }
+        added
+    }
+
     /// Also scrub `added` (those not scrubbed already), and stop scrubbing
     /// `removed`: a refreshed credential's swap
     /// ([`RequestState::rotate_scrub`](crate::engine::request_state::RequestState::rotate_scrub)).

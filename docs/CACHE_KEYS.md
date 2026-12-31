@@ -462,7 +462,11 @@ When one fails:
    a key? Then raise the driver's own format version (`COREUTILS_VERSION` for
    the utilities). Record the values of the targets it affects again, and no
    others. The commit says which values moved and why.
-4. `key_golden_k4` and the bytes above never change. What they can't hold is a
+4. Did a hashed input of the recorded target change, but not how it is hashed?
+   For example, the lint key holds the names of heph's functions, so a new
+   function moves it. Then record again only the targets that read that input,
+   and name the input in the commit.
+5. `key_golden_k4` and the bytes above never change. What they can't hold is a
    later part, or a new format with its own name and its own golden test.
 
 A new target adds a value and changes none. A test that says two keys are equal,

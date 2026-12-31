@@ -122,9 +122,11 @@ A credential is a target and not a field on the consumer, for the same reasons a
 
 ## Plugins
 
-This page covers the model and the builtin `auth` plugin. The sources, presenters
-and BUILD functions of a vendor belong to the vendor's plugin. So does the page
-that explains how to use them in a real setup:
+This page explains the model and the two builtin plugins that serve it: `auth`
+and `http_fetch`. The one function of `http_fetch` is
+[`heph.http_fetch.bearer`](#hephhttp_fetchbearer). Each vendor has a plugin with
+its sources, presenters and BUILD functions. That plugin's page shows how to use
+them in a real setup:
 
 | Plugin | Manifest | Provides | Page |
 |---|---|---|---|
@@ -134,9 +136,10 @@ that explains how to use them in a real setup:
 | `oci` | `plugin-oci` | the `oci.docker` presenter; `heph.oci.docker`; the registry drivers' credentials | [docs/plugins/oci.md](plugins/oci.md) |
 | `gh` | `plugin-gh` | the `gh.git` presenter; the `gh.app_token` source; `heph.gh.cli_token`, `job_token`, `actions_id_token`, `app_token`, `present`, `git`, `netrc`; the `gh.actions` CI detector and identity-token provider | [docs/plugins/gh.md](plugins/gh.md) |
 | `azure` | `plugin-azure` | `heph.azure.workload` (no presenter: it presents through `auth`'s template presenter); the `az://` cache backend | [docs/plugins/azure.md](plugins/azure.md) |
+| `http_fetch` | none (builtin) | the `http_fetch` driver; the `http_fetch.bearer` presenter; `heph.http_fetch.bearer` | [below](#hephhttp_fetchbearer) |
 
-Each needs its entry in `plugins:` in `.hephconfig` (see "What to list in
-`plugins:`").
+Each of them, except `http_fetch`, needs an entry in `plugins:` in `.hephconfig`
+(see "What to list in `plugins:`").
 
 **Upgrading.** Older versions of heph served some of this without a plugin. It
 needs the entry of its plugin in `plugins:`:
@@ -731,7 +734,7 @@ to list in `plugins:`"). Without it, the BUILD file is refused at evaluation. Th
 error names the plugin and says to add its entry:
 
 ```
-auth/BUILD:3:18-36: heph.aws.sso_profile: no plugin named "aws"; plugins with functions: auth, fs, relocate.
+auth/BUILD:3:18-36: heph.aws.sso_profile: no plugin named "aws"; plugins with functions: auth, fs, http_fetch, relocate.
 A plugin's functions exist once the workspace configures it: add its entry to `plugins:` in
 `.hephconfig`. See `heph inspect functions`
 ```
@@ -1379,15 +1382,16 @@ presenter has a pinned conformance test.
 | `oci.docker` | [docs/plugins/oci.md](plugins/oci.md#hephocidocker-and-the-ocidocker-presenter) |
 | `gh.git` | [docs/plugins/gh.md](plugins/gh.md#the-ghgit-presenter) |
 | `k8s.kubernetes` | [docs/plugins/k8s.md](plugins/k8s.md#the-k8skubernetes-presenter) |
+| `http_fetch.bearer` | [`heph.http_fetch.bearer`](#hephhttp_fetchbearer): `http_fetch` asks it directly, with no process between them |
 
-Each presenter belongs to the plugin that owns its format, and needs that plugin in
-`.hephconfig` (see "Sources and presenters are plugin components"). The same
-presenter renders the files that a target gets and answers the helper, so the two
-cannot disagree.
+Each presenter belongs to the plugin that owns its format. It needs that plugin
+in `.hephconfig`, unless the plugin is builtin, as `http_fetch` is (see "Sources
+and presenters are plugin components"). The same presenter renders the files of
+a target and answers the helper, so the two cannot disagree.
 
-**Upgrading.** In older versions a helper named a *dialect* (`"dialect":
-"docker"`). heph refuses these. Name the component instead: `"docker"` is
-`"oci.docker"`, `"git"` is `"gh.git"`, `"kubernetes"` is `"k8s.kubernetes"`.
+A helper that names a *dialect* (`"dialect": "docker"`) is refused. Name the
+component instead: `"docker"` is `"oci.docker"`, `"git"` is `"gh.git"`, and
+`"kubernetes"` is `"k8s.kubernetes"`.
 
 ### A presenter's HTTP listener
 
@@ -1591,6 +1595,7 @@ heph waits for any other call until it answers or the run is cancelled.
 |---|---|---|
 | `auth.template` | `auth` (builtin) | `env` and `files` templates |
 | `auth.netrc` | `auth` (builtin) | `heph.auth.netrc`'s merged netrc |
+| `http_fetch.bearer` | `http_fetch` (builtin) | the bearer header of one `http_fetch` request, `heph.http_fetch.bearer` |
 | `gh.git` | `gh` | the git credential helper, `heph.gh.git`, and the helper half of `heph.gh.present` |
 | `aws` | `aws` | the AWS credential process, `heph.aws.process` and `web_identity`, and the merge of every AWS credential of a consumer into one config |
 | `gcp` | `gcp` | the executable credential source of an `external_account` file |
@@ -2048,6 +2053,7 @@ cdylib (`path:` or `url:`):
 | You write | Needs the entry for |
 |---|---|
 | `heph.auth.exec`, `file`, `env`, `passthrough`, `oidc("auth.generic")`, `http`, `socket`, `literal`; `heph.auth.netrc`, an `env`/`files` presentation | nothing (builtin `auth`) |
+| `heph.http_fetch.bearer` | nothing (builtin `http_fetch`) |
 | `heph.<plugin>.<fn>(...)` | `<plugin>` |
 | a `helper` naming `"<plugin>"` or `"<plugin>.<local>"` | `<plugin>` |
 | `when = "ci:<plugin>.<name>"` | `<plugin>` |
@@ -3477,19 +3483,144 @@ here, why the others were skipped, and the caches that name the credential.
 ## Drivers that read a presentation in-process
 
 Some drivers speak their protocol in-process and start no tool. Such a driver
-cannot inherit a presented environment. It reads the one presentation
-that its kind of client already understands:
+cannot inherit a presented environment. It reads a presentation that its kind of
+client already understands:
 
 - The `oci` plugin's registry drivers (`oci.pull`, `oci.push`, `oci.exists`,
   `oci.tag`) read the Docker helper. See
   [Registry drivers](plugins/oci.md#registry-drivers-ocipull-ocipush-ociexists-and-ocitag).
-- The builtin `http_fetch` reads a netrc, below.
+- The builtin `http_fetch` takes a bearer token or a netrc, as the next section
+  explains.
 
 ## `http_fetch`
 
-`http_fetch` downloads in-process too. Like the registry drivers, it reads one
-presentation that an HTTP client already understands: a netrc file at `0600`,
-which `NETRC` points at.
+`http_fetch` also downloads in-process. It takes a credential in one of two
+presentations:
+
+| Presentation | Sends | Use it for |
+|---|---|---|
+| [`heph.http_fetch.bearer`](#hephhttp_fetchbearer) | `Authorization: Bearer <token>` | a server that takes a bearer token |
+| [`heph.auth.netrc`](#hephauthnetrc) | basic auth | a server that takes a username and password, or one target with several hosts that each have their own credential |
+
+### `heph.http_fetch.bearer`
+
+```python
+# //auth/BUILD
+target(
+    name = "artifacts",
+    driver = "auth.credential",
+    sources = [
+        heph.auth.env(fields = {"token": "ARTIFACTS_TOKEN"}),
+    ],
+    present = heph.http_fetch.bearer(["artifacts.acme.dev"]),
+)
+
+# //third_party/BUILD
+target(
+    name = "sdk",
+    driver = "http_fetch",
+    url = "https://artifacts.acme.dev/sdk-1.2.tar.gz",
+    sha256 = "<sha256>",
+    credentials = ["//auth:artifacts"],
+)
+```
+
+```bash
+export ARTIFACTS_TOKEN=...
+heph run //third_party:sdk
+```
+
+The source must yield a field named `token`. `hosts` is one host or a list.
+
+- **Hosts match exactly**, but case does not matter. A wildcard is refused. An
+  entry covers only the default port of the scheme. For another port, name it:
+  `artifacts.acme.dev:8443`. If the credential does not cover the URL's host,
+  the fetch fails. heph never fetches such a URL anonymously.
+- **The token goes only over `https`**, except to a loopback host.
+- **It is the target's only credential.** One request carries one identity, so
+  heph refuses a second entry in `credentials`, also a netrc one. A netrc
+  credential may stand beside one for another tool, such as git's: the fetch then
+  uses the netrc.
+- **heph asks for the header right before each request.** If the token has
+  lapsed, heph refreshes it first where its source allows that. No file or
+  variable of the run holds the token.
+- **A redirect to another server drops the credential.** A later hop does not
+  get it back. The target's own `headers` do follow, so put no secret there. For
+  a redirect to the same server (scheme, host and port), heph asks for the
+  header again.
+
+#### Answering `http_fetch` from another presenter
+
+heph lets a driver ask the presenter of each credential that answers helper
+requests (`CredentialMount::helper`), as a tool asks it (see "The callback asks
+the run, not the chain"). A driver asks inside heph, with no process and no
+socket. The presenter declares that it answers (`responds`) and that it reads the
+request (`reads_request`), and renders nothing for this. No variable is involved.
+A driver of a loaded plugin asks in
+the same way, through `run.ask_credential` of the plugin protocol:
+
+```rust
+let helper = mount.helper.as_ref().context("the credential answers no request")?;
+let answer = helper.ask(None, br#"{"uri": "https://files.example/a"}"#).await?;
+```
+
+A presenter answers with the headers to send,
+`{"headers": {"<name>": ["<value>"]}}`. One that does not authenticate the URL
+answers `{"refused": "<reason>"}` in place of them. `http_fetch` shows the reason, which must quote no
+secret and no query of a URL. As a safety net, `http_fetch` cuts the query, the
+fragment and the user part of each URL in the reason. heph does the same in the
+error of any presenter.
+
+`http_fetch.bearer` is one presenter that answers `http_fetch`. Another one can,
+with headers of its own such as a signature. It then answers HTTP requests only.
+The contract is on `HttpHelperRequest` in `crates/plugin/src/credential/kit.rs`.
+The plugin SDK does not re-export its functions yet.
+
+A credential made for another tool, such as `heph.gh.git`, answers in the format
+of that tool. `http_fetch` learns this from the answer, or from the presenter's
+error. The fetch then fails before anything goes to the server, and the error
+says how to declare a credential for the fetch. A credential with a netrc is
+always used through the netrc.
+
+The reverse is an error too. A credential that gives a target only a helper to
+ask, such as `heph.http_fetch.bearer`, fails an `exec` or `bash` target, because
+its command would find neither a variable nor a file. For the same reason, it
+fails a credential whose `exec` source names it in `credentials`.
+
+`http_fetch` checks the answer, whoever gives it. It cannot set:
+
+- a header that heph sets itself: `Host`, `Content-Length`,
+  `Transfer-Encoding`, `Connection`, `Proxy-Authorization` and the like;
+- a header known to change which content is sent, since no cache key would say
+  so: `Accept*`, `Range` and `*-Range`, `If-*`, `*-Version`, `User-Agent`,
+  `Prefer`, `Cache-Control`, `Pragma`, `Forwarded`, `X-Forwarded-*`,
+  `X-HTTP-Method*`, `X-Original-URL`, `X-Rewrite-URL`;
+- a header that the target's own `headers` sets.
+
+That list is a net, not a proof. As for `serve`, it is the presenter's duty to
+send nothing that selects content: heph cannot tell for a header it does not
+know. An answer with no header fails too. The error names the header, never its
+value.
+
+#### Asking from another driver
+
+Only `http_fetch` makes the checks above. No cache key says which identity ran a
+target, so the author of another driver has these duties, which heph does not
+check:
+
+- **Fail the run** on an error, on a refusal, and where a credential that the run
+  needs has no helper. Never send the request without the identity: a server can
+  then send other bytes, and heph would store them.
+- **Let no answer select content.** Refuse the headers of the list above. Put
+  whatever else decides which bytes come back into the def hash.
+- **Pin the bytes, or do not cache them.** The bytes can depend on the identity.
+  A target without a pin, such as a checksum, then needs `cache = False`.
+- **Keep the answer secret.** It stays out of errors, files and the run's output.
+
+### `heph.auth.netrc`
+
+HTTP clients already understand this presentation: a netrc file with mode
+`0600`. The variable `NETRC` holds its path.
 
 `heph.auth.netrc([...])` returns a typed presentation, `{"netrc": {machines,
 login, password}}`, not `{files, env}`. So heph knows which machines each
@@ -3523,44 +3654,25 @@ target(name = "sdk", driver = "http_fetch", url = "https://files.acme.dev/sdk-1.
        sha256 = "…", credentials = [files])
 ```
 
-heph sends the `machine` entry that names the URL's host as **basic auth, and only
-basic auth**. No presentation exists yet for a server that wants a bearer token or
-a custom header (GitLab's `PRIVATE-TOKEN`). Many such servers also take the
-token as the password of basic auth, under a username that they document.
+heph sends the `machine` entry of the URL's host as **basic auth, and only basic
+auth**. For a server that wants a bearer token, use
+[`heph.http_fetch.bearer`](#hephhttp_fetchbearer). There is no presentation for a
+server that wants the token in a header of its own. Many such servers also take
+the token as the password of basic auth, under a username they document.
 
-Headers that are not secret go on the target as `headers = {...}`. heph hashes
-them, and refuses `Authorization`, `Proxy-Authorization` and `Cookie` there. For
-example, a GitHub release asset through the API needs `headers = {"Accept":
-"application/octet-stream"}` next to its `credentials`.
-`heph.gh.release_asset` writes both fetches, and
-[`heph.gh.netrc()`](plugins/gh.md#credentials) writes the presentation.
+Hosts match exactly. Case, path and port do not matter, so two services on one
+host share one entry. The registry drivers have the same rules:
 
-Host matching is exact and ignores case, path and port, so two services on one
-host share one entry. The rules are the registry drivers' rules:
-
-- **No `credentials` means anonymous.** heph never reads the developer's own
-  `~/.netrc`. There is no `ambient_credentials` here.
 - **A host no credential covers is an error**, never an anonymous request. heph
   refuses two credentials that cover one host. Two that cover different hosts
   share the one merged netrc. A netrc `default` entry covers no host. Otherwise a
   declaration written for one server would authenticate a request to any other.
   The error says that heph skipped the entry.
-- **A credential that is not a netrc presentation is not consulted**, and the
-  error names it. The error for an uncovered host lists what each credential
-  does cover, so you can see a typo or a different subdomain at once.
-- **Only over `https`.** heph refuses `credentials` on an `http://` URL at parse,
-  because basic auth there sends the credential in clear text. A loopback host
-  (`localhost`, `127.0.0.0/8`, `::1`) is exempt. Go's module fetch makes the
-  same choice with the same file.
-- **A URL with `user:pass@` and `credentials` together is refused at parse.**
-  A `url` computed by another target (`${read://…}`, see
-  [DEFERRED_VALUES.md](DEFERRED_VALUES.md)) gets this check and the `https` check
-  at run, on the resolved value, before any request.
-- **The header goes to the URL's origin only.** A redirect to another host,
-  port or scheme drops it. So when a release asset redirects to a CDN's signed
-  URL, that CDN does not get the credential.
-- **A 401 or 403 says how the request went out**: anonymously (and how to add
-  `credentials`), or from which credential's `machine` entry.
+- **A credential with neither a netrc nor a helper is not consulted**, and the
+  error names it. One with a helper and no netrc must be the target's only
+  credential, also when it is made for another tool. The error for an uncovered
+  host lists what each credential does cover, so you can see a typo or a
+  different subdomain at once.
 
 A netrc cannot hold an empty value or a value with whitespace.
 `heph.auth.netrc` writes each material field of its `login` and `password` as
@@ -3574,14 +3686,51 @@ evaluates the BUILD file. A netrc presentation written by hand with a bare
 `${<field>}` gets no such check. The driver's reader still refuses the file, and
 does not quote it.
 
-The remaining risk of [the contract](#the-contract) applies here too, and more
-directly. The rendered URL is the whole key, and a server can serve different
-bytes per identity. The key includes no identity at all. Take an unpinned fetch
-that ran anonymously and cached the server's sign-in page. It keeps serving that
-page after you add `credentials`, because the key did not move.
+### Every fetch
 
-A fetch with `credentials`, no `sha256` and caching on warns at parse. To silence
-the warning, do one of:
+Headers that are not secret go on the target as `headers = {...}`. They are
+hashed. `Authorization`, `Proxy-Authorization` and `Cookie` are refused there.
+For example, a GitHub release asset fetched through the API needs
+`headers = {"Accept": "application/octet-stream"}` next to its `credentials`.
+`heph.gh.release_asset` writes both fetches, and
+[`heph.gh.netrc()`](plugins/gh.md#credentials) writes the presentation.
+
+- **Without `credentials`, the fetch is anonymous.** heph never reads the
+  developer's own `~/.netrc`. There is no `ambient_credentials` here.
+- **A credential goes only over `https`.** `credentials` on an `http://` URL is
+  refused at parse, because the credential would go in clear text. A loopback
+  host (`localhost`, `127.0.0.0/8`, `::1`) is exempt. heph connects to it
+  directly and ignores `HTTP_PROXY`. Go's module fetch makes the same choice
+  with a netrc.
+- **A URL with `user:pass@` and `credentials` together is refused at parse.**
+  Another target can compute the `url` (`${read://…}`, see
+  [DEFERRED_VALUES.md](DEFERRED_VALUES.md)). heph then makes both checks at run,
+  on the resolved value, before any request.
+- **The header goes only to the URL's origin.** A redirect to another host,
+  port or scheme drops it. So when a release asset redirects to a CDN's signed
+  URL, that CDN does not get the credential.
+- **The error for a 401 or 403 says how the request went out.** It names the
+  credential, or says that the request was anonymous and how to add
+  `credentials`.
+- **heph stores only the file you asked for**, with or without `credentials`.
+  That is the body of a `200`, or of a `206` when `headers` sets a `Range`. Any
+  other answer fails, also a redirect without a `Location`. A server may ignore
+  `Range` and send the whole file, or send another part. Only `sha256` pins
+  which bytes are stored.
+- **heph stores the body as the server sent it.** heph asks for no
+  `Content-Encoding` and decodes none. If the server keeps a file
+  gzip-encoded, heph stores the compressed bytes, and `sha256` is their hash.
+  There is no option to unpack it.
+
+The remaining risk of [the contract](#the-contract) applies here too, and more
+directly. The rendered URL is the whole key, and a server can serve different bytes to each identity. The key
+holds no identity. For example, a server answers an anonymous fetch with a
+`200` and a sign-in page. If the fetch has no `sha256`, heph caches that page.
+It still serves the page after you add `credentials`, because the key did not
+move.
+
+heph warns at parse about a fetch that has `credentials` and is cached, but has
+no `sha256`. To silence the warning, do one of these:
 
 - set `sha256`, which pins the bytes;
 - set `cache = False`, which stores nothing, and fetches again every build;
@@ -3902,6 +4051,18 @@ somebody else:
 - a cache's login command can quote the token that has lapsed.
 
 heph scrubs the text before it cuts it or puts it on one line.
+
+**heph also scrubs the headers that a credential answers `http_fetch` with.** It
+adds them to the scrubbed values before it sends them. A presenter may derive a
+value from the material, such as a signature, and scrubbing the material would
+miss it. This includes headers that stand beside a refusal, and a value that is
+a plain string and not a list, because a client may accept them. The target's
+run log and the log lines of plugins are scrubbed of every answer that the run
+got, until the run ends. The target's own recorded failure is scrubbed of them
+too. Answers do not count towards the limits above, so they never stop heph from
+scrubbing the material. Each line is searched for each different answer of the
+runs that are active. So a run that asks for thousands of different answers makes
+its own log lines, and those of plugins, slower.
 
 A **log** has one accepted gap: heph scrubs it of its own target's credentials
 only. When a credential's source is a target (a producer), that producer can

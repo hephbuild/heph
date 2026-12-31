@@ -2084,12 +2084,27 @@ impl RequestState {
             return;
         }
         let mut scrubs = self.data.scrubs.lock();
-        scrubs
+        if scrubs
             .by_addr
             .entry(addr.clone())
             .or_default()
-            .extend(values);
-        scrubs.all = None;
+            .add_new(values)
+        {
+            scrubs.all = None;
+        }
+    }
+
+    /// [`Self::add_scrub`] for values that no refresh takes out
+    /// ([`Self::rotate_scrub`]): one can be material too, as a bearer token is.
+    pub(crate) fn pin_scrub(&self, addr: &Addr, values: &[&str]) {
+        self.data
+            .scrubs
+            .lock()
+            .history
+            .entry(addr.clone())
+            .or_default()
+            .pin(values.iter().copied());
+        self.add_scrub(addr, values.iter().map(|v| (*v).to_owned()));
     }
 
     /// Scrub `new`, the material that replaced `held` mid-run for the

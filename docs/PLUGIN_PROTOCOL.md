@@ -198,6 +198,10 @@ Never change or remove a line. A pinned release must stay: don't delete it, and 
 
 If heph gives an old plugin's target another key on purpose, `old_plugins` fails for that target. Say so in the pull request, and leave the key of that target out of the comparison.
 
+## Contracts beside the protocol
+
+A plugin and heph also exchange some data that is not a message of the protocol. No protocol number covers it, so it can only grow in ways that a built plugin ignores. One example is how a presenter answers an HTTP client in heph. Its rules are on `HttpHelperRequest` in [`crates/plugin/src/credential/kit.rs`](../crates/plugin/src/credential/kit.rs).
+
 ## Cache keys
 
 **Never in a key:** the protocol's number, a digest, the hello, which features are on, how old the plugin is. Rebuilding a plugin changes no key, unless its driver computes another `def_hash`. The host that a plugin runs on changes no key either. A guest's driver is responsible for its own `def_hash`, as every driver is.

@@ -41,6 +41,8 @@ STATE_SCOPE_MAX_BYTES 64 unit=Bytes receiver=Heph over=Refused later=Up
 RENDERED_MAX_BYTES 1048576 unit=Bytes receiver=Heph over=Refused later=Up
 LISTENER_BODY_MAX_BYTES 65536 unit=Bytes receiver=Heph over=Refused later=Up
 HELPER_INPUT_MAX_BYTES 65536 unit=Bytes receiver=Heph over=Refused later=Up
+CREDENTIAL_OPERATION_MAX_BYTES 256 unit=Bytes receiver=Heph over=Refused later=Up
+CREDENTIAL_ANSWER_MAX_BYTES 1048576 unit=Bytes receiver=Heph over=Refused later=Up
 CREDENTIAL_ENV_MAX_BYTES 32768 unit=Bytes receiver=Heph over=Refused later=UpFreely
 REMEDY_SHOWN_BYTES 1024 unit=Bytes receiver=Heph over=Cut later=Either
 ERROR_FRAMES_MAX 64 unit=Count receiver=Both over=Cut later=Either

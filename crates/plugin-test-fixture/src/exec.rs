@@ -42,7 +42,7 @@ record!(CredentialMount {
     path_prefix,
     redact,
     netrc
-});
+} without helper);
 choice!(DeferredValue { ; Ready; NeedsSandbox { reads, srcs } });
 
 /// Only the text is recorded. Which parts of it are substituted values is known
@@ -206,6 +206,16 @@ fn target(def: RunDef<'_>) -> Json {
     })
 }
 
+/// `helper` is there only for a credential that has one. The recordings of the protocol numbers without
+/// helpers have no such key, and never change.
+fn credential(mount: &CredentialMount) -> Json {
+    let mut plain = mount.to_plain();
+    if mount.helper.is_some() {
+        plain["helper"] = json!(true);
+    }
+    plain
+}
+
 fn request(req: &ManagedRunRequest<'_, '_>) -> anyhow::Result<Json> {
     let ManagedRunRequest {
         request: r,
@@ -234,7 +244,7 @@ fn request(req: &ManagedRunRequest<'_, '_>) -> anyhow::Result<Json> {
         "sandbox_ws_dir": sandbox_ws_dir.to_plain(),
         "sandbox_pkg_dir": sandbox_pkg_dir.to_plain(),
         "scratch": r.scratch.to_plain(),
-        "credentials": r.credentials.to_plain(),
+        "credentials": r.credentials.iter().map(credential).collect::<Json>(),
         "deferred": r.deferred.to_plain(),
         "cwd": r.options.cwd.to_plain(),
         "base_env": r.options.base_env.to_plain(),
@@ -287,6 +297,7 @@ impl Port for Running<'_, '_> {
             "make_link" => self.make_link(body),
             "write_request" => self.write_request(body),
             "prepare_exec" => self.prepare_exec(body).await,
+            "ask_credential" => self.ask_credential(body).await,
             _ => return self.attached.step(name, body).await,
         })
     }
@@ -382,6 +393,23 @@ impl Running<'_, '_> {
             .replace(&*sandbox, "<sandbox>")
             .replace(&*root, "<root>");
         self.write_file(&json!({"path": field::<String>(o, "path")?, "text": text}))
+    }
+
+    /// Asks the first of the run's credentials that has a helper.
+    async fn ask_credential(&self, body: &Json) -> anyhow::Result<Json> {
+        let o = object(body, "ask_credential", &["operation", "input"])?;
+        let operation: Option<String> = field(o, "operation")?;
+        let input: Vec<u8> = field(o, "input")?;
+        let mut helpers = self
+            .req
+            .request
+            .credentials
+            .iter()
+            .filter_map(|c| c.helper.as_ref());
+        let helper = helpers
+            .next()
+            .context("no credential of the run has a helper")?;
+        Ok(helper.ask(operation.as_deref(), &input).await?.to_plain())
     }
 
     /// Runs a command in the environment that the runner target describes. heph

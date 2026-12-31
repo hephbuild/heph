@@ -126,7 +126,7 @@ fn answer(inv: &Invocation, stdin: impl std::io::Read) -> anyhow::Result<Vec<u8>
     // Every operation goes to the presenter, writes included. The presenter
     // knows which words of its protocol write, and that a write changes
     // nothing. This client does not.
-    crate::engine::credential_socket::ask(
+    hdriver_support::credential_client::ask(
         socket,
         token,
         &inv.presenter,

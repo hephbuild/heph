@@ -15,6 +15,7 @@
 )]
 
 pub mod credential;
+pub mod credential_client;
 pub mod driver_managed;
 pub mod driver_managed_os;
 pub mod failure_out;

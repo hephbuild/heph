@@ -7,6 +7,7 @@ use super::artifact::*;
 use super::attached::*;
 use super::*;
 use crate::feature::Features;
+use crate::limits::CREDENTIAL_OPERATION_MAX_BYTES;
 use crate::protocol::pb::run_input::Entries;
 use hcore::process::{Disposition, Signal};
 use hplugin::driver::outputartifact::{
@@ -52,14 +53,67 @@ fn staged() -> StagedInput {
     }
 }
 
-fn credential() -> CredentialMount {
-    CredentialMount {
-        addr: addr(),
-        env: BTreeMap::from([("TOKEN".to_owned(), "sup3r-secret".to_owned())]),
-        path_prefix: vec!["/s/bin".into()],
-        redact: vec!["sup3r-secret".to_owned()],
-        netrc: Some("/s/netrc".into()),
+fn credential() -> Presented {
+    Presented {
+        mount: CredentialMount {
+            addr: addr(),
+            env: BTreeMap::from([("TOKEN".to_owned(), "sup3r-secret".to_owned())]),
+            path_prefix: vec!["/s/bin".into()],
+            redact: vec!["sup3r-secret".to_owned()],
+            netrc: Some("/s/netrc".into()),
+            helper: None,
+        },
+        helper: Some("0".to_owned()),
     }
+}
+
+/// A question may hold a secret in its input and an answer is one, so the
+/// messages' `Debug` shows neither.
+#[test]
+fn a_question_to_a_credential_and_its_answer_come_back() {
+    for operation in [None, Some("get".to_owned())] {
+        let message = ask::ask_credential_to_pb(ask::AskCredential {
+            helper: "0".to_owned(),
+            operation: operation.clone(),
+            input: b"sup3r-secret".to_vec(),
+        });
+        assert!(!format!("{message:?}").contains("sup3r"), "{message:?}");
+        let got = ask::ask_credential_from_pb(sent(&message)).expect("read");
+        assert_eq!((got.helper.as_str(), got.operation), ("0", operation));
+        assert_eq!(got.input, b"sup3r-secret");
+    }
+    let bare = pb::AskCredentialRequest {
+        helper: Some("0".to_owned()),
+        ..Default::default()
+    };
+    let got = ask::ask_credential_from_pb(bare).expect("read");
+    assert_eq!((got.operation, got.input), (None, Vec::new()));
+    refused(
+        ask::ask_credential_from_pb(pb::AskCredentialRequest::default()),
+        "AskCredentialRequest.helper is missing",
+    );
+
+    let word = |bytes: usize| {
+        ask::ask_credential_from_pb(pb::AskCredentialRequest {
+            helper: Some("0".to_owned()),
+            operation: Some("s".repeat(bytes)),
+            ..Default::default()
+        })
+    };
+    word(CREDENTIAL_OPERATION_MAX_BYTES).expect("as long as it may be");
+    let why = word(CREDENTIAL_OPERATION_MAX_BYTES + 1).err();
+    assert_eq!(
+        format!("{:#}", why.expect("too long")),
+        "AskCredentialRequest.operation: the operation of the helper request is over the 256-byte \
+         bound"
+    );
+
+    let answer = ask::ask_credential_reply_to_pb(b"\xffsup3r-secret\n".to_vec());
+    assert!(!format!("{answer:?}").contains("sup3r"), "{answer:?}");
+    assert_eq!(
+        ask::ask_credential_reply_from_pb(sent(&answer)),
+        b"\xffsup3r-secret\n"
+    );
 }
 
 fn run(target: &TargetDef) -> Run<'_> {
@@ -171,12 +225,15 @@ fn odd_run(target: &TargetDef) -> Run<'_> {
         ..run.scratch[0].clone()
     });
     let env = [("=C:", ""), ("a b", "\0\n=")];
-    run.credentials.push(CredentialMount {
-        env: env.map(|(k, v)| (k.to_owned(), v.to_owned())).into(),
-        path_prefix: vec!["/s/b:in ".into(), "/s/b:in ".into()],
-        redact: vec![String::new(), "a\nb".to_owned()],
-        netrc: None,
-        ..credential()
+    run.credentials.push(Presented {
+        mount: CredentialMount {
+            env: env.map(|(k, v)| (k.to_owned(), v.to_owned())).into(),
+            path_prefix: vec!["/s/b:in ".into(), "/s/b:in ".into()],
+            redact: vec![String::new(), "a\nb".to_owned()],
+            netrc: None,
+            ..credential().mount
+        },
+        helper: None,
     });
     run.allotment = Some(Allotment::new([
         ("cpu".to_owned(), "1".to_owned()),
@@ -255,7 +312,7 @@ fn what_is_absent_stays_absent() {
     assert_eq!(got.source_map_file, None);
     assert_eq!(got.allotment, None);
     assert_eq!(got.inputs[0].hashout, None);
-    assert_eq!(got.credentials[0].netrc, None);
+    assert_eq!(got.credentials[0].mount.netrc, None);
 }
 
 fn one_entry(path: &[u8], kind: i32) -> Option<Entries> {

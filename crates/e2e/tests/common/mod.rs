@@ -100,6 +100,14 @@ pub const PRESENTER_PLUGINS: [PresenterPlugin; 6] = [
     ),
 ];
 
+/// The parts of the builtin `http_fetch` plugin, as the binary registers them.
+fn http_fetch_parts() -> PluginParts {
+    PluginParts::default()
+        .with_managed_driver(Box::new(pluginhttp::Driver))
+        .with_presenters(pluginhttp::bearer::presenters())
+        .with_functions(pluginhttp::bearer::functions(pluginhttp::DRIVER_NAME))
+}
+
 /// A [`PresenterPlugin`]'s parts, all of them over the plugin interface that
 /// its library's cross, so a call does what a real workspace's does.
 fn presenter_plugin_parts(
@@ -506,7 +514,7 @@ impl Workspace {
             .with_provider(|init| buildfile_provider(init.root.to_path_buf(), init))
             .with_managed_driver(Box::new(pluginexec::Driver::new_exec().with_host_path()))
             .with_managed_driver(Box::new(pluginexec::Driver::new_bash().with_host_path()))
-            .with_managed_driver(Box::new(pluginhttp::Driver))
+            .with_plugin(pluginhttp::DRIVER_NAME, |_| Ok(http_fetch_parts()))
             .with_driver(Box::new(heph::plugintemplate::Driver))
             .with_plugin(pluginarchive::PLUGIN_NAME, |_| Ok(archive_parts()));
         let builder = PRESENTER_PLUGINS.into_iter().fold(builder, |b, plugin| {
@@ -650,8 +658,8 @@ impl Workspace {
             .register_managed_driver(|_| Box::new(pluginexec::Driver::new_bash().with_host_path()))
             .context("reopen: register bash driver")?;
         engine
-            .register_managed_driver(|_| Box::new(pluginhttp::Driver))
-            .context("reopen: register http driver")?;
+            .register_plugin(pluginhttp::DRIVER_NAME, |_| Ok(http_fetch_parts()))
+            .context("reopen: register the http_fetch plugin")?;
         engine
             .register_driver(|_| Box::new(heph::plugintemplate::Driver))
             .context("reopen: register template driver")?;

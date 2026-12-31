@@ -3293,6 +3293,7 @@ exit 0
                 path_prefix: vec![],
                 redact: vec![secret.to_string()],
                 netrc: None,
+                helper: None,
             });
         let sandbox_dir = req.sandbox_dir.clone();
         Driver::with_binary(bin)

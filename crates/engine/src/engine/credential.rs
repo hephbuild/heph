@@ -4774,6 +4774,17 @@ impl Engine {
         .await
         .context("present the per-consumer documents to a credential command")?;
         for mount in mounts {
+            // Without this, the command runs without the identity, or finds the
+            // developer's own session.
+            anyhow::ensure!(
+                !mount.is_only_helper(),
+                "credential {addr}: the command of its source {} uses credential {}, which only \
+                 answers requests of a driver that asks. It gives a command no variable and no \
+                 file. Declare a second one with the same `sources`, with the presentation of \
+                 the tool that this command runs, and name that one in the source's `credentials`",
+                source.label(),
+                mount.addr
+            );
             for (k, v) in mount.env {
                 // When the source's `env` and a credential it names set the same
                 // variable, that is a conflict and is refused, as on a target.
@@ -4867,6 +4878,9 @@ impl Engine {
             }
         )));
         let out = hexecrunner::output(runner_ref, spec, &deadline).await;
+        // The command can print what a helper answered it with, and these keep
+        // that scrubbed until its stderr is scrubbed below.
+        let _answers = presented.live.clone();
         presented.close().await;
         // `is_err` means that the wait was stopped. A command that exited just
         // as the clock ran out is reported with its own exit.
@@ -5246,14 +5260,16 @@ impl Engine {
             .zip(material.expiry())
             .is_some_and(|(by, expiry)| expiry < by);
 
-        // The credential is registered on the consumer's helper socket before
-        // anything that may name the socket, because the argv in every helper
-        // document points at it. This holds for every helper. A web-identity
-        // token file calls nothing back itself, but the templates of its
-        // presentation may still name `${helper:command}` or `${helper:args}`.
+        // A driver asks the helper through the mount, in this process. A tool
+        // asks it over the consumer's helper socket. The credential is
+        // registered there before anything that may name the socket, because the
+        // argv in every helper document points at it. A web-identity token file
+        // calls nothing back itself, but the templates of its presentation may
+        // still name `${helper:command}` or `${helper:args}`. Only a
+        // presentation that cannot render anything needs no socket.
         //
-        // Nothing is written to disk. The socket answers from memory, only while
-        // the run lasts. The helper's own presenter answers, so the call and the
+        // Nothing is written to disk. Both answer from memory, only while the
+        // run lasts. The helper's own presenter answers, so the call and the
         // argv name the same component.
         let responder = calls.iter().find(|c| {
             c.helper == Some(c.component)
@@ -5287,6 +5303,7 @@ impl Engine {
         // it. They show whether a rendering gives the helper to the target
         // (`hands_helper`).
         let mut helper_token: Option<(String, &str)> = None;
+        let mut driver_helper = None;
         let helper = match (&present.helper, responder) {
             (Some(_), Some(call)) => {
                 // The refreshes of a flight's command are recorded on the flight.
@@ -5297,27 +5314,43 @@ impl Engine {
                     }
                 };
                 let live = slot.teardown.live_credential(addr, make_live);
-                let socket = slot.teardown.helper_socket(self)?;
-                let token = socket.add(crate::engine::credential_socket::NewEntry {
+                let entry = Arc::new(crate::engine::credential_socket::HelperEntry {
                     addr: addr.clone(),
                     component: call.component.to_string(),
                     config: call.config.clone(),
                     live,
                     nested,
                 });
-                let call_helper = HelperCall {
-                    command: helper_command()?,
-                    args: vec![
-                        AUTH_HELPER_SUBCOMMAND.to_string(),
-                        call.component.to_string(),
-                        "--socket".to_string(),
-                        socket.path().to_string_lossy().into_owned(),
-                        "--token".to_string(),
-                        token.clone(),
-                    ],
-                };
-                helper_token = Some((token, call.component));
-                Some(call_helper)
+                driver_helper = Some(crate::engine::credential_socket::driver_helper(
+                    Arc::clone(&entry),
+                    Arc::new(EngineHelperHost {
+                        engine: Arc::downgrade(self),
+                    }),
+                ));
+                let nothing_names_it = calls.len() == 1
+                    && self
+                        .presenter(call.component)?
+                        .declaration()
+                        .renders_nothing();
+                if nothing_names_it {
+                    None
+                } else {
+                    let socket = slot.teardown.helper_socket(self)?;
+                    let token = socket.add(entry);
+                    let call_helper = HelperCall {
+                        command: helper_command()?,
+                        args: vec![
+                            AUTH_HELPER_SUBCOMMAND.to_string(),
+                            call.component.to_string(),
+                            "--socket".to_string(),
+                            socket.path().to_string_lossy().into_owned(),
+                            "--token".to_string(),
+                            token.clone(),
+                        ],
+                    };
+                    helper_token = Some((token, call.component));
+                    Some(call_helper)
+                }
             }
             _ => None,
         };
@@ -5379,6 +5412,7 @@ impl Engine {
             env_snapshot,
             helper,
             helper_token,
+            driver_helper,
             listener,
         })
     }
@@ -5421,6 +5455,8 @@ struct ToRender<'a> {
     /// The helper socket's token for this credential, and the component
     /// that answers it.
     helper_token: Option<(String, &'a str)>,
+    /// What the mount lets a driver ask.
+    driver_helper: Option<hplugin::credential::CredentialHelper>,
     /// The component that a listener was opened for, and the handle it gets.
     listener: Option<(&'a str, hplugin::credential::ListenerHandle)>,
 }
@@ -5452,6 +5488,7 @@ impl ToRender<'_> {
             env_snapshot,
             helper,
             helper_token,
+            driver_helper,
             listener,
         } = self;
         let credential = addr.format();
@@ -5592,6 +5629,7 @@ impl ToRender<'_> {
             // only what it can safely scrub.
             redact: mount_redact(material, listener.as_ref().map(|(_, h)| h)),
             netrc: own_netrc,
+            helper: driver_helper,
         };
         let qualifying = (!kept.is_empty()).then(|| Qualifying {
             inputs: RenderInputs {
@@ -10298,6 +10336,7 @@ mod tests {
                 path_prefix: vec![],
                 redact: vec![],
                 netrc: None,
+                helper: None,
             },
             sections: vec![],
             qualifying: None,
@@ -10346,6 +10385,7 @@ mod tests {
             path_prefix: vec![PathBuf::from("/bin")],
             redact: vec!["secret-value".to_string()],
             netrc: None,
+            helper: None,
         };
         let want = vec![mount("forge", "CI_TOKEN"), mount("cdn", "CDN_API_TOKEN")];
         let got = finish(

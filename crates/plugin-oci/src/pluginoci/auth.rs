@@ -503,6 +503,7 @@ pub(crate) mod tests {
                 path_prefix: vec![bin],
                 redact: vec![],
                 netrc: None,
+                helper: None,
             };
             Presented { dir, mount }
         }

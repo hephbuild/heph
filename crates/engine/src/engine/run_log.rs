@@ -532,6 +532,24 @@ struct State {
     announce: Option<Announce>,
 }
 
+impl State {
+    /// Scrub with `needles` from the next byte on.
+    fn swap_needles(&mut self, needles: Option<Arc<Needles>>) {
+        if let Some(n) = &needles {
+            for r in [&mut self.out, &mut self.err] {
+                match r {
+                    Some(r) => r.set_needles(Arc::clone(n)),
+                    None => *r = Some(Redactor::new(Arc::clone(n))),
+                }
+            }
+        }
+        // `None` only when every value left the set, which cannot happen on a
+        // refresh that adds its own. The redactors then keep their last set
+        // and their tails, so no held-back byte is dropped.
+        self.needles = needles;
+    }
+}
+
 /// A live file's announcement, waiting for the byte that creates the file.
 struct Announce {
     to: Arc<dyn RunLogAnnouncer>,
@@ -735,24 +753,32 @@ impl RunLog {
             rotated.added.iter().map(|v| &**v),
             &rotated.removed,
         );
-        if let Some(n) = &needles {
-            for r in [&mut st.out, &mut st.err] {
-                match r {
-                    Some(r) => r.set_needles(Arc::clone(n)),
-                    None => *r = Some(Redactor::new(Arc::clone(n))),
-                }
-            }
-        }
-        // `None` only when every value left the set, which cannot happen on a
-        // refresh that adds its own. The redactors then keep their last set
-        // and their tails, so no held-back byte is dropped.
-        st.needles = needles;
+        st.swap_needles(needles);
         for v in rotated.removed {
             if st.retired.len() == RETIRED_MAX {
                 st.retired.pop_front();
             }
             st.retired.push_back(v);
         }
+    }
+
+    /// Also scrub `values` from the next byte on, until the log ends. No
+    /// refresh takes them out ([`Self::add_needles`]).
+    pub(crate) fn pin_needles(&self, values: &[&str]) {
+        let mut st = self.state();
+        let st = &mut *st;
+        st.history.pin(values.iter().copied());
+        let current = st.needles.as_deref();
+        let scrubbed = |v: &str| {
+            v.len() < hplugin::driver::REDACT_MIN_LEN
+                || current.is_some_and(|n| n.values().any(|x| x == v.as_bytes()))
+        };
+        // The same answer comes again and again, and needs no new scrubber.
+        if values.iter().all(|v| scrubbed(v)) {
+            return;
+        }
+        let needles = Needles::rebuilt(current, values.iter().copied(), &[] as &[&str]);
+        st.swap_needles(needles);
     }
 
     /// How many values the live log scrubs.

@@ -296,6 +296,44 @@ fn after_it(request: RunRequest<'_, '_>, file: &Path) -> anyhow::Result<ManagedR
     Ok(handed(String::new()))
 }
 
+/// Hands on what the run's credential answers, once or 40 times at once. `asks_after_it_ended` asks when
+/// the test says so, after the run, and writes to `file` how that ends.
+async fn asks_a_credential(
+    request: RunRequest<'_, '_>,
+    file: Option<PathBuf>,
+    token: &(dyn Cancellable + Send + Sync),
+) -> anyhow::Result<ManagedRunResponse> {
+    let Some(helper) = request.credentials.iter().find_map(|c| c.helper.clone()) else {
+        return Ok(handed("no helper".to_owned()));
+    };
+    let times = match &*request.target.addr.name {
+        "asks_after_it_ended" => {
+            let file = file.context("no file")?;
+            tokio::spawn(async move {
+                while !file.with_extension("go").exists() {
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+                let asked = helper.ask(None, b"").await;
+                let refused =
+                    asked.map_or_else(|why| format!("refused: {why:#}"), |_| "answered".into());
+                super::write(&file, &refused);
+            });
+            return Ok(handed(String::new()));
+        }
+        "asks" => 1,
+        _ => 40,
+    };
+    let asks = (0..times).map(|n| {
+        let helper = &helper;
+        async move { helper.ask(Some("get"), n.to_string().as_bytes()).await }
+    });
+    let answers = tokio::select! {
+        answers = futures::future::try_join_all(asks) => answers?,
+        () = token.cancelled() => return Err(CancelledError.into()),
+    };
+    Ok(handed(String::from_utf8(answers.join(&b'\n'))?))
+}
+
 /// Hands on what is in its inputs' files, after its standard input, and says so on both streams.
 pub(super) async fn run(
     request: ManagedRunRequest<'_, '_>,
@@ -309,6 +347,9 @@ pub(super) async fn run(
     match name.as_str() {
         "attached" | "panics_attached" | "script_attached" => {
             return attached(request.request, file, token).await;
+        }
+        "asks" | "asks_40_times" | "asks_after_it_ended" => {
+            return asks_a_credential(request.request, file, token).await;
         }
         "asks_after_it" => return after_it(request.request, &file.context("no file")?),
         "script" => return captured(request.request, file, token).await,

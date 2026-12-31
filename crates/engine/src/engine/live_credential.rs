@@ -816,6 +816,10 @@ pub struct LiveCredential {
     clock: Clock,
     run: LiveRun,
     held: parking_lot::Mutex<Acquired>,
+    /// What [`redact_answer`](Self::redact_answer) scrubs out of the plugin
+    /// logs. [`close`](Self::close) keeps it, because a driver that still works
+    /// after that can log an answer.
+    answers: parking_lot::Mutex<hplugin_runtime::logs::HeldRedactions>,
     /// Allows one adopt at a time. So `held` never goes back to older material,
     /// and the redaction and the write of one material finish before the next
     /// begins.
@@ -898,6 +902,7 @@ impl LiveCredential {
             clock,
             run,
             held: parking_lot::Mutex::new(acquired),
+            answers: parking_lot::Mutex::default(),
             adopting: tokio::sync::Mutex::new(()),
             closed: AtomicBool::new(false),
             unwritten: AtomicBool::new(false),
@@ -1007,6 +1012,32 @@ impl LiveCredential {
         };
         self.note_written(written.as_ref());
         Adopted::Held { written }
+    }
+
+    /// Scrubs the header values of an answer out of every plugin log, the
+    /// consumer's recorded failure and the run's live log. Call it before the
+    /// answer is sent. A value can be derived from the material, such as a
+    /// signature, and scrubbing the material does not cover it. The part after
+    /// a scheme (`Bearer x`) is also scrubbed by itself.
+    ///
+    /// The logs are scrubbed of every answer of this run until it ends, and the
+    /// recorded failure for the whole request. So a line costs more to scrub
+    /// with each different answer that a live run has.
+    pub(crate) fn redact_answer<'a>(&self, header_values: impl IntoIterator<Item = &'a str>) {
+        let secrets: Vec<&str> = header_values
+            .into_iter()
+            .flat_map(|v| {
+                let after_scheme = v.split_once(' ').map(|(_, rest)| rest.trim());
+                std::iter::once(v).chain(after_scheme)
+            })
+            .collect();
+        self.answers.lock().add(secrets.iter().copied());
+        if let (Some(rs), Some(consumer)) = (self.run.rs.upgrade(), &self.run.consumer) {
+            rs.pin_scrub(consumer, &secrets);
+        }
+        if let Some(log) = self.run.log.as_ref().and_then(Weak::upgrade) {
+            log.pin_needles(&secrets);
+        }
     }
 
     /// Remember whether `held`'s files are still to be written, which is so

@@ -13,13 +13,17 @@
 
 #[cfg(any(feature = "zstd", feature = "gzip"))]
 pub mod decompress;
+mod per_url;
 pub mod progress;
+
+pub use per_url::{CredentialHeaders, HeaderSource, HeadersFuture};
 
 use std::future::Future;
 use std::io::{Read, Write};
 use std::time::Duration;
 
 use anyhow::Context;
+use reqwest::StatusCode;
 use sha2::{Digest, Sha256};
 
 /// Timeouts for a download. See the crate docs for why there is no total one.
@@ -85,60 +89,156 @@ impl Fetcher {
         Ok(written)
     }
 
-    /// GET `url` on the caller's tokio runtime, which must have IO and time
-    /// enabled, and return its body still to be read, once the status is a
-    /// success. Dropping the [`Body`] abandons the transfer and closes its
-    /// connection.
+    /// GET `url` and return its body, which the caller must still read. It runs
+    /// on the caller's tokio runtime, which must have IO and time enabled.
     ///
-    /// For a caller that writes the body somewhere other than the polling
-    /// worker; [`get_async`](Self::get_async) writes each chunk inline.
+    /// The answer must be the file: a 200, or a 206 when
+    /// [`RequestOptions::headers`] sets a `Range`. Any other answer is an error,
+    /// and so is a redirect that cannot be followed. [`http_status`] reads the
+    /// status from the error.
+    ///
+    /// Dropping the [`Body`] stops the transfer and closes its connection.
+    ///
+    /// Use this to write the body somewhere other than on the polling worker.
+    /// [`get_async`](Self::get_async) writes each chunk on that worker.
     pub async fn open<'u>(&self, url: &'u str) -> anyhow::Result<Body<'u>> {
         self.open_with(url, RequestOptions::default()).await
     }
 
     /// [`open`](Self::open), sending what `opts` adds to the request.
     ///
-    /// The auth header is sent to `url`'s origin only: a redirect to another
-    /// host, port or scheme drops it (reqwest strips `Authorization` on a
-    /// cross-origin hop), so a release asset that redirects to a CDN's signed
-    /// URL does not hand that CDN the credential. `opts.headers` hold no
-    /// secret ([`check_header`] refuses those) and follow every hop.
+    /// Only the origin of `url` gets `opts.auth`. A redirect to another host,
+    /// port or scheme drops it. For example, a release asset may redirect to
+    /// the signed URL of a CDN, and that CDN must not get the credential. For
+    /// [`Auth::Basic`], reqwest itself removes `Authorization` on such a hop.
+    ///
+    /// Every hop gets `opts.headers`. They hold no secret, because
+    /// [`check_header`] refuses the headers that carry one.
     pub async fn open_with<'u>(
         &self,
         url: &'u str,
         opts: RequestOptions<'_>,
     ) -> anyhow::Result<Body<'u>> {
-        let client = reqwest::Client::builder()
-            .connect_timeout(self.connect_timeout)
-            .read_timeout(self.read_timeout)
-            .user_agent(user_agent())
-            .build()
-            .context("build download client")?;
+        self.open_from(&reqwest::Client::builder, url, opts).await
+    }
+
+    /// [`open_with`](Self::open_with), with each client built from `base`. A
+    /// test sets a proxy there, because all tests of a process share its
+    /// environment.
+    async fn open_from<'u>(
+        &self,
+        base: &(dyn Fn() -> reqwest::ClientBuilder + Sync),
+        url: &'u str,
+        opts: RequestOptions<'_>,
+    ) -> anyhow::Result<Body<'u>> {
+        let ranged = opts
+            .headers
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("range"));
+        let get = || format!("GET {}", redact_url(url));
+        let basic = match opts.auth {
+            None => None,
+            Some(Auth::Basic(basic)) => Some(basic),
+            Some(Auth::PerUrl(source)) => {
+                let connect =
+                    |direct| self.client(base(), reqwest::redirect::Policy::none(), direct);
+                let mut got = per_url::follow(connect, url, opts.headers, source).await?;
+                if let Err(mut err) = check_status(&got.resp, ranged) {
+                    if got.sent.is_none() {
+                        let mut answered_by = got.resp.url().clone();
+                        strip_secrets(&mut answered_by);
+                        err.answered_by = Some(answered_by.into());
+                    }
+                    err.code = per_url::error_code(&mut got, per_url::CODE_TIMEOUT).await;
+                    return Err(err).with_context(get);
+                }
+                return Ok(Body {
+                    url,
+                    resp: got.resp,
+                });
+            }
+        };
+        // Basic auth to a loopback host may be in clear text, so it must not go
+        // through a proxy, which would send it off the machine.
+        //
+        // reqwest sets the proxy for a whole client and follows the redirects
+        // itself. So a redirect to another host uses no proxy either, but that
+        // request carries no credential.
+        let direct = basic.is_some() && reqwest::Url::parse(url).is_ok_and(|u| is_loopback(&u));
+        let client = self.client(base(), reqwest::redirect::Policy::default(), direct)?;
         let mut req = client.get(url);
         for (name, value) in opts.headers {
             req = req.header(name.as_str(), value.as_str());
         }
-        if let Some(auth) = opts.auth {
+        if let Some(auth) = basic {
             req = req.basic_auth(&auth.username, Some(&auth.password));
         }
-        let resp = req
-            .send()
-            .await
-            .and_then(|r| r.error_for_status())
-            .map_err(scrub)
-            .with_context(|| format!("GET {}", redact_url(url)))?;
+        let resp = req.send().await.map_err(scrub).with_context(get)?;
+        check_status(&resp, ranged).with_context(get)?;
         Ok(Body { url, resp })
+    }
+
+    /// A client built from `base`. With `direct`, it uses no proxy.
+    fn client(
+        &self,
+        base: reqwest::ClientBuilder,
+        redirects: reqwest::redirect::Policy,
+        direct: bool,
+    ) -> anyhow::Result<reqwest::Client> {
+        let base = if direct { base.no_proxy() } else { base };
+        base.connect_timeout(self.connect_timeout)
+            .read_timeout(self.read_timeout)
+            .user_agent(user_agent())
+            .redirect(redirects)
+            // The caller must get the body as the server sent it. reqwest
+            // decodes an encoding by default as soon as any crate in the build
+            // enables its feature, so turn off every one.
+            .no_gzip()
+            .no_brotli()
+            .no_deflate()
+            .no_zstd()
+            .build()
+            .context("build download client")
     }
 }
 
 /// What a GET sends beyond its URL. See [`Fetcher::open_with`].
 #[derive(Debug, Default, Clone, Copy)]
 pub struct RequestOptions<'a> {
-    /// Sent as HTTP basic auth, to the URL's origin only.
-    pub auth: Option<&'a BasicAuth>,
+    /// The identity of the request. Only the origin of the URL gets it.
+    pub auth: Option<Auth<'a>>,
     /// Extra request headers, each already accepted by [`check_header`]. One
     /// named `User-Agent` replaces [`user_agent`].
     pub headers: &'a [(String, String)],
+}
+
+/// How a request authenticates. See [`RequestOptions::auth`].
+#[derive(Clone, Copy)]
+pub enum Auth<'a> {
+    /// HTTP basic auth.
+    Basic(&'a BasicAuth),
+    /// Headers that the source makes for the URL of each request.
+    PerUrl(&'a dyn HeaderSource),
+}
+
+impl std::fmt::Debug for Auth<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Basic(auth) => f.debug_tuple("Basic").field(auth).finish(),
+            Self::PerUrl(_) => f.write_str("PerUrl(..)"),
+        }
+    }
+}
+
+/// Whether the host of `url` is `localhost` or a loopback address. A credential
+/// for such a host may go without TLS, but never through a proxy.
+pub fn is_loopback(url: &reqwest::Url) -> bool {
+    let host = url.host_str().unwrap_or_default();
+    let address = host.trim_start_matches('[').trim_end_matches(']');
+    host.eq_ignore_ascii_case("localhost")
+        || address
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
 }
 
 /// The `User-Agent` every download sends: `heph/<version>`. Some servers
@@ -190,8 +290,8 @@ pub fn check_header(name: &str, value: &str) -> anyhow::Result<String> {
     Ok(lower.to_string())
 }
 
-pub use hcore::redact::redact_url;
 use hcore::redact::strip_secrets;
+pub use hcore::redact::{redact_url, redact_urls};
 
 /// A reqwest error with its URL redacted: reqwest prints the URL it failed on,
 /// which after a redirect is the target's (a release asset's CDN URL, signed in
@@ -203,29 +303,128 @@ fn scrub(mut err: reqwest::Error) -> reqwest::Error {
     err
 }
 
+/// The server answered with something other than the file.
+/// [`status_error`] finds this error in a chain.
+///
+/// Every failure that comes from a status is a `StatusError`. So a
+/// [`reqwest::Error`] in a chain is always a transport error.
+#[derive(Debug)]
+pub struct StatusError {
+    status: StatusCode,
+    /// The text to print. Its URL is redacted.
+    message: String,
+    reason: Option<&'static str>,
+    code: Option<String>,
+    answered_by: Option<String>,
+}
+
+impl StatusError {
+    pub fn status(&self) -> u16 {
+        self.status.as_u16()
+    }
+
+    /// Why the answer is not the file. `None` for a 4xx or 5xx, whose status
+    /// says it.
+    pub fn reason(&self) -> Option<&'static str> {
+        self.reason
+    }
+
+    /// The error code from the server's answer, if it is a plain word. Only a
+    /// request with [`Auth::PerUrl`] has one.
+    pub fn code(&self) -> Option<&str> {
+        self.code.as_deref()
+    }
+
+    /// The redacted URL that answered, when that request did not carry the
+    /// credential. This happens when an [`Auth::PerUrl`] request is redirected
+    /// to another origin.
+    pub fn answered_by(&self) -> Option<&str> {
+        self.answered_by.as_deref()
+    }
+}
+
+impl std::fmt::Display for StatusError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for StatusError {}
+
+/// Whether `resp` holds the file, as [`Fetcher::open`] defines it. `ranged` says
+/// that the request asked for a range, which a server may ignore and answer
+/// with a 200.
+fn check_status(resp: &reqwest::Response, ranged: bool) -> Result<(), StatusError> {
+    let status = resp.status();
+    if status == StatusCode::OK || (ranged && status == StatusCode::PARTIAL_CONTENT) {
+        return Ok(());
+    }
+    let (message, reason) = match resp.error_for_status_ref() {
+        // A 4xx or 5xx. The message of reqwest quotes the server's reason.
+        Err(err) => (scrub(err).to_string(), None),
+        Ok(_) => {
+            let why = match status {
+                StatusCode::PARTIAL_CONTENT => {
+                    "a part of the file, though the request set no `Range`"
+                }
+                StatusCode::NOT_MODIFIED => "not the file",
+                s if s.is_redirection() => {
+                    "a redirect with no usable `Location`, not the file; check the url's host"
+                }
+                _ => "not the file",
+            };
+            let mut url = resp.url().clone();
+            strip_secrets(&mut url);
+            let message = format!("the server answered HTTP {status} for url ({url}): {why}");
+            (message, Some(why))
+        }
+    };
+    Err(StatusError {
+        status,
+        message,
+        reason,
+        code: None,
+        answered_by: None,
+    })
+}
+
+/// Find the [`StatusError`] in the error chain that [`Fetcher::open`] returns.
+/// `None` when the download failed in another way.
+pub fn status_error(err: &anyhow::Error) -> Option<&StatusError> {
+    err.chain().find_map(|e| e.downcast_ref::<StatusError>())
+}
+
+fn status_of(err: &anyhow::Error) -> Option<StatusCode> {
+    status_error(err).map(|e| e.status)
+}
+
 /// The HTTP status a failed download was answered with, if the failure was a
 /// status at all (rather than a connection, timeout or write error): read off
 /// the error chain [`Fetcher::open`] returns.
 pub fn http_status(err: &anyhow::Error) -> Option<u16> {
-    err.chain()
-        .find_map(|e| e.downcast_ref::<reqwest::Error>()?.status())
-        .map(|s| s.as_u16())
+    status_of(err).map(|s| s.as_u16())
 }
 
 /// Why a request failed, in a few words that name no url: `HTTP 503`,
 /// `timed out`. `None` when the failure is not the request's (writing the
 /// body, for one).
 pub fn failure_words(err: &anyhow::Error) -> Option<String> {
+    if let Some(status) = http_status(err) {
+        return Some(format!("HTTP {status}"));
+    }
     let e = err
         .chain()
         .find_map(|e| e.downcast_ref::<reqwest::Error>())?;
-    Some(match e.status() {
-        Some(status) => format!("HTTP {}", status.as_u16()),
-        None if e.is_timeout() => "timed out".to_owned(),
-        None if e.is_connect() => "could not connect".to_owned(),
-        None if e.is_body() || e.is_decode() => "the connection was cut off".to_owned(),
-        None => "the request failed".to_owned(),
-    })
+    let words = if e.is_timeout() {
+        "timed out"
+    } else if e.is_connect() {
+        "could not connect"
+    } else if e.is_body() || e.is_decode() {
+        "the connection was cut off"
+    } else {
+        "the request failed"
+    };
+    Some(words.to_owned())
 }
 
 /// Whether a failed download is worth trying again: the server answered 5xx or
@@ -234,12 +433,12 @@ pub fn failure_words(err: &anyhow::Error) -> Option<String> {
 /// does a failure on our side (writing the body, building the client), which
 /// carries no transport error.
 pub fn is_transient(err: &anyhow::Error) -> bool {
+    if let Some(s) = status_of(err) {
+        return s.is_server_error() || s == StatusCode::TOO_MANY_REQUESTS;
+    }
     err.chain()
         .filter_map(|e| e.downcast_ref::<reqwest::Error>())
-        .any(|e| match e.status() {
-            Some(s) => s.is_server_error() || s == reqwest::StatusCode::TOO_MANY_REQUESTS,
-            None => e.is_connect() || e.is_timeout() || e.is_request() || e.is_body(),
-        })
+        .any(|e| e.is_connect() || e.is_timeout() || e.is_request() || e.is_body())
 }
 
 /// A username and password sent as HTTP basic auth. See [`Fetcher::open_with`].
@@ -269,6 +468,16 @@ impl Body<'_> {
     /// The body size the server announced, if it sent one.
     pub fn content_length(&self) -> Option<u64> {
         self.resp.content_length()
+    }
+
+    /// The `Content-Encoding` that the server declares, unless it is `identity`.
+    /// The body is not decoded.
+    pub fn content_encoding(&self) -> Option<&str> {
+        let value = self.resp.headers().get(reqwest::header::CONTENT_ENCODING)?;
+        let value = value.to_str().ok()?.trim();
+        // Messages quote the value, so a very long one counts as none.
+        let named = (1..=64).contains(&value.len()) && !value.eq_ignore_ascii_case("identity");
+        named.then_some(value)
     }
 
     /// The next chunk of the body, or `None` once it has ended. Each read is
@@ -584,7 +793,7 @@ mod tests {
     }
 
     /// Serve `head` (status line and headers, no body) to one request.
-    fn serve_status(head: &'static str) -> String {
+    fn serve_status(head: String) -> String {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         std::thread::spawn(move || {
@@ -600,18 +809,27 @@ mod tests {
         format!("http://{addr}/x")
     }
 
-    /// 5xx and 429 retry; any other status does not.
+    /// Only a 5xx or a 429 is worth a retry. An unexpected success or redirect
+    /// is an error too, but not a transient one.
     #[test]
     fn is_transient_by_status() {
-        for (head, want) in [
-            ("HTTP/1.1 503 Service Unavailable", true),
-            ("HTTP/1.1 500 Internal Server Error", true),
-            ("HTTP/1.1 429 Too Many Requests", true),
-            ("HTTP/1.1 404 Not Found", false),
-            ("HTTP/1.1 403 Forbidden", false),
+        for (code, reason, want) in [
+            (503, "Service Unavailable", true),
+            (500, "Internal Server Error", true),
+            (429, "Too Many Requests", true),
+            (404, "Not Found", false),
+            (403, "Forbidden", false),
+            (202, "Accepted", false),
+            (204, "No Content", false),
+            (206, "Partial Content", false),
+            (302, "Found", false),
+            (304, "Not Modified", false),
         ] {
-            let err = get(&serve_status(head), &mut Vec::new()).expect_err(head);
+            let head = format!("HTTP/1.1 {code} {reason}");
+            let err = get(&serve_status(head.clone()), &mut Vec::new()).expect_err(&head);
             assert_eq!(is_transient(&err), want, "{head}: {err:#}");
+            assert_eq!(http_status(&err), Some(code), "{head}: {err:#}");
+            assert_eq!(failure_words(&err), Some(format!("HTTP {code}")), "{head}");
         }
     }
 

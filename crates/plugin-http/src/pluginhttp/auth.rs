@@ -1,32 +1,36 @@
 //! Credentials for `http_fetch`.
 //!
-//! The driver speaks HTTP in-process rather than spawning a tool, so it cannot
-//! simply inherit a presented environment. It reads the one presentation an
-//! HTTP client already understands, a netrc file: `present =
-//! heph.auth.netrc(["host"])` writes one at `0600` and points `NETRC` at it,
-//! the same file curl, wget and Go's module fetch read. Several such
-//! credentials on one target share one merged netrc; each mount also carries
-//! its own credential's file (`CredentialMount::netrc`), which is what a host
-//! is attributed by.
+//! The driver sends HTTP requests itself and starts no tool, so no tool
+//! inherits the environment that a credential presents. The driver uses one of
+//! two presentations:
 //!
-//! The mode is decided by the BUILD file, never by the host:
+//! - A helper, which gives the headers of each request (`helper.rs`).
+//! - A netrc file, which this module reads. `present =
+//!   heph.auth.netrc(["host"])` writes one with mode `0600` and sets `NETRC` to
+//!   its path. curl, wget and Go's module fetch read the same file.
 //!
-//! - **No `credentials`** (the default): anonymous. The developer's own
-//!   `~/.netrc` is not read: an identity nobody declared is not one heph picks
-//!   up, and the same BUILD file must make the same request on a laptop and on
-//!   a runner.
-//! - **`credentials = [...]`**: those, and only those. A host none of them
-//!   covers is an error rather than an anonymous request, and two covering one
-//!   host are refused, for the reasons `oci.pull` gives (see
-//!   `docs/CREDENTIALS.md`).
+//! The netrc credentials of a target share one merged file. Each mount also has
+//! the file of its own credential (`CredentialMount::netrc`), which shows the
+//! credential that a host belongs to.
 //!
-//! Only `machine` entries count. A `default` entry would cover every host, so
-//! a declaration written for one server would authenticate a request to any
-//! other; the error for an uncovered host says it was skipped.
+//! The BUILD file decides the mode, never the host:
 //!
-//! Only over `https`, as Go's module fetch does with the same file: basic auth
-//! over plain `http` is the credential in clear text. A loopback host is the
-//! one exemption, since nothing leaves the machine.
+//! - **No `credentials`** (the default): the request is anonymous. The
+//!   developer's own `~/.netrc` is not read, because heph uses only declared
+//!   identities. The same BUILD file must make the same request on a laptop and
+//!   on a runner.
+//! - **`credentials = [...]`**: only those are used. A host that none of them
+//!   covers is an error, not an anonymous request. Two that cover one host are
+//!   refused. `docs/CREDENTIALS.md` gives the reasons for `oci.pull`, which
+//!   does the same.
+//!
+//! Only `machine` entries count. A `default` entry covers every host, so a
+//! declaration for one server would authenticate requests to all others. The
+//! error for a host that is not covered says that the entry was skipped.
+//!
+//! The url must be `https`, as Go's module fetch also requires for this file.
+//! Basic auth over `http` sends the credential in clear text. Only a loopback
+//! host is exempt, because nothing leaves the machine.
 
 use anyhow::Context as _;
 use hfetch::BasicAuth;
@@ -34,6 +38,22 @@ use hplugin::driver::CredentialMount;
 
 /// The variable `heph.auth.netrc` points at the file it presents.
 const NETRC_ENV: &str = "NETRC";
+
+/// What to do about a credential that another tool can use and a fetch cannot.
+pub(crate) const OTHER_TOOL: &str = "A credential made for another tool cannot authenticate a \
+    fetch: declare a second one with the same `sources`, presented for HTTP requests, such as \
+    `present = heph.http_fetch.bearer([\"<host>\"])`";
+
+/// The netrc file with the entries of the credential `m`.
+///
+/// `NETRC` names the target's merged netrc, which holds the entries of every
+/// netrc credential. It is read only when the mount has no `netrc`: an older
+/// host sends none, and a netrc written by hand is never merged.
+pub(crate) fn netrc_path(m: &CredentialMount) -> Option<&std::path::Path> {
+    m.netrc
+        .as_deref()
+        .or_else(|| m.env.get(NETRC_ENV).map(std::path::Path::new))
+}
 
 /// The basic auth a run sends, and where it came from.
 #[derive(Debug)]
@@ -60,17 +80,15 @@ pub(crate) fn check_url(url: &str) -> anyhow::Result<()> {
         "the url carries a username or password and the target names `credentials`; drop the \
          one from the url"
     );
-    let loopback = match parsed.host() {
-        Some(url::Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
-        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
-        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
-        None => anyhow::bail!(
-            "url {:?} has no host to authenticate to",
-            hfetch::redact_url(url)
-        ),
-    };
     anyhow::ensure!(
-        parsed.scheme() == "https" || loopback,
+        parsed.host().is_some(),
+        "url {:?} has no host to authenticate to",
+        hfetch::redact_url(url)
+    );
+    // A request with a credential to a loopback host uses no proxy, so nothing
+    // leaves the machine.
+    anyhow::ensure!(
+        parsed.scheme() == "https" || hfetch::is_loopback(&parsed),
         "the target names `credentials` but its url is {}://, which would send them in clear \
          text; use https (only a loopback host is exempt)",
         parsed.scheme()
@@ -115,15 +133,7 @@ fn select(mounts: &[CredentialMount], host: &str) -> anyhow::Result<Selected> {
     let mut covers: Vec<String> = Vec::new();
     for m in mounts {
         let credential = m.addr.format();
-        // The credential's own entries. `NETRC` names the target's merged
-        // netrc, which holds every netrc credential's entries. It is read
-        // only when the mount has no `netrc`: for a hand-written netrc
-        // presentation, which is never merged.
-        let Some(path) = m
-            .netrc
-            .as_deref()
-            .or_else(|| m.env.get(NETRC_ENV).map(std::path::Path::new))
-        else {
+        let Some(path) = netrc_path(m) else {
             without_netrc.push(credential);
             continue;
         };
@@ -183,10 +193,9 @@ fn select(mounts: &[CredentialMount], host: &str) -> anyhow::Result<Selected> {
         return Ok(selected);
     }
     let mut msg = format!(
-        "no declared credential covers host {host:?}. A target that names `credentials` \
-         authenticates with those only, never anonymously and never with the host's own \
-         ~/.netrc, so list {host:?} in a credential's `heph.auth.netrc([...])` presentation, or \
-         add a credential that does"
+        "no credential in `credentials` can authenticate GET to {host:?}. Add the host to one \
+         presented with `heph.http_fetch.bearer([...])` (bearer token) or `heph.auth.netrc([...])` \
+         (basic auth). heph never falls back to an anonymous request or to `~/.netrc`"
     );
     if !covers.is_empty() {
         msg.push_str(&format!(" ({})", covers.join("; ")));
@@ -202,6 +211,9 @@ fn select(mounts: &[CredentialMount], host: &str) -> anyhow::Result<Selected> {
             ". Not a netrc presentation (no `{NETRC_ENV}`), so not consulted: {}",
             without_netrc.join(", ")
         ));
+        if covers.is_empty() {
+            msg.push_str(&format!(". {OTHER_TOOL}"));
+        }
     }
     anyhow::bail!(msg)
 }
@@ -474,6 +486,7 @@ mod tests {
                 path_prefix: vec![],
                 redact: vec![],
                 netrc: None,
+                helper: None,
             };
             Self { _dir: dir, mount }
         }
@@ -585,7 +598,7 @@ mod tests {
             "https://other.example/f",
         ] {
             let err = select_err(std::slice::from_ref(&p.mount), url);
-            assert!(err.contains("no declared credential covers host"), "{err}");
+            assert!(err.contains("can authenticate GET to"), "{err}");
             assert!(
                 err.contains("//auth:files covers files.example, other.example:443"),
                 "{err}"
@@ -603,6 +616,7 @@ mod tests {
             path_prefix: vec![],
             redact: vec![],
             netrc: None,
+            helper: None,
         };
         let err = select_err(&[mount], "https://x.example/f");
         assert!(err.contains("not consulted: //auth:envonly"), "{err}");

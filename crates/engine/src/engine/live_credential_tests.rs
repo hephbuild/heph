@@ -4,7 +4,7 @@
 
 use super::*;
 use crate::engine::credential::{HeldCredentials, ResolvedCredential};
-use crate::engine::run_log::RunLogs;
+use crate::engine::run_log::{RunLogWriter, RunLogs, Stream};
 use futures::FutureExt as _;
 use hbuiltins::plugincredential::{Presentation, SourceKind};
 use hdriver_support::redact::Needles;
@@ -294,6 +294,82 @@ async fn refreshed_material_is_scrubbed_before_the_file_is_renamed() {
         "(plugin log set, failure scrub, run log needles, held) at the rename"
     );
     assert_eq!(std::fs::read_to_string(run.file()).expect("read"), new);
+    drop(run.teardown);
+}
+
+/// The header values of an answer are scrubbed in every place where the material
+/// is. The part after a scheme is also scrubbed by itself. The material and each
+/// answer stay scrubbed until the run ends, however many answers it asks for and
+/// however often the credential is refreshed.
+#[tokio::test]
+async fn an_answers_header_values_are_scrubbed_until_the_run_ends() {
+    use hdriver_support::redact::KEPT_MATERIALS;
+    let home = tempfile::tempdir().expect("home");
+    let engine = engine(home.path());
+    let key = "answer-redaction-key";
+    let secret = "answer-redaction-token";
+    let held = acquired(token(secret, 3600), key);
+    let run = present(&engine, home.path(), &held).await;
+    // The engine does this when it hands the material to a consumer.
+    hplugin_runtime::logs::add_log_redaction(key, held.material.secrets());
+    run.rs
+        .add_scrub(&run.consumer, held.material.secrets().map(str::to_owned));
+    let live = live_on(
+        &Arc::default(),
+        counting(&Arc::default(), key, 7200),
+        home.path(),
+        held.material.clone(),
+        key,
+        run.live_run(),
+    );
+    let signature = |i: usize| format!("answer-signature-{i:04}");
+    let last = 39;
+    for i in 0..=last {
+        let header = format!("Scheme {}", signature(i));
+        live.redact_answer([header.as_str(), "short"]);
+        assert!(log_redaction_holds(&header), "{i}");
+        assert!(log_redaction_holds(&signature(i)), "{i}");
+        assert!(run.scrubs(&signature(i)), "{i}");
+        assert!(log_redaction_holds(secret), "{i}");
+        assert!(run.scrubs(secret), "{i}");
+    }
+    assert!(!log_redaction_holds("short"));
+    // The run log's set has the material, and two values for each answer.
+    assert_eq!(run.log.needle_count(), 1 + 2 * (last + 1));
+    // The same answer again adds nothing.
+    let held = run.rs.scrub_count(&run.consumer);
+    live.redact_answer([format!("Scheme {}", signature(last)).as_str()]);
+    assert_eq!(run.rs.scrub_count(&run.consumer), held);
+    assert_eq!(run.log.needle_count(), 1 + 2 * (last + 1));
+
+    // A signature that is material too: the refreshes take the material out.
+    for i in 0..=KEPT_MATERIALS {
+        let new = format!("answer-redaction-refresh-{i}");
+        run.rs
+            .rotate_scrub(&run.consumer, key, [signature(0).as_str()], [new.as_str()]);
+        run.log
+            .add_needles(key, [signature(0).as_str()], [new.as_str()]);
+    }
+    assert!(run.scrubs(&signature(0)));
+    // A driver that still works after the teardown can log an answer.
+    live.close();
+    assert!(log_redaction_holds(&signature(0)));
+    drop(live);
+    assert!(!log_redaction_holds(&signature(0)));
+    assert!(log_redaction_holds(secret));
+
+    let text = format!("{} {}\n", signature(0), signature(last));
+    // The log forwards the same text that it writes to its file. Read the
+    // forwarded text, because the fixture has already deleted the directory.
+    let mut sink = Vec::new();
+    let mut writer = RunLogWriter::new(Arc::clone(&run.log), Stream::Stdout, Some(&mut sink));
+    tokio::io::AsyncWriteExt::write_all(&mut writer, text.as_bytes())
+        .await
+        .expect("write");
+    writer.finish().await;
+    drop(writer);
+    let logged = String::from_utf8(sink).expect("utf8");
+    assert_eq!(logged, "[redacted] [redacted]\n");
     drop(run.teardown);
 }
 

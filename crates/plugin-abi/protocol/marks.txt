@@ -190,6 +190,8 @@ no_key ArgList input and terminal of a target that its caller runs, which heph n
 no_key ArtifactInfo stands for content that is keyed where an input holds it
 no_key ArtifactOpenReply stands for content that is keyed where an input holds it
 no_key ArtifactOpenRequest stands for content that is keyed where an input holds it
+no_key AskCredentialReply no credential reaches a target's key, and what a run gets of one may not select content (docs/CREDENTIALS.md)
+no_key AskCredentialRequest no credential reaches a target's key, and what a run gets of one may not select content (docs/CREDENTIALS.md)
 no_key AssetReply files of the plugin's own; a component that lets them change an output has to put their sha256 into its def hash or declare them as inputs
 no_key AssetReply.Directory files of the plugin's own; a component that lets them change an output has to put their sha256 into its def hash or declare them as inputs
 no_key AssetReply.Directory.Entry files of the plugin's own; a component that lets them change an output has to put their sha256 into its def hash or declare them as inputs
@@ -480,6 +482,7 @@ run_sees Command.cwd nothing puts it in the key: a path of this machine may not 
 run_sees Command.env the def hash covers what the target asks for, and the content of runner.json what the runner adds
 run_sees Command.program the def hash covers what the target asks for, and the content of runner.json what the runner adds
 run_sees CredentialMount.env nothing puts it in the key: a credential may not select content (docs/CREDENTIALS.md)
+run_sees CredentialMount.helper nothing puts it in the key: a credential may not select content (docs/CREDENTIALS.md)
 run_sees CredentialMount.netrc nothing puts it in the key: a credential may not select content (docs/CREDENTIALS.md)
 run_sees CredentialMount.path_prefix nothing puts it in the key: a credential may not select content (docs/CREDENTIALS.md)
 run_sees CredentialMount.redact nothing puts it in the key: a driver keeps these values out of what it returns, and one that misses some could store a secret

@@ -11,6 +11,8 @@ mod assets;
 mod by_hand;
 #[path = "library/caches.rs"]
 mod caches;
+#[path = "library/credentials.rs"]
+mod credentials;
 #[path = "library/declares.rs"]
 mod declares;
 #[path = "library/drivers.rs"]

@@ -141,6 +141,11 @@ fn heph_holds_the_same_numbers() {
         (RENDERED_MAX_BYTES, credential::RENDERED_MAX_BYTES),
         (LISTENER_BODY_MAX_BYTES, credential::LISTENER_BODY_MAX_BYTES),
         (HELPER_INPUT_MAX_BYTES, credential::HELPER_STDIN_MAX),
+        (
+            CREDENTIAL_OPERATION_MAX_BYTES,
+            credential::HELPER_OPERATION_MAX,
+        ),
+        (CREDENTIAL_ANSWER_MAX_BYTES, credential::HELPER_ANSWER_MAX),
         (CREDENTIAL_ENV_MAX_BYTES, driver::CREDENTIAL_ENV_MAX_BYTES),
         (ERROR_FRAMES_MAX, crate::chain::CHAIN_FRAMES_CAP),
         (ERROR_TEXT_MAX_BYTES, crate::chain::CHAIN_BYTES_CAP),

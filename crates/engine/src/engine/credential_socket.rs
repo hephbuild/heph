@@ -11,6 +11,10 @@
 //! frame opens for its consumer. It passes the answer through byte for byte.
 //! No material of a helper presentation is written to disk.
 //!
+//! A driver asks the same presenters without a socket, through
+//! `CredentialMount::helper` ([`driver_helper`]). Both ways share one path to the
+//! answer, [`HelperEntry::answer`], and so one redaction.
+//!
 //! # Lifetime
 //!
 //! A consumer run that presents at least one helper credential has one
@@ -55,22 +59,17 @@
 use crate::engine::credential_flight::NestedAnswers;
 use crate::engine::live_credential::LiveCredential;
 use anyhow::Context as _;
+use hdriver_support::credential_client::{ANSWER, FAILED, Hello, NO_BODY, SEND_BODY};
 use hmodel::htaddr::Addr;
-use hplugin::credential::{HELPER_STDIN_MAX, RespondRequest};
+use hplugin::credential::{
+    AnswerHelper, CredentialHelper, HELPER_ANSWER_MAX, HELPER_STDIN_MAX, PresenterFailed,
+    RespondRequest, check_helper_operation, read_request,
+};
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-
-/// The helper's first frame: which credential (by token), through which
-/// presenter component, for which operation. Its stdin, when the presenter
-/// reads one, follows only after the host asks for it.
-#[derive(Debug, serde::Serialize, serde::Deserialize)]
-struct Hello {
-    token: String,
-    presenter: String,
-    operation: Option<String>,
-}
 
 /// The largest hello frame accepted: a token, a component name and an
 /// operation.
@@ -81,15 +80,6 @@ const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 /// Connections served at once per socket, which bounds the descriptors a
 /// consumer can make this process hold.
 pub(crate) const MAX_CONNECTIONS: usize = 32;
-
-/// The host's reply to a hello: go on without a body.
-const NO_BODY: u8 = b'N';
-/// The host's reply to a hello: send the request body.
-const SEND_BODY: u8 = b'B';
-/// The answer follows, to EOF: the calling tool's stdout.
-const ANSWER: u8 = b'O';
-/// A refusal or failure follows, to EOF: a message for the helper's stderr.
-const FAILED: u8 = b'E';
 
 /// What the socket needs from the engine. A trait so the socket can be driven
 /// in a unit test without one.
@@ -103,40 +93,173 @@ pub(crate) trait HelperHost: Send + Sync + 'static {
     async fn respond(&self, component: &str, req: &RespondRequest) -> anyhow::Result<Vec<u8>>;
 }
 
-/// One credential this socket answers for.
+/// One credential of one run, and the presenter that answers for it.
 pub(crate) struct HelperEntry {
-    token: String,
-    addr: Addr,
+    pub(crate) addr: Addr,
     /// The presenter that answers it, which the helper must name.
-    component: String,
+    pub(crate) component: String,
     /// Its slice of the declaration, which it matches requests against.
-    config: serde_json::Value,
+    pub(crate) config: serde_json::Value,
     /// The run's hold on the material: what was presented, or adopted since.
     /// A refresh runs the source the host chose again, and no other. Its
     /// failure is remembered on the cell.
-    live: Arc<LiveCredential>,
-    /// A command flight's record of the refreshes that its own command asked
-    /// for. `None` for a consumer's run.
-    nested: Option<Arc<NestedAnswers>>,
+    pub(crate) live: Arc<LiveCredential>,
+    /// Set for a command flight, `None` for a consumer's run. Each answer is
+    /// recorded on the flight, so that a nested refresh can be named as the
+    /// cause of its failure.
+    pub(crate) nested: Option<Arc<NestedAnswers>>,
 }
 
-/// What a helper presentation registers on its consumer's socket.
-pub(crate) struct NewEntry {
-    pub(crate) addr: Addr,
-    pub(crate) component: String,
-    pub(crate) config: serde_json::Value,
-    pub(crate) live: Arc<LiveCredential>,
-    /// Set when the socket is a command flight's. Each answer is recorded on
-    /// the flight, so that a nested refresh can be named as the cause of its
-    /// failure.
-    pub(crate) nested: Option<Arc<NestedAnswers>>,
+/// One credential this socket answers for.
+struct Registered {
+    token: String,
+    entry: Arc<HelperEntry>,
+}
+
+/// What a driver asks `entry` with, for as long as the entry's run lasts.
+pub(crate) fn driver_helper(
+    entry: Arc<HelperEntry>,
+    host: Arc<dyn HelperHost>,
+) -> CredentialHelper {
+    CredentialHelper::new(Arc::new(InProcess { entry, host }))
+}
+
+struct InProcess {
+    entry: Arc<HelperEntry>,
+    host: Arc<dyn HelperHost>,
+}
+
+#[async_trait::async_trait]
+impl AnswerHelper for InProcess {
+    async fn ask(&self, operation: Option<&str>, input: &[u8]) -> anyhow::Result<Vec<u8>> {
+        self.entry.check_open()?;
+        check_helper_operation(operation)?;
+        // Checked also for a presenter that reads none, so a driver finds a bad
+        // request with every credential.
+        let mut stdin = read_request(input)?;
+        if !self.host.reads_request(&self.entry.component)? {
+            stdin.clear();
+        }
+        self.entry
+            .answer(self.host.as_ref(), operation.map(str::to_string), stdin)
+            .await
+    }
+}
+
+impl HelperEntry {
+    fn check_open(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !self.live.is_closed(),
+            "credential {}: the run it was presented to has ended",
+            self.addr
+        );
+        Ok(())
+    }
+
+    /// The presenter's answer, made from current material.
+    async fn answer(
+        &self,
+        host: &dyn HelperHost,
+        operation: Option<String>,
+        stdin: String,
+    ) -> anyhow::Result<Vec<u8>> {
+        // For a flight's command, the answer is recorded. If the wait is dropped
+        // with the socket, its record stays pending.
+        let ask = self.nested.as_ref().map(|n| n.begin(self.addr.clone()));
+        let material = self.live.current().await;
+        if let Some(ask) = ask {
+            ask.answer(&material);
+        }
+        let material = material?;
+        let out = host
+            .respond(
+                &self.component,
+                &RespondRequest {
+                    operation,
+                    stdin,
+                    material,
+                    config: Some(self.config.clone()),
+                },
+            )
+            .await;
+        // The run may have ended while the presenter answered. Teardown closes
+        // the live hold, and no answer made from it may be sent after that.
+        self.check_open()?;
+        let out = out.map_err(|e| {
+            if hplugin::error::is_cancelled(&e) {
+                e
+            } else {
+                PresenterFailed(without_url_secrets(e)).into()
+            }
+        })?;
+        anyhow::ensure!(
+            out.len() <= HELPER_ANSWER_MAX,
+            "credential {}: the `{}` helper answered more than {HELPER_ANSWER_MAX} bytes",
+            self.addr,
+            self.component
+        );
+        // A client can log the headers of an HTTP request or fail with them, and
+        // the presenter may have derived them, so scrub them before the client
+        // has them.
+        let headers = headers_to_redact(&out);
+        self.live
+            .redact_answer(headers.iter().flat_map(header_values));
+        Ok(out)
+    }
+}
+
+/// The error of a presenter, without the query and the userinfo of each URL that
+/// it quotes. A presenter for another tool can quote the request that it did not
+/// understand, and the query of a URL may hold a secret.
+///
+/// An error that quotes no such URL keeps its type and its causes.
+fn without_url_secrets(err: anyhow::Error) -> anyhow::Error {
+    let text = format!("{err:#}");
+    match hcore::redact::redact_urls(&text) {
+        Cow::Borrowed(_) => err,
+        Cow::Owned(shown) => anyhow::Error::msg(shown),
+    }
+}
+
+/// The `headers` of an answer, for redaction only. `None` for an answer in the
+/// format of another tool that is not JSON.
+///
+/// The client parses the answer itself, and can be less strict than
+/// `parse_http_helper_answer`. So this also reads `headers` that stand beside
+/// `refused`, and values that are not lists. It reads all that the strict parser
+/// accepts, which includes an array of the two fields.
+fn headers_to_redact(answer: &[u8]) -> Option<serde_json::Value> {
+    #[derive(serde::Deserialize)]
+    struct Body {
+        #[serde(default)]
+        headers: serde_json::Value,
+        #[serde(default, rename = "refused")]
+        _refused: serde::de::IgnoredAny,
+    }
+    serde_json::from_slice::<Body>(answer)
+        .ok()
+        .map(|body| body.headers)
+}
+
+/// The strings in `headers`, where each value is a string or a list of strings.
+fn header_values(headers: &serde_json::Value) -> impl Iterator<Item = &str> {
+    use serde_json::Value;
+    headers
+        .as_object()
+        .into_iter()
+        .flat_map(|names| names.values())
+        .flat_map(|value| match value {
+            Value::Array(values) => values.as_slice(),
+            one => std::slice::from_ref(one),
+        })
+        .filter_map(Value::as_str)
 }
 
 /// One consumer's helper socket. Dropping it aborts the accept task and every
 /// handler, and unlinks the file.
 pub(crate) struct HelperSocket {
     path: PathBuf,
-    entries: Arc<parking_lot::RwLock<Vec<Arc<HelperEntry>>>>,
+    entries: Arc<parking_lot::RwLock<Vec<Registered>>>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -184,16 +307,12 @@ impl HelperSocket {
 
     /// Answer for one more credential; returns the token its helper argv
     /// carries.
-    pub(crate) fn add(&self, new: NewEntry) -> String {
+    pub(crate) fn add(&self, entry: impl Into<Arc<HelperEntry>>) -> String {
         let token = new_token();
-        self.entries.write().push(Arc::new(HelperEntry {
+        self.entries.write().push(Registered {
             token: token.clone(),
-            addr: new.addr,
-            component: new.component,
-            config: new.config,
-            live: new.live,
-            nested: new.nested,
-        }));
+            entry: entry.into(),
+        });
         token
     }
 }
@@ -203,8 +322,8 @@ impl Drop for HelperSocket {
     /// nothing else tells a refresh still in flight that the run has ended.
     fn drop(&mut self) {
         self.task.abort();
-        for entry in self.entries.read().iter() {
-            entry.live.close();
+        for registered in self.entries.read().iter() {
+            registered.entry.live.close();
         }
         drop(std::fs::remove_file(&self.path));
     }
@@ -255,12 +374,12 @@ fn check_peer(peer_uid: Option<u32>, own_uid: u32) -> Result<(), &'static str> {
 /// close a wrong token was.
 fn find_token<'a>(
     token: &str,
-    entries: &'a [Arc<HelperEntry>],
+    entries: &'a [Registered],
 ) -> Result<&'a Arc<HelperEntry>, &'static str> {
     let mut found = None;
     for e in entries {
         if constant_time_eq(e.token.as_bytes(), token.as_bytes()) {
-            found = Some(e);
+            found = Some(&e.entry);
         }
     }
     found.ok_or("refused: the token names no credential of this target")
@@ -268,7 +387,7 @@ fn find_token<'a>(
 
 async fn serve(
     listener: tokio::net::UnixListener,
-    entries: Arc<parking_lot::RwLock<Vec<Arc<HelperEntry>>>>,
+    entries: Arc<parking_lot::RwLock<Vec<Registered>>>,
     host: Arc<dyn HelperHost>,
     uid: u32,
 ) {
@@ -300,7 +419,7 @@ async fn serve(
 
 async fn handle(
     mut stream: tokio::net::UnixStream,
-    entries: &parking_lot::RwLock<Vec<Arc<HelperEntry>>>,
+    entries: &parking_lot::RwLock<Vec<Registered>>,
     host: &dyn HelperHost,
     uid: u32,
 ) {
@@ -323,7 +442,7 @@ async fn handle(
 
 async fn answer(
     stream: &mut tokio::net::UnixStream,
-    entries: &parking_lot::RwLock<Vec<Arc<HelperEntry>>>,
+    entries: &parking_lot::RwLock<Vec<Registered>>,
     host: &dyn HelperHost,
     uid: u32,
 ) -> anyhow::Result<Vec<u8>> {
@@ -354,38 +473,11 @@ async fn answer(
         let body = read_frame(stream, max_body())
             .await
             .context("read the calling tool's request")?;
-        hplugin::credential::read_request(body.as_slice())?
+        read_request(body.as_slice())?
     } else {
         String::new()
     };
-    // For a flight's command, the answer is recorded. If the wait is dropped
-    // with the socket, its record stays pending.
-    let ask = entry.nested.as_ref().map(|n| n.begin(entry.addr.clone()));
-    let material = entry.live.current().await;
-    if let Some(ask) = ask {
-        ask.answer(&material);
-    }
-    let material = material?;
-    let out = host
-        .respond(
-            &entry.component,
-            &RespondRequest {
-                operation: hello.operation,
-                stdin,
-                material,
-                config: Some(entry.config.clone()),
-            },
-        )
-        .await;
-    // The run may have ended while the presenter answered. Teardown closes the
-    // live hold, and no answer made from it may be sent after that.
-    if entry.live.is_closed() {
-        anyhow::bail!(
-            "credential {}: the run it was presented to has ended",
-            entry.addr
-        );
-    }
-    out
+    entry.answer(host, hello.operation, stdin).await
 }
 
 /// One byte over the presenter's bound, so that the host's check refuses an
@@ -409,76 +501,6 @@ async fn read_frame(stream: &mut tokio::net::UnixStream, max: u32) -> anyhow::Re
     let mut buf = vec![0; len as usize];
     stream.read_exact(&mut buf).await?;
     Ok(buf)
-}
-
-/// The helper's side: ask the socket and return the calling tool's stdout.
-///
-/// Synchronous and std-only, because the helper is a short callback process
-/// that must not start a runtime. `stdin` is read only when the presenter asks
-/// for a body. The read stops one byte over [`HELPER_STDIN_MAX`], so that the
-/// host can refuse an oversized request.
-pub fn ask(
-    socket: &Path,
-    token: &str,
-    presenter: &str,
-    operation: Option<&str>,
-    stdin: impl std::io::Read,
-) -> anyhow::Result<Vec<u8>> {
-    use std::io::Read as _;
-    let mut stream = std::os::unix::net::UnixStream::connect(socket).with_context(|| {
-        format!(
-            "reach the credential helper socket {} — it answers only while the target it was \
-             given to runs, so this target has finished, was cancelled or timed out",
-            socket.display()
-        )
-    })?;
-    let hello = serde_json::to_vec(&Hello {
-        token: token.to_string(),
-        presenter: presenter.to_string(),
-        operation: operation.map(str::to_string),
-    })
-    .context("encode the helper request")?;
-    write_frame(&mut stream, &hello)?;
-    let closed = || {
-        anyhow::anyhow!(
-            "the credential helper socket {} closed without answering — its target ended",
-            socket.display()
-        )
-    };
-    let mut status = [0u8; 1];
-    stream.read_exact(&mut status).map_err(|_e| closed())?;
-    match status[0] {
-        SEND_BODY => {
-            let mut body = Vec::new();
-            let limit = u64::try_from(HELPER_STDIN_MAX).unwrap_or(u64::MAX) + 1;
-            stdin
-                .take(limit)
-                .read_to_end(&mut body)
-                .context("read the calling tool's request from stdin")?;
-            write_frame(&mut stream, &body)?;
-            stream.read_exact(&mut status).map_err(|_e| closed())?;
-        }
-        NO_BODY => stream.read_exact(&mut status).map_err(|_e| closed())?,
-        _ => {}
-    }
-    let mut rest = Vec::new();
-    stream
-        .read_to_end(&mut rest)
-        .context("read the host's answer")?;
-    match status[0] {
-        ANSWER => Ok(rest),
-        FAILED => anyhow::bail!("{}", String::from_utf8_lossy(&rest)),
-        other => anyhow::bail!("the credential helper socket answered an unknown status {other}"),
-    }
-}
-
-fn write_frame(stream: &mut std::os::unix::net::UnixStream, body: &[u8]) -> anyhow::Result<()> {
-    use std::io::Write as _;
-    let len = u32::try_from(body.len()).context("a helper request over 4 GiB")?;
-    stream
-        .write_all(&len.to_be_bytes())
-        .and_then(|()| stream.write_all(body))
-        .context("send the request to the credential helper socket")
 }
 
 #[cfg(test)]

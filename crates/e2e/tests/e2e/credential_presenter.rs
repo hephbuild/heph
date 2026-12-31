@@ -784,8 +784,9 @@ impl CredentialPresenter for Listening {
 
 /// A helper presenter, which answers on the helper socket. When its config
 /// says `"hand": true`, it hands the target the helper's argv in
-/// `HEPH_E2E_HELPER`, as a kubeconfig's `exec` does. Otherwise it hands over
-/// nothing, as an AWS web identity registers a helper it never names.
+/// `HEPH_E2E_HELPER`, as a kubeconfig's `exec` does. Otherwise the variable
+/// does not name the helper, as an AWS web identity registers a helper it never
+/// names.
 struct Calling;
 
 #[async_trait::async_trait]
@@ -803,16 +804,14 @@ impl CredentialPresenter for Calling {
     }
 
     async fn present(&self, req: &PresentRequest) -> anyhow::Result<Rendered> {
-        let mut out = Rendered::default();
-        if req.config.get("hand").and_then(serde_json::Value::as_bool) == Some(true)
-            && let Some(helper) = &req.helper
-        {
-            out.env.insert(
-                "HEPH_E2E_HELPER".to_string(),
-                format!("{} {}", helper.command.display(), helper.args.join(" ")),
-            );
-        }
-        Ok(out)
+        let hand = req.config.get("hand").and_then(serde_json::Value::as_bool) == Some(true);
+        let value = match &req.helper {
+            Some(helper) if hand => {
+                format!("{} {}", helper.command.display(), helper.args.join(" "))
+            }
+            _ => "none".to_string(),
+        };
+        Ok(Rendered::default().with_env([("HEPH_E2E_HELPER".to_string(), value)].into()))
     }
 
     async fn respond(&self, _req: &hplugin::credential::RespondRequest) -> anyhow::Result<Vec<u8>> {

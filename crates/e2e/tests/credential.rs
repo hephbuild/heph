@@ -2287,7 +2287,7 @@ i=0; while [ ! -e '{go}' ] && [ "$i" -lt 600 ]; do sleep 0.1; i=$((i+1)); done""
         let answer = async {
             let (socket, token) = shim_args(&script?)?;
             tokio::task::spawn_blocking(move || {
-                heph::engine::credential_socket::ask(
+                hdriver_support::credential_client::ask(
                     &socket,
                     &token,
                     "oci.docker",

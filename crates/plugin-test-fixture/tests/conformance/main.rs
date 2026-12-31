@@ -10,6 +10,7 @@
 //! `HEPH_FIXTURE_UPDATE=1 cargo test -p plugin-test-fixture --test conformance`,
 //! then read the diff of `recorded/`.
 
+mod asks;
 mod assets;
 mod backend;
 mod complete;
@@ -38,6 +39,7 @@ mod source;
 mod terminal;
 mod timeout;
 
+use asks::run_asks;
 use assets::{assets, assets_cancel, assets_let_go, assets_none, provider_assets};
 use backend::{backend_files, backend_material, backend_secrets, backends, backends_let_go};
 use driver::{drivers, drivers_full, transitive, transitive_full};
@@ -109,6 +111,7 @@ macro_rules! scenarios { ($to:ident! $($first:tt)*) => { $to! { $($first)*
     run_terminal,
     run_inherit,
     run_panics,
+    run_asks,
     cancel,
     cancel_answered,
     cancel_terminal,

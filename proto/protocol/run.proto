@@ -154,6 +154,22 @@ message CredentialMount {
   // This credential's own netrc file. `env` names one that holds the entries of all of the run's
   // credentials, so a driver that has to know which one covers a host reads this. Absent: it has none.
   string netrc = 5;
+  // By which the driver asks heph for this credential's answer to one request, with `run.ask_credential`.
+  // Opaque, good for this run only, and no secret: it is of use only to whoever has the run. Absent: the
+  // credential answers no request.
+  //
+  // What the bytes mean is between the driver and the presenter. For a GET over HTTP the input is
+  // `{"uri": "<the URL, as sent>"}`. The output is `{"headers": {"<name>": ["<value>"]}}`, or
+  // `{"refused": "<reason>"}` for a URL that the credential does not cover. In an output with both,
+  // `refused` counts. One with neither is no HTTP answer: the credential is for another tool. Either
+  // side ignores a member that it does not know.
+  //
+  // A driver that needs the answer fails the run where this is absent.
+  //
+  // heph leaves it out for a plugin that cannot ask, and does not refuse the run. Its driver then has
+  // what the credential presents in `env`, `path_prefix` and `netrc`. From a credential that only
+  // answers requests it gets no identity at all.
+  string helper = 6 [(heph.feature) = "run.ask_credential"];
 }
 
 // What heph reserved for the run.

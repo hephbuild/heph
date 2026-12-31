@@ -2,4 +2,5 @@ min 1
 provides artifact.local_path
 provides failure.log_id
 provides plugin.assets
+provides run.ask_credential
 provides run.attached

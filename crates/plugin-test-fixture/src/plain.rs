@@ -309,9 +309,10 @@ impl Plain for PkgBuf {
     }
 }
 
-/// A struct: an object of its fields.
+/// A struct: an object of its fields. Those after `without` do not cross the
+/// plugin protocol, so they are left out, and have their default when read back.
 macro_rules! record {
-    ($t:ty { $($f:ident),* $(,)? }) => {
+    ($t:ty { $($f:ident),* $(,)? } $(without $($skip:ident),+)?) => {
         impl $crate::shape::Shaped for $t {
             fn shape() -> $crate::shape::Shape {
                 $crate::shape::Shape::Named(stringify!($t), || {
@@ -324,7 +325,7 @@ macro_rules! record {
         }
         impl $crate::plain::Plain for $t {
             fn to_plain(&self) -> ::serde_json::Value {
-                let Self { $($f),* } = self;
+                let Self { $($f,)* $($($skip: _,)+)? } = self;
                 let mut o = ::serde_json::Map::new();
                 $(o.insert(
                     $crate::plain::plain_name(stringify!($f)).to_owned(),
@@ -340,6 +341,7 @@ macro_rules! record {
                 )?;
                 Ok(Self {
                     $($f: $crate::plain::field(o, $crate::plain::plain_name(stringify!($f)))?,)*
+                    $($($skip: Default::default(),)+)?
                 })
             }
         }

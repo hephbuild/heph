@@ -269,6 +269,9 @@ pub mod heph {
     pub const RUN_ATTACHED: Need = Need(&features::RUN_ATTACHED);
     /// The id of the run that wrote the log of a failed target.
     pub const FAILURE_LOG_ID: Need = Need(&features::FAILURE_LOG_ID);
+    /// A driver asks a credential to answer a request
+    /// ([`CredentialMount::helper`](crate::driver::CredentialMount::helper)).
+    pub const RUN_ASK_CREDENTIAL: Need = Need(&features::RUN_ASK_CREDENTIAL);
 }
 
 /// [`export!`](crate::export) implements this for the plugin of a library.

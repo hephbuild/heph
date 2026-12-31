@@ -416,7 +416,8 @@ async fn without_any_ability_only_what_uses_one_is_refused() {
 #[tokio::test(flavor = "multi_thread")]
 async fn without_all_that_heph_provides_every_target_is_the_same() {
     let off = of(Side::Heph);
-    assert_eq!(off.len(), 4);
+    assert_eq!(off.len(), 5);
+    // Without `run.ask_credential` nothing here is refused, and a driver gets no helper: `credentials.rs`.
     ends(only_these_are_refused(&off, &[])).await;
     ends(what_needs_one_is_refused(
         &off,

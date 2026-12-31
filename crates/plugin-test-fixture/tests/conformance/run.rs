@@ -297,8 +297,10 @@ async fn given(link: &dyn Link, scenario: &'static str, full: bool) -> anyhow::R
     req.request.credentials = Plain::from_plain(&json!([
         {"addr": "//p:cred", "env": {"TOKEN": "t", "EMPTY": ""}, "path_prefix": ["/bin/a"],
          "redact": ["t"], "netrc": s.path("netrc")},
-        {"addr": "//p:cred"},
     ]))?;
+    // Nobody asks it.
+    let only_helper = crate::asks::mount(&s.record, Json::Null)?;
+    req.request.credentials.push(only_helper);
     req.request.deferred = match full {
         true => values()?,
         false => Plain::from_plain(&json!({"url": {"Ready": "u"}, "empty": {"Ready": ""}}))?,
