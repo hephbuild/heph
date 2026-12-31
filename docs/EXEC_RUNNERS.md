@@ -1,12 +1,12 @@
 # Exec runners
 
-An **exec runner** decides *where* a target's command actually runs: on this
-host as before, inside a `devenv shell`, inside a container.
+An **exec runner** decides *where* the command of a target runs: on this host,
+inside a `devenv shell`, or inside a container.
 
-Every subprocess heph spawns goes through one seam (`hexecrunner`). A driver no
-longer reaches into `hproc::proc_exec` directly — `tests/root/execrunner_gate.rs`
-fails the build if one starts to — so a target can be moved into another
-environment without every driver growing its own idea of how.
+Every subprocess that heph spawns goes through one crate, `hexecrunner`. A target
+can therefore move into another environment, and no driver needs code of its own
+for that. A driver never calls `hproc::proc_exec` directly:
+`tests/root/execrunner_gate.rs` fails the build if one does.
 
 ```
 target        runner = "//tools/devenv:runner"   ← an ADDRESS
@@ -16,13 +16,15 @@ runner.json   { "runner": "wrap", "config": {…} }   ← a NAME
 runner        the builtin, or whichever plugin registered that name
 ```
 
-Two identifiers, two jobs. The **address** is what you write; the content of
-the target it names is what reaches the cache key — only a target has a
-hashout. The **name** inside the file selects code.
+The two identifiers do different things:
 
-A worked example of both, wired together, is `example/execrunner`: a service
-whose config is built under a devenv toolchain, packaged into an image, and
-checked inside that image.
+- You write the **address**. The content of the target that it names reaches the
+  cache key, because only a target has a hashout.
+- The **name** inside the file selects code.
+
+`example/execrunner` is a complete example that uses both. It is a service whose
+config is built under a devenv toolchain, packaged into an image, and checked
+inside that image.
 
 ## Using one
 
@@ -50,24 +52,26 @@ plugins:
       runner: "//tools/devenv:runner"
 ```
 
-Precedence is target field → driver option → local. `runner = "local"` is the
-explicit opt-out, for a package that must escape a workspace-wide default.
+The target field comes first, then the driver option, then local.
+`runner = "local"` is the explicit opt-out, for a package that must not use the
+default of the workspace.
 
-A runner is named whole: its config is its whole output, so `//t:r|g` is
-refused (at expansion, naming the target, and again by the runner host).
+You cannot select an output group of a runner target, because the config of a
+runner is its whole output. heph refuses `//t:r|g` at expansion, with an error
+that names the target. The runner host refuses it again.
 
-> **A runner target must not inherit the workspace default.** The natural way to
-> write one is a `bash` target, which would otherwise become its own runner and
-> cycle on the first build. The exec driver excludes the *implicit* default for
-> exactly that target. A runner target whose own **dependencies** are also
-> exec targets still needs `runner = "local"` on them; without it you get a
-> `CycleError`, which is at least diagnosable.
+> **A runner target must not inherit the workspace default.** The usual way to
+> write a runner is a `bash` target. With the default, that target would become
+> its own runner, and the first build would find a cycle. The exec driver
+> excludes the *implicit* default for exactly that target. If the
+> **dependencies** of a runner target are also exec targets, they still need
+> `runner = "local"`. Without it you get a `CycleError`.
 
 ## Writing one
 
 A runner is a target whose single output is a `runner.json`. Any driver can
-produce it — a hand-written `text_file` target is a legitimate runner, which is
-what keeps this from being a plugin-only feature.
+produce it, so you do not need a plugin: a hand-written `text_file` target is a
+valid runner.
 
 ```json
 {
@@ -82,8 +86,8 @@ what keeps this from being a plugin-only feature.
 }
 ```
 
-`version` is checked by exact match. `fingerprint` is required — see below, it
-is the field the correctness of the whole feature rests on.
+heph checks `version` by exact match. `fingerprint` is required. The cache is
+correct only if this field is correct (see "The fingerprint, and why it exists").
 
 ### The builtin runners
 
@@ -93,100 +97,135 @@ is the field the correctness of the whole feature rests on.
 | `wrap` | static rewrite: argv prefix, environment | just the config |
 | `session` | holds an environment open, runs targets inside it | a `launch` argv |
 
-A plugin can also **implement** a runner, registered by name beside these. Two
-ways in, for two situations:
+A plugin can also **implement** a runner, which is registered by name beside
+these. There are two ways, for two situations:
 
-- **Name a builtin.** Emit a `runner.json` saying `"runner": "session"` with the
-  argv that enters your environment, and the descriptor passing, cancellation,
-  signal fidelity and pooling are shared. Right whenever "hold a process open
-  inside the environment" describes the job — the devenv plugin works this way.
-- **Export a `NamedRunner`.** For a lifecycle a held process does not express.
-  The oci plugin does: a container needs a per-exec cwd, and a `session` launch
-  argv is fixed when the runner target is built.
+- **Name a builtin.** Write a `runner.json` that says `"runner": "session"`, with
+  the argv that enters your environment. Your runner then shares the code that
+  passes descriptors, cancels, delivers signals and pools sessions. Use this when
+  the job is to hold a process open inside the environment. The devenv plugin
+  works this way.
+- **Export an `ExecRunner`**, with `.runner(…)` on the definition of the plugin.
+  Use this when a held process does not fit the lifecycle. The oci plugin does
+  this: a container needs a cwd for each exec, but the launch argv of a `session`
+  is fixed when the runner target is built.
 
-A plugin-exported runner is a peer, not a special case — same registry, same
-by-name dispatch, same duplicate-name guard.
+A runner that a plugin exports is equal to a builtin one. It is in the same
+registry, heph finds it by name in the same way, and heph refuses a duplicate
+name in the same way.
 
-**Say whether it pins presented credential files.** `ExecRunner` has
-`pins_presented_files()`: `false` when the target reads `.heph/auth/<addr>/` as
-a directory at the same path, so a refresh-ahead rename reaches it; `true`
-when the runner copies the files in or bind-mounts a single file (R-E3 under
-"Known gaps"). It **defaults to `true`**: a runner that does not answer is
-taken to pin, and a refresh through it is reported
-`snapshot_only{runner_pinned}`, never `refreshed`. `local`, `wrap`, `session`
-and the oci plugin's `oci` answer `false`. A cdylib runner answers through
-`StableRunner::pins_presented_files`, which the SDK's `make_dyn_runner`
-forwards from the `ExecRunner` it wraps; the host reads it once, at
-registration. The answer is a
-property of the code, not of `runner.json`, so it reaches no fingerprint,
-hashout or cache key.
+**Say whether it pins presented credential files.** A runner answers this with
+`ExecRunner::pins_presented_files()`:
+
+- `false`: the target reads `.heph/auth/<addr>/` as a directory at the same path.
+  When heph refreshes a file ahead of its expiry, it renames a new file over the
+  old one, and that rename reaches the target.
+- `true`: the runner copies the files in, or bind-mounts a single file. See the
+  entry about pinned credential files under "Known gaps".
+
+The **default is `true`**: heph takes a runner that does not answer to pin the
+files. It reports a refresh through such a runner as
+`snapshot_only{runner_pinned}`, never as `refreshed`. `local`, `wrap`, `session`
+and the `oci` runner of the oci plugin answer `false`. A runner in a cdylib
+implements the same method. The plugin declares the answer once, when heph loads
+it (`RunnerDecl` in `proto/protocol/runner.proto`). The answer is a property of
+the code, not of `runner.json`, so it reaches no fingerprint, hashout or cache
+key.
 
 A runner implementation may also answer **how a process inside it reaches the
-client** (`ExecRunner::host_route`, a `HostRoute`; without one there is no
-route): given an endpoint heph serves on
-this host for a run's credentials — a listener on this host's loopback
-(`ClientEndpoint::Loopback`), or the helper socket a rendering handed the
-target (`ClientEndpoint::HelperSocket`: the socket's path and heph's binary,
-which the target runs to call back) — it answers `ClientRoute::Direct` (the
-process reaches it as it is) or `ClientRoute::Unreachable { reason }`. The
-engine asks before the command starts, once per endpoint, only for a run
-with such an endpoint and a runner, and refuses the run on the first
-unreachable answer (`docs/CREDENTIALS.md`, "Runners"). The question is asked
-at run time with the runner's `RunnerCtx` (its config included), so an
-answer may depend on the runner's environment; it reaches no fingerprint,
-hashout or cache key, and a refused run caches nothing. heph proxies
-nothing today: a later answer may name a route heph sets up, and an answer
-this heph does not know is taken as unreachable.
+client**. It does so with `ExecRunner::host_route`, which returns a `HostRoute`.
+Without one there is no route. The question names an endpoint that heph serves on
+this host for the credentials of a run:
+
+- `ClientEndpoint::Loopback`: a listener on the loopback of this host.
+- `ClientEndpoint::HelperSocket`: the helper socket that a rendering gave the
+  target. It holds the path of the socket and heph's binary, which the target
+  runs to call back.
+
+The runner answers `ClientRoute::Direct` when the process reaches the endpoint as
+it is. Otherwise it answers `ClientRoute::Unreachable { reason }`.
+
+The engine asks before the command starts, once per endpoint, and only for a run
+that has such an endpoint and a runner. It refuses the run on the first
+unreachable answer (`docs/CREDENTIALS.md`, "Runners"). The engine asks at run
+time and passes the `RunnerCtx` of the runner, which includes its config. An
+answer may therefore depend on the environment of the runner. It reaches no
+fingerprint, hashout or cache key, and a refused run caches nothing.
+
+heph proxies nothing. A later version of heph may add an answer that names a
+route that heph sets up. heph takes an answer that it does not know as
+unreachable.
 
 | runner | answers |
 |---|---|
 | `local`, `wrap`, `session` (and so devenv's runner) | direct |
-| `oci` (the container runner) | the helper socket: unreachable (neither the socket nor heph's binary is in the container). A loopback listener: direct only when `run_args` give the container the host's network (`--network=host`, `--net host`, …) *and* the daemon runs on this host — `docker info`'s `Name` is this host's name and its `SecurityOptions` have no `name=rootless`; otherwise unreachable, saying which. The daemon is asked once per docker binary for the plugin's life, and only for a host-network container; a failed query is unreachable and not remembered. The query stops with the run, and a daemon that has not answered within 10s is unreachable (`daemon did not answer within 10s`), its client killed |
+| `oci` (the container runner), the helper socket | unreachable: neither the socket nor heph's binary is in the container |
+| `oci`, a loopback listener | direct only when both conditions below hold; otherwise unreachable, with the condition that failed |
 | a runner that does not answer (the trait's default) | unreachable |
 
-The default is unreachable because a run refused for want of a route says
-why, where a run let through to an endpoint it cannot reach fails later
-with only the tool's own words ("nothing listening", "no such file"). `wrap`
-and `session` answer direct because their argv is opaque to heph: one that
-enters a container is a known gap, and its tool still fails with its own
-error.
+The `oci` runner answers direct for a loopback listener when:
+
+- `run_args` give the container the host's network (`--network=host`,
+  `--net host`, …), *and*
+- the daemon runs on this host: the `Name` of `docker info` is the name of this
+  host, and its `SecurityOptions` have no `name=rootless`.
+
+The runner asks the daemon once per docker binary for the life of the plugin, and
+only for a container on the host's network. If the query fails, the answer is
+unreachable, and the runner does not remember it. The query stops with the run. A
+daemon that has not answered within 10s is unreachable
+(`daemon did not answer within 10s`), and the runner kills the docker client.
+
+The default is unreachable because a refused run says why it has no route. If
+heph let the run through, it would fail later, with only the error of the tool
+("nothing listening", "no such file").
+
+`wrap` and `session` answer direct because heph cannot tell what their argv does.
+An argv that enters a container is a known gap: the tool in it still fails with
+its own error.
 
 `wrap` config:
 
-- `prefix` — argv prepended to the command. Its head becomes the program.
-- `env` — the base environment; a variable the target also sets keeps the
-  target's value, as under every runner (`PATH` is composed instead — see
-  below). **Hashed**, because it lives in the runner target's output.
-- `runtime_pass_env` — host variables pulled through at spawn, by name, under
-  the same rule. **Unhashed**, and named to say so. A target with
+- `prefix`: the argv that goes before the command. Its first item becomes the
+  program.
+- `env`: the base environment. A variable that the target also sets keeps the
+  value of the target, as under every runner. `PATH` is the exception: heph
+  composes it (see "`PATH`"). **Hashed**, because it is in the output of the
+  runner target.
+- `runtime_pass_env`: the names of host variables that heph reads at spawn, under
+  the same rule. **Unhashed**, as the name says. A target with
   `cache.key_on = "inputs"` refuses to run under a runner that has any
   ([CACHE_KEYS.md](CACHE_KEYS.md#what-inputs-refuses)).
 
-There is deliberately no `pass_env` here and no `cwd`. In the exec driver
-`pass_env` means *snapshotted at parse and hashed*; a runner config resolves at
-run time, so a name list pulled at spawn has `runtime_pass_env` semantics, and
-offering it under the other name would read as hashed to anyone who knows this
-codebase. Put hashed environment in `env`, baked at runner-build time. `cwd` is
-absent because every absolute path the driver computed — tool symlinks, `$OUT`,
-`SRC_*` — is relative to the sandbox.
+The `wrap` config has no `pass_env` and no `cwd`, on purpose:
+
+- In the exec driver, `pass_env` means *read at parse and hashed*. heph resolves a
+  runner config at run time, so a list of names that it reads at spawn behaves
+  like `runtime_pass_env`. Under the name `pass_env`, a reader would think that
+  the values are hashed. Put hashed variables in `env`, which is fixed when the
+  runner target is built.
+- `cwd` is absent because every absolute path that the driver computes (the tool
+  symlinks, `$OUT`, `SRC_*`) is relative to the sandbox.
 
 `session` config:
 
-- `launch` — argv that runs a command *inside* the environment. The agent
-  invocation is appended to it.
-- `cwd` — where to run `launch`. Not where targets run; they get their own
-  sandbox. Absolute, or relative to the workspace root (`.` is the root
-  itself), which keeps this machine's path out of the file, and so out of every
-  consumer's key: the devenv runner writes it so. A relative one that leaves
-  the workspace through `..` is refused. Unset means `/`, never the directory
-  heph was invoked from.
-- `launch_env` — the *launch command's* whole environment, over `env_clear`:
-  what `launch` needs to start (`PATH` to find `devenv`, `HOME` for nix's
-  settings). **Hashed**, because it lives in the runner target's output.
-  Nothing of heph's own environment reaches the launch any other way.
-  **A hand-written runner declares at least `PATH`** unless `launch` names an
-  absolute program; a bare name with no `PATH` is refused before anything
-  runs.
+- `launch`: an argv that runs a command *inside* the environment. heph appends
+  the command that starts the agent to it.
+- `cwd`: where `launch` runs. Targets do not run there, because each has its own
+  sandbox.
+  - The path is absolute, or relative to the workspace root (`.` is the root
+    itself). A relative path keeps the path of this machine out of the file, and
+    so out of the key of every consumer. The devenv runner writes a relative path.
+  - heph refuses a relative path that leaves the workspace through `..`.
+  - Unset means `/`, never the directory where you started heph.
+- `launch_env`: the whole environment of the *launch command*, on top of
+  `env_clear`. It holds what `launch` needs to start: `PATH` to find `devenv`,
+  `HOME` for the settings of nix.
+  - **Hashed**, because it is in the output of the runner target.
+  - Nothing of heph's own environment reaches the launch in any other way.
+  - **A hand-written runner declares at least `PATH`**, unless `launch` names an
+    absolute program. heph refuses a bare name with no `PATH` before anything
+    runs.
 
 ```json
 { "version": 1, "fingerprint": "…", "runner": "session",
@@ -195,37 +234,37 @@ absent because every absolute path the driver computed — tool symlinks, `$OUT`
                               "HOME": "/home/me" } } }
 ```
 
-`launch_env` is not the targets' environment. The agent is a process the launch put
-*inside* the environment, so its own `environ` **is** the environment — a
-declared copy would be a second thing to keep in sync with the first. That is
-sound for the cache because a consumer names the runner *target*, whose hashout
-is one of its hashed inputs: whatever the environment provides is already in
-the consumer's cache key by construction.
+`launch_env` is not the environment of the targets. The launch puts the agent
+*inside* the environment, so the agent's own `environ` **is** the environment. A
+declared copy would have to stay the same as the real one. The cache stays
+correct, because a consumer names the runner *target*, and the hashout of that
+target is one of the consumer's hashed inputs. The key of the consumer therefore
+always covers what the environment provides.
 
-That argument only holds if the launch starts from what the runner declared.
-A launch like `devenv shell --` passes the environment it was started with
-through to the agent, so a launch that inherited heph's environment handed
-every target whatever the user had exported in the shell that ran heph —
-`GOFLAGS`, `CGO_ENABLED` — in no key at all (#580). Hence `env_clear` plus
-`launch_env`, and a fixed `cwd` for the same reason. The devenv runner fills
-`launch_env` with the same `pass_env` snapshot its fingerprinted capture runs
-under, so the session is launched exactly as that capture was.
+This is true only if the launch starts from what the runner declared. A launch
+like `devenv shell --` passes the environment that it starts with to the agent.
+If the launch inherited heph's environment, every target would get what the user
+exported in the shell that ran heph, such as `GOFLAGS` or `CGO_ENABLED`. None of
+that would be in any key (https://github.com/hephbuild/heph/issues/580). This is
+why the launch gets `env_clear`, then `launch_env`, and a fixed `cwd`. The devenv
+runner fills `launch_env` with the `pass_env` snapshot under which it runs its
+fingerprinted capture. The session therefore starts exactly as that capture did.
 
-What stays unhashed is what sits *behind* those strings: the tools in the
-directories `PATH` names, and the files under `HOME`. A changed binary behind
-an unchanged `PATH` moves no key. That is the same exemption every runner whose
-environment names host directories has, `wrap` included.
+heph does not hash what those strings point to: the tools in the directories that
+`PATH` names, and the files under `HOME`. A changed binary behind an unchanged
+`PATH` moves no key. The same is true of every runner whose environment names
+host directories, `wrap` included.
 
-Note that a variable `launch_env` leaves out is absent from the targets too, not
-merely from the launch: a launch that passes its environment through has
-nothing to pass. A target that needs a host directory on `PATH` gets it through
-the runner, or declares it itself.
+A variable that `launch_env` leaves out is absent from the targets too, not only
+from the launch. A launch that passes its environment on does not have it. A
+target that needs a host directory on `PATH` gets it through the runner, or
+declares it itself.
 
 ## The environment a target actually gets
 
 Every spawn starts from `env_clear`: nothing of heph's own environment reaches a
-target unless something below names it. The `exec`/`bash` driver then builds
-the target's environment in this order — **a later row replaces an earlier one**
+target unless something below names it. The `exec`/`bash` driver then builds the
+target's environment in this order. **A later row replaces an earlier one**
 (`crates/plugin-exec`, `run_inner`):
 
 ```text
@@ -255,17 +294,20 @@ the target's environment in this order — **a later row replaces an earlier one
      naming both, not a silent winner
 ```
 
-So a producer's `transitive` env (rows 6–8) outranks the consumer's own `env`
-(row 4), and `runtime_pass_env = ["*"]` outranks every row before it — including
-`PATH`, `OUT` and `SRC_*` — but not heph's tool roots after it.
+Two results of this order:
 
-That map is the **target's half**. A runner then lays it over the environment
-it runs in, and every runner follows the same rule — **the environment is the
-base, the target's half goes on top**:
+- The `transitive` env of a producer (rows 6–8) replaces the consumer's own `env`
+  (row 4).
+- `runtime_pass_env = ["*"]` replaces every row before it, including `PATH`, `OUT`
+  and `SRC_*`. It does not replace heph's tool roots, which come after it.
+
+These variables are the **target's half**. A runner then puts them on top of the
+environment that it runs in. Every runner follows the same rule: **the
+environment is the base, and the target's half goes on top**:
 
 ```text
   ┌──────────────────────────────────────────────┐
-  │ the target's half  (rows 1–10 above)         │  ◀── wins a key both set
+  │ the target's half  (rows 1–11 above)         │  ◀── wins a key both set
   ├──────────────────────────────────────────────┤
   │ the environment's half                       │
   │   local     nothing                          │
@@ -282,36 +324,36 @@ base, the target's half goes on top**:
           PATH is not "who wins" — see below
 ```
 
-A target that declares a variable gets what it declared even when the
-environment has an opinion, and so a runner can never replace a credential or
-scratch variable behind the collision check rows 10 and 11 perform.
+A target that declares a variable gets the value that it declared, even when the
+environment also sets it. A runner can therefore never replace a credential or
+scratch variable after the collision check of rows 10 and 11.
 
 ### `PATH`
 
-`PATH` is the exception everywhere, because it is a *list* and several parties
-legitimately contribute. It is never "who wins" but an order —
-**the first entry that has the binary wins**:
+`PATH` is the exception everywhere, because it is a *list* and several sources
+add to it. No source replaces another one. The sources have an order, and **the
+first entry that has the binary wins**:
 
 ```text
   first ─────────────────────────────────────────────────────────────▶ last
 
   ┌──────────────┬──────────────┬─────────────────┬───────────────┬──────────────┐
-  │ credential   │ the target's │ what the target │ the           │ heph's       │
-  │ helper shims │ tools        │ declared        │ environment's │ builtins     │
-  │              │ `tools = …`  │ `env`/`pass_env`│ PATH          │ (coreutils   │
-  │ docker-      │ sandbox/bin  │ `PATH`, or the  │               │  shim dir)   │
-  │ credential-  │              │ driver `path:`  │               │              │
-  │ heph         │              │                 │               │              │
+  │ the target's │ credential   │ what the target │ the           │ heph's       │
+  │ tools        │ helper shims │ declared        │ environment's │ builtins     │
+  │ `tools = …`  │              │ `env`/`pass_env`│ PATH          │ (coreutils   │
+  │ sandbox/bin  │ docker-      │ `PATH`, or the  │               │  shim dir)   │
+  │              │ credential-  │ driver `path:`  │               │              │
+  │              │ heph         │                 │               │              │
   └──────────────┴──────────────┴─────────────────┴───────────────┴──────────────┘
   └──────────── prefix ─────────┘                                 └── suffix ───┘
    leads wherever the target runs                                  fills gaps only
 ```
 
-Which tiers exist depends on where the target runs:
+Which parts exist depends on where the target runs:
 
 ```text
                  prefix        declared       environment              suffix
-                 (creds,tools)                                         (builtins)
+                 (tools,creds)                                         (builtins)
   ─────────────  ────────────  ─────────────  ───────────────────────  ──────────
   local          ✓             ✓ + `path:`    — (no host directories)   ✓
   wrap           ✓             ✓              config `env` PATH         ✓
@@ -320,90 +362,100 @@ Which tiers exist depends on where the target runs:
   oci            ✓             ✓              the image's PATH          ✗
 ```
 
-Tools lead, so a target that declares a tool gets that one even when the
-environment ships another by the same name. The builtins trail, so they fill a
-gap the environment leaves and never shadow a binary it ships on purpose — a
-devenv that pins `sed` keeps its `sed`.
+The **prefix** is what the *target* declared, so it comes first. A target that
+declares a tool gets that tool, even when the environment has another one of the
+same name. A declared tool also wins over a credential helper of the same name.
 
-Under `session` the environment's `PATH` lives in the agent, which heph never
-sees, so the builtins cannot be placed from the host. They ride to the agent
-under `HEPH_RUNNER_PATH_SUFFIX` — a control value the agent strips, like
-`HEPH_RUNNER_SOCK` — and the agent appends them after its own `PATH`. Under
-`oci` they are absent by design: they are host paths into a host-platform
-binary, and a container's filesystem is not this one.
+The **suffix** is what *heph* supplies, the builtin utilities, so it comes last.
+A builtin is used only when the environment has no binary of that name. It never
+hides one that the environment has: a devenv that pins `sed` keeps its `sed`.
 
-The prefix is composed onto the target's environment **before** the runner is
-asked to prepare, not after. A runner may carry that environment out of band —
-`oci` turns it into `docker exec -e KEY=VALUE` arguments and hands back the
-*docker client's* environment — and a prefix applied afterwards would decorate
-the client while the target inside the container got neither its declared tools
-nor heph's builtins. It would do so silently, because the container falls back
-to the image's own tools: the recipe keeps working, with a different binary than
-its cache key names. A runner that replaces `PATH` outright is then responsible
-for putting its own environment's back *behind* what it was handed — which is
-why the oci runner reads the image's `PATH` from the container config.
+How the builtins reach the target depends on the runner:
 
-The last tier is the opposite of the first. `prefix` is what the *target*
-declared, so it leads and wins over everything; `suffix` is what *heph* supplies
-— the builtin utilities — so it trails, filling a gap the environment leaves
-without ever shadowing a binary that environment deliberately ships. It is
-composed into the environment this process spawns, and therefore deliberately
-does not reach a runner carrying the environment out of band: those are host
-paths, and a container's filesystem is not this one.
+- Under `session`, the `PATH` of the environment is in the agent, and heph never
+  sees it. heph therefore cannot place the builtins from the host. It sends them
+  to the agent in `HEPH_RUNNER_PATH_SUFFIX`, and the agent appends them after its
+  own `PATH`. The agent removes this control variable, like `HEPH_RUNNER_SOCK`.
+- Under `oci` they are absent, on purpose. heph adds the suffix to the
+  environment of the process that it spawns, which here is the docker client.
+  The builtins are host paths to a binary for the platform of the host, and a
+  container has another filesystem.
 
-What is **not** in there is the host's directories. They are not injected under
-a runner — putting them in front of the environment would let a host-installed
-tool silently shadow the one the target asked to run beside, inside a cache key
-that claims the runner's environment — and, since heph ships its own utilities,
-they are not injected for a local spawn either. See `COREUTILS.md`. The driver's
-`path:` option names directories back for a workspace that needs them.
+heph adds the prefix to the target's environment **before** it asks the runner to
+prepare, not after. The reason is that a runner may pass that environment on in
+another way. `oci` turns it into `docker exec -e KEY=VALUE` arguments and returns
+the environment of the *docker client*. A prefix added afterwards would change
+only the client, and the target in the container would not get its declared tools.
+Nothing would report this, because the container falls back to the tools of the
+image. The recipe would run with another binary than its cache key names.
+
+A runner that replaces `PATH` must therefore put the `PATH` of its own environment
+*behind* the one that it was given. This is why the oci runner reads the `PATH` of
+the image from the container config.
+
+The directories of the host are **not** on `PATH`:
+
+- Under a runner, a host directory in front of the environment would let a tool
+  of the host hide the tool of the environment. Nothing would report this, and
+  the cache key would still claim the runner's environment.
+- For a local spawn, heph ships its own utilities, so the host's are not needed.
+  See `COREUTILS.md`.
+
+A workspace that needs host directories names them in the `path:` option of the
+driver.
 
 ## The fingerprint, and why it exists
 
-A consumer's cache key comes from the runner target's **hashout** — the hash of
-the `runner.json` bytes. So:
+The cache key of a consumer comes from the **hashout** of the runner target, which
+is the hash of the `runner.json` bytes. So:
 
-> If those bytes do not move when the environment moves, every consumer keeps
-> serving artifacts built in the old environment. Silently, forever, across the
-> shared remote cache.
+> If those bytes do not change when the environment changes, every consumer keeps
+> serving artifacts that were built in the old environment. No error appears, it
+> never ends, and it spreads through the shared remote cache.
 
-A config that names only a *reference* — `{"root": "/repo", "profile": "ci"}` —
-is byte-identical after a `devenv.lock` change. The lockfile moved; the hashout
-did not. `fingerprint` is what closes that.
+A config that names only a *reference*, such as
+`{"root": "/repo", "profile": "ci"}`, has the same bytes after a change of
+`devenv.lock`. The lockfile changed and the hashout did not. `fingerprint`
+prevents this.
 
-Two rules for anyone writing a runner:
+Two rules for anyone who writes a runner:
 
-1. **Derive it, never author it.** Hash the resolved environment, not the files
-   you asked to read. `devenv.nix` can `import ./nix/rust.nix` or read
-   `devenv.local.nix`, and a source-file hash misses exactly the change that
-   matters. A hand-written runner with a pasted fingerprint is a
-   cache-poisoning foot-gun.
-2. **It must be stable across runs.** If one ambient variable leaks into the
-   capture, the fingerprint moves on every invocation and *every consumer in the
-   workspace full-misses forever*. Nothing errors; the build is just always
-   cold, and nobody traces it back here.
+1. **Derive the fingerprint, never write it by hand.** Hash the resolved
+   environment, not the files that you asked to read. `devenv.nix` can
+   `import ./nix/rust.nix` or read `devenv.local.nix`, and a hash of the source
+   files misses such a change. A hand-written runner with a pasted fingerprint
+   can put wrong artifacts in the cache.
+2. **It must be stable across runs.** If one variable of the host gets into the
+   capture, the fingerprint changes on every invocation. Then *every consumer in
+   the workspace misses the cache on every build, forever*. No error appears. The
+   build is always cold, and nothing points to the fingerprint as the cause.
 
-For the same reason a runner cannot set `cache.key_on = "inputs"`, nor be a
-group with such a target among its members: its consumers would be keyed on
-what it is built from, and the fingerprint would reach no key. heph refuses it,
-pointing at the consumer's `runner`. A runner *built with* such a target is
-fine.
+For the same reason, a runner cannot set `cache.key_on = "inputs"`. A runner also
+cannot be a group that has such a target among its members. The key of its
+consumers would come from what the runner is built from, and the fingerprint would
+reach no key. heph refuses it, with an error that points at the `runner` of the
+consumer. A runner *built with* such a target is allowed.
 
-The runner is a **hash dep**: `hashed: true, runtime: false`. Its hashout folds
-into `hashin`, nothing about it enters the sandbox, and its own transitive
-tools and env do not leak into consumers. Its *address* is deliberately not in
-the def hash, following the convention `hash_deps` already set — so two runner
-targets emitting identical `runner.json` describe the same environment and
-correctly share cache entries.
+The runner is a **hash dep**: `hashed: true, runtime: false`.
 
-That input is the only thing that ties a runner to a key, so the engine checks
-it at every spawn: a run gets a runner only when its target's def has it as a
-hashed input with the origin `Runner`, and only the `runner.json` its key was
-made from. A driver that asks for any other runner is refused, builtin or in a
-plugin, by an error that names the target, the driver, the runner asked for and
-the runners the target declares. The run is found by its own id
-(`RunRequest::run_id`), not the request's. Not caught: a driver that starts a
-command by itself, outside `hexecrunner`.
+- Its hashout goes into `hashin`.
+- Nothing of it enters the sandbox.
+- Its own transitive tools and env do not reach consumers.
+- Its *address* is not in the def hash, on purpose, as for `hash_deps`. Two runner
+  targets that write identical `runner.json` files describe the same environment,
+  so their consumers correctly share cache entries.
+
+Only that input ties a runner to a key, so the engine checks it at every spawn. A
+run gets a runner only when the def of its target has the runner as a hashed input
+with the origin `Runner`. It gets only the `runner.json` that its key was made
+from. The engine refuses a driver that asks for any other runner, whether the
+driver is builtin or in a plugin. The error names the target, the driver, the
+runner that the driver asked for, and the runners that the target declares. The
+engine finds the run by its own id (`RunRequest::run_id`), not by the id of the
+request.
+
+The engine does not catch a driver that starts a command by itself, outside
+`hexecrunner`.
 
 ## devenv
 
@@ -416,63 +468,71 @@ target(
 )
 ```
 
-`wrap` captures the environment once, at runner-build time, and emits it as a
-literal env map. Targets then spawn locally with that environment: no devenv
-process per target, no shell evaluation on the hot path. **Start here.**
+`wrap` captures the environment once, when the runner target is built, and writes
+it as a literal env map. Targets then spawn locally with that environment. There is
+no devenv process per target, and no target waits for a shell evaluation. **Start
+here.**
 
-`session` holds one `devenv shell` open for the build and runs targets inside
-it. Targets get that shell's environment because they are started from inside it
-(see above), plus everything the environment *is* beyond its variables: shell
-activation with side effects, services devenv starts, state under `.devenv/`. It
-earns its cost when what matters is process ancestry rather than `environ` alone.
+`session` holds one `devenv shell` open for the build and runs targets inside it.
+Targets get the environment of that shell because they start inside it (see
+above). They also get what the environment has beyond its variables: shell
+activation with side effects, services that devenv starts, and state under
+`.devenv/`. Use it when targets need to be child processes of the shell, not only
+to have its `environ`.
 
-Both modes resolve the environment to fingerprint it, so `session` pays one
-evaluation it would not strictly need in exchange for a fingerprint that
-describes the environment rather than the paperwork.
+Both modes resolve the environment to fingerprint it. `session` does not need that
+evaluation to run targets. It pays for it to get a fingerprint that describes the
+environment and not only its source files.
 
-Cached locally, never remotely: the captured environment names this machine's
-nix store paths.
+heph caches a devenv runner locally, never remotely, because the captured
+environment names the nix store paths of this machine.
 
-Those paths are kept alive. Each run builds one store path whose closure covers
-every store path its `runner.json` names, roots it at
-`<home>/plugin-state/devenv/gcroots/<addr hash>` (`devenv` is the name that the
-plugin has in the workspace), and declares it in `host_paths`, so if a garbage
-collection takes it anyway the engine turns the cached runner into
-a cache miss and re-runs it rather than serving an environment that points at
-deleted paths. Rooting needs `nix` on the runner's `pass_env` PATH whenever its
-output names a store path; without one the run fails and writes no
-`runner.json`. Runners cached before this declared nothing, so the driver's
-format version moved from 3 to 4 with it: each devenv runner re-runs once after
-the upgrade. Its `runner.json` bytes are unchanged, so consumers keep their
-keys.
+heph keeps those paths alive. Each run does three things:
 
-The gcroot's lifecycle:
+1. It builds one store path whose closure covers every store path that its
+   `runner.json` names.
+2. It makes that path a gcroot at `<home>/plugin-state/devenv/gcroots/<addr hash>`.
+   `devenv` is the name that the plugin has in the workspace.
+3. It declares that path in `host_paths`. If a garbage collection takes the path
+   anyway, the engine turns the cached runner into a cache miss and runs it again.
+   Otherwise heph would serve an environment that points at deleted paths.
 
-- **One per runner address.** `<addr hash>` is the runner target's address, so
-  a workspace has as many gcroots as it has devenv runners that named a store
-  path, whatever their history.
-- **Replaced on each run**, in place: `nix build --out-link` repoints the link
-  at the new root, so the previous root holds until the new one is written,
-  and a run whose `nix build` fails leaves it as it was.
-- **Not removed by heph.** `heph tool clean` drops cache entries and heph's own
-  gc sweeps the cache, `stage/` and `sandbox/`; neither touches
-  `<home>/plugin-state/`. A runner that is deleted or renamed leaves its
-  gcroot behind.
-- **It pins the environment's whole closure** against `nix-collect-garbage`
-  for as long as it exists: everything the captured environment names, which
-  for a typical devenv shell is the toolchain and its dependencies.
+Making the gcroot needs `nix` on the `pass_env` PATH of the runner whenever its
+output names a store path. Without `nix`, the run fails and writes no
+`runner.json`.
 
-To release them, delete the directory: `rm -rf <home>/plugin-state/devenv/gcroots`
-(`<home>` is `.heph/` under the workspace root by default). The next
-`nix-collect-garbage` may then collect what they kept, and a cached runner
-whose root was collected turns into a miss and re-runs, re-creating its
-gcroot.
+A runner that an older heph cached with a format version of the driver below 4
+declares no `host_paths`. After an upgrade from such a heph, each devenv runner
+runs again once. The bytes of its `runner.json` stay the same, so consumers keep
+their keys.
 
-An older heph kept the gcroots in `<home>/devenv-runner/gcroots`, as this one
-does for a devenv plugin that it loads over the older plugin interface. heph
-neither moves nor deletes them: they go on pinning the environments they were
-made for, and a runner cached back then relies on its old one until it runs
-again. `rm -rf <home>/devenv-runner/gcroots` releases them, at the same cost.
+The lifecycle of the gcroot:
+
+- **One per runner address.** `<addr hash>` is the hash of the address of the
+  runner target. A workspace has as many gcroots as it has devenv runners that
+  named a store path, whatever their history.
+- **Replaced on each run**, in place: `nix build --out-link` points the link at
+  the new root. The previous root holds until the new one is written. A run whose
+  `nix build` fails leaves it as it was.
+- **Not removed by heph.** `heph tool clean` drops cache entries, and heph's own
+  gc sweeps the cache, `stage/` and `sandbox/`. Neither touches
+  `<home>/plugin-state/`. A runner that is deleted or renamed leaves its gcroot
+  behind.
+- **It pins the whole closure of the environment** against `nix-collect-garbage`
+  for as long as it exists. That is everything the captured environment names. For
+  a typical devenv shell, it is the toolchain and its dependencies.
+
+To release the gcroots, delete the directory:
+`rm -rf <home>/plugin-state/devenv/gcroots` (`<home>` is `.heph/` under the
+workspace root by default). The next `nix-collect-garbage` may then collect what
+they kept. A cached runner whose root was collected becomes a miss, runs again,
+and makes its gcroot again.
+
+An older heph kept the gcroots in `<home>/devenv-runner/gcroots`. heph neither
+moves nor deletes these gcroots, so they still pin the environments that they were
+made for. A runner that an older heph cached relies on its old
+gcroot until it runs again. `rm -rf <home>/devenv-runner/gcroots` releases them, at
+the same cost.
 
 ## Containers
 
@@ -485,66 +545,76 @@ target(
 ```
 
 `image` is usually the `oci.load` target that puts the image in the daemon.
-The runner depends on it and inspects the ref it wrote, so the ref is stated
-once, on the load, whether its `tag` is derived or fixed.
+The runner depends on it and inspects the ref that it wrote. You therefore state
+the ref once, on the load, whether its `tag` is derived or fixed.
 
 `image` may instead be a literal reference (`image = "myimage:dev"`), for an
-image put in the daemon from outside the build. The runner then depends on
-nothing. `oci.runner` takes no `deps`: an image the build loads is named by its
-`oci.load` target.
+image that something outside the build put in the daemon. The runner then depends
+on nothing. `oci.runner` takes no `deps`: to use an image that the build loads,
+name its `oci.load` target.
 
-The target named as `image` must write exactly one file holding one ref.
-`oci.load`'s `<name>.ref` is that file. Anything else (no output, two files,
-two lines, a ref starting with `-`) fails the runner, naming the target,
-before docker is asked about it.
+The target named as `image` must write exactly one file that holds one ref.
+`oci.load`'s `<name>.ref` is that file. Anything else (no output, two files, two
+lines, a ref that starts with `-`) fails the runner. The error names the target,
+and the runner does not ask docker about it.
 
-The fingerprint is the image's content digest, resolved from the daemon. A
-tag is a moving pointer: retagging `:latest` moves the digest, which re-keys
-every consumer. The runner is therefore **never cached**, whichever way
-`image` is given. A load with a fixed `tag` writes the same ref whichever
-image it loaded, so nothing in the runner's own key moves on a reload, and a
-cached runner would keep describing the old image. The cost is one
-`docker image inspect` per build, and a build that uses the runner fails when
-the daemon is down. Consumers key on `runner.json`'s bytes, which move only
-when the digest does, so they stay cache hits until the image changes.
+The fingerprint is the content digest of the image, resolved from the daemon. A
+tag can move: when `:latest` gets another image, the digest changes, and so does
+the key of every consumer. The runner is therefore **never cached**, whichever way
+you give `image`:
 
-With a fixed `tag`, two builds sharing one daemon can race: another build's
-load can retag the image between this build's load and its runner's inspect.
-A derived tag (no `tag`, or a repository only) is immune.
+- A load with a fixed `tag` writes the same ref whichever image it loaded. Nothing
+  in the runner's own key moves on a reload, so a cached runner would still
+  describe the old image.
+- The cost is one `docker image inspect` per build. A build that uses the runner
+  fails when the daemon is down.
+- The key of a consumer holds the bytes of `runner.json`, which change only when
+  the digest does. Consumers therefore stay cache hits until the image changes.
 
-The container is launched **by digest**, so the container that runs the build
-is the one the fingerprint describes even if the tag moves mid-build.
+With a fixed `tag`, two builds that share one daemon can race. The load of another
+build can retag the image between the load of this build and the inspect of its
+runner. A derived tag (no `tag`, or a repository only) does not have this problem.
 
-One container is held open and each target enters it with `docker exec`. The
-plugin implements the `oci` runner itself rather than naming `session`, for two
-reasons that only a real runner can address: `docker exec -w` carries the
-target's own cwd, which a launch argv fixed at runner-build time cannot; and
-nothing of heph needs to exist inside the image. The `session` form ran
-`heph __runner-agent` in the container, so heph's binary had to be mounted in
-and runnable there — which on a macOS host it is not.
+heph launches the container **by digest**. The container that runs the build is
+therefore the one that the fingerprint describes, even if the tag moves during the
+build.
 
-A `--shell` enters with `docker exec -it`: the tool gets a terminal the daemon
-allocates, typed input reaches it, Ctrl-C reaches it as a byte on that
-terminal, and a resize of heph's PTY is forwarded to it by the docker client.
+The runner holds one container open, and each target enters it with `docker exec`.
+The plugin implements the `oci` runner itself and does not name `session`, for two
+reasons:
+
+- `docker exec -w` passes the target's own cwd. A launch argv cannot, because it is
+  fixed when the runner target is built.
+- Nothing of heph needs to exist inside the image. `session` would run
+  `heph __runner-agent` in the container, so heph's binary would have to be mounted
+  and able to run there. The binary of a macOS host cannot.
+
+A `--shell` enters with `docker exec -it`:
+
+- The tool gets a terminal that the daemon allocates.
+- Typed input reaches the tool, and Ctrl-C reaches it as a byte on that terminal.
+- The docker client forwards a resize of heph's PTY to it.
+
 `heph run --raw` of an entrypoint gets the same only when its stdin, stdout and
-stderr are all terminals. If any of them is redirected, the tool gets plain
-pipes and no stdin, as from `docker exec` without `-it`. A captured run enters
-with neither flag, so a tool that changes its output on a terminal sees none.
+stderr are all terminals. If any of them is redirected, the tool gets plain pipes
+and no stdin, as from `docker exec` without `-it`. A captured run enters with
+neither flag, so a tool that changes its output on a terminal sees none.
 
-The workspace root and heph's home are bind-mounted **at the same paths**
-inside. This is correctness, not preference: every absolute path the driver
-computed is a host path, and a remapped mount would leave targets resolving
-paths that do not exist, silently. heph tells the runner both when a target
-runs (`RunnerCtx.visible_dirs`). `runner.json` does not name them: its bytes
-are in every consumer's key, and would differ between two checkouts. One that
-an older heph wrote lists them as `mounts`, and is still read.
+The runner bind-mounts the workspace root and heph's home **at the same paths** in
+the container. Targets need this: every absolute path that the driver computes is a
+host path. With other mount paths, targets would use paths that do not exist, and
+nothing would report it. heph tells the runner both directories when a target runs
+(`RunnerCtx.visible_dirs`). `runner.json` does not name them, because its bytes are
+in the key of every consumer and would differ between two checkouts. A
+`runner.json` that an older heph wrote lists them as `mounts`, and heph still reads
+it.
 
 ## Go
 
-Go targets are generated, not authored, so the knob is the plugin's own option
-in the config yaml rather than a field on a target. It sets the environment
-every Go **tool** runs in — `go list`, `go tool compile`/`asm`/`pack`, `gofmt`
-and `heph-govet`:
+heph generates Go targets, so you set the runner in an option of the plugin in the
+config yaml, not in a field of a target. The option sets the environment that every
+Go **tool** runs in: `go list`, `go tool compile`/`asm`/`pack`, `gofmt` and
+`heph-govet`:
 
 ```yaml
 plugins:
@@ -554,67 +624,68 @@ plugins:
       runner: "//tools/devenv:runner"
 ```
 
-The plugin's other options sit beside them: `gotool` (the toolchain),
-`govet`, `cctool`, `checksums`, `skip`, and `dlv`, the target producing the
-delve `test_debug` runs (see [ATTACH.md](ATTACH.md), "delve is a target you
-provide"). With `runner` set the debug families do not exist, since an
-entrypoint refuses a runner, so `dlv` is unused there.
+The plugin has these other options beside `runner`: `gotool` (the toolchain),
+`govet`, `cctool`, `checksums`, `skip` and `dlv`. `dlv` is the target that produces
+the delve that `test_debug` runs (see [ATTACH.md](ATTACH.md), "delve is a target
+you provide"). With `runner` set, the debug families do not exist, because an
+entrypoint refuses a runner. `dlv` is then unused.
 
-Unset, or `"local"`, `runner` spawns on the host as before. The runner is a hashed
-dependency of every Go target it applies to, so changing the environment re-keys
-the whole Go build; its address is not in any def hash, so turning the option on
-in a workspace that had none invalidates nothing by itself.
+If `runner` is unset or `"local"`, the tools spawn on the host. The runner is a
+hashed dependency of every Go target that it applies to, so a change of the
+environment changes every key of the Go build. Its address is not in any def hash.
+Turning the option on in a workspace that had none therefore invalidates nothing by
+itself.
 
-It reaches every Go target, not only the ones with a `go_*` driver. The one
-**bash** target left, the std install (`std:install`), invokes `go` just as much;
-the thirdparty download and the links are managed drivers, which take the runner
-too. A build where only half moved into the environment is not half-right: under
-`gotool: "host"` the two halves are different toolchains, and the compiler
-rejects the objects outright with `could not import fmt (object is [… go1.26.2 …]
+The option reaches every Go target, not only the ones with a `go_*` driver. The std
+install (`std:install`) is a **bash** target, and it also invokes `go`. The
+thirdparty download and the links are managed drivers, which take the runner too.
+All of them must move together. Under `gotool: "host"`, a build with only half of
+its targets in the environment uses two toolchains. The compiler then rejects the
+objects with `could not import fmt (object is [… go1.26.2 …]
 expected [… go1.26.5 …])`.
 
-`gotool` composes with it. `gotool: "host"` means "the `go` this build's
-environment provides", and the host toolchain is a target,
-`//@heph/go/toolchain/host:go`, whose launcher names the GOROOT and `GOVERSION`
-of the `go` found on the *runner's* `PATH`. It probes `go env GOROOT GOVERSION`
-through the runner, so under a runner it is the runner's `go`; the launcher's
-bytes key every Go target. Without a runner it is heph's own `PATH` and the
-toolchain target is never cached, so it runs once per request. **Under a runner
-it is cached, keyed by the runner's fingerprint**, and runs only when a Go target
-needs it. A Go changed inside a runner must therefore move the runner's
-fingerprint: a Go inside the environment the fingerprint covers (devenv's nix
-closure, an oci image) does, while one found through a host directory on the
-runner's `PATH` does not. A launcher cached from another Go fails the probe on
-a `GOVERSION` mismatch, naming the fix. `gotool: "<version>"` and
-`gotool: "//pkg:go"` resolve to a staged toolchain inside the sandbox; a launcher
-asks its GOROOT of a probe target running through the same runner. See
+`gotool` works together with the runner. `gotool: "host"` means "the `go` that the
+environment of this build provides". The host toolchain is a target,
+`//@heph/go/toolchain/host:go`. Its launcher names the GOROOT and the `GOVERSION`
+of a `go`, and the bytes of the launcher are in the key of every Go target. The
+target finds that `go` with `go env GOROOT GOVERSION`:
+
+- **Without a runner**, it uses heph's own `PATH`. The toolchain target is never
+  cached, so it runs once per request.
+- **Under a runner**, it runs through the runner, so it finds the `go` on the
+  *runner's* `PATH`. The target **is cached, and its key holds the runner's
+  fingerprint**. It runs only when a Go target needs it.
+
+A change of the Go inside a runner must therefore change the runner's fingerprint.
+That is so for a Go inside the environment that the fingerprint covers (the nix
+closure of devenv, an oci image). It is not so for a Go that is found through a
+host directory on the runner's `PATH`. A launcher that was cached from another Go
+fails the probe on a `GOVERSION` mismatch, and the error names the fix.
+
+`gotool: "<version>"` and `gotool: "//pkg:go"` resolve to a staged toolchain inside
+the sandbox. For a launcher, heph gets the GOROOT from a probe target that runs
+through the same runner. See
 [Your own toolchain target](GO_MODULES.md#your-own-toolchain-target).
 
-One consequence is worth knowing, because it is invisible otherwise: a host
-toolchain normally passes `PATH` through to the sandbox so a non-hermetic `go`
-is findable there. Under a runner that is dropped. A target's own environment
-wins over the runner's, so passing the host's `PATH` would select the host's
-`go` *inside* the named environment. Everything else in that pass-through stays
-— it is module-cache and proxy config, which the download target deliberately
-shares with the host.
+A runner also changes which variables reach the sandbox. A host toolchain normally
+passes `PATH` through to the sandbox, so that a non-hermetic `go` can be found
+there. Under a runner, heph does not pass it. A target's own environment replaces
+the runner's, so the host's `PATH` would select the host's `go` *inside* the named
+environment. The cache key would then claim the `go` of the environment. The other
+variables still pass through. They configure the module cache and the proxy, which
+the download target shares with the host on purpose.
 
-> Before this composed, `gotool: "host"` under a runner resolved `go` from
-> heph's `PATH` and then executed that host binary *inside* the runner's
-> environment — the host's toolchain under a cache key claiming the
-> environment's.
+A hand-written target that uses one of these drivers can name its own `runner`,
+which replaces the option. `runner = "local"` opts the target out. *Generated*
+targets have no override per package: the option is for the whole workspace. A
+runner target whose `runner.json` comes from a Go build therefore cannot exist under
+this option, because the Go build would depend on the runner that it produces. heph
+reports this as a `CycleError` that names both.
 
-A hand-written target using one of these drivers can name its own `runner`,
-which wins over the option — including `runner = "local"` to escape it. There is
-no per-package override for *generated* targets: the option is workspace-wide.
-Note the consequence — a runner target whose `runner.json` is produced by a Go
-build cannot exist under this option, because the Go build would depend on the
-runner it produces. That surfaces as a `CycleError` naming both, not as a wrong
-answer.
-
-**Tests are deliberately not covered by it.** A test is an exec/bash target, and
-building the toolchain somewhere and running the tests there are separate
-decisions — a build wants the compiler's environment, a test often wants the
-runtime's. Test targets go through the `go` provider state:
+**The option does not cover tests, on purpose.** A test is an exec/bash target.
+Where to build and where to run the tests are separate decisions: a build needs the
+environment of the compiler, and a test often needs the environment of the runtime.
+Set the runner of test targets in the `go` provider state:
 
 ```python
 provider_state(
@@ -623,11 +694,11 @@ provider_state(
 )
 ```
 
-That reaches the generated target as the exec driver's own `runner` field —
-which is the argument for `runner` living on that driver rather than being
-reinvented per plugin. With the state unset, a test falls back to the
-exec/bash driver's own `runner:` option, so a workspace that wants *everything*
-in one environment sets it there and needs nothing per package.
+The generated target gets this value in the exec driver's own `runner` field.
+`runner` is a field of that driver so that each plugin does not need its own. With
+the state unset, a test uses the `runner:` option of the exec/bash driver. A
+workspace that needs *everything* in one environment sets the option there and needs
+nothing per package.
 
 ## Agent mode, in one picture
 
@@ -637,149 +708,152 @@ heph ──fork──▶ __runner-exec ──socket──▶ __runner-agent ─�
                      └────── its own fds 0,1,2 ───┘
 ```
 
-Only something already inside an environment can create a process there, so
-heph starts one helper in it (`heph __runner-agent`). But heph then has a
-target it did not fork — it cannot `waitpid` it, put it in a process group, or
-hand it a pipe or a PTY, and all of heph's output streaming and cancellation
-assumes the target is its own child. So heph forks a small client
-(`heph __runner-exec`) exactly where it would have forked the target, and the
-client hands its already-wired descriptors to the agent.
+Only a process inside an environment can create another one there. heph therefore
+starts one helper in the environment, the agent (`heph __runner-agent`). heph does
+not fork the target then, so it cannot `waitpid` it, put it in a process group, or
+give it a pipe or a PTY. But the code in heph that streams output and cancels
+expects the target to be a child of heph.
 
-**Passed, not proxied**: the output bytes never travel through the socket, so
-the bounded drain and PTY line discipline are not re-derived on a new
-transport, and `--shell` works because the target gets the real PTY slave. From
-heph's side an agent-mode target looks like every other target. That illusion
-costs one small process per target.
+heph therefore forks a small client (`heph __runner-exec`) exactly where it would
+fork the target. The client passes its own descriptors, which heph already
+connected, to the agent.
 
-Both subcommands are hidden and internal. Run by hand they fail with a
-sentence.
+**The client passes the descriptors and does not proxy the output.** The output
+bytes never go through the socket, so the bounded drain and the PTY line discipline
+work as for any other target. `--shell` works because the target gets the real PTY
+slave. For heph, a target in agent mode looks like every other target. This costs
+one small process per target.
 
-The agent holds heph's stdin as a **keepalive pipe** and exits when it reads
-EOF. That is the only teardown that cannot be skipped: the OS closes descriptors
-at process exit whether or not any destructor runs, so it covers a panic, a
-`process::exit`, and a `SIGKILL`. Its stdout and stderr are piped rather than
-inherited, for the same reason in reverse — an agent that co-owned heph's own
-descriptors would outlive it and hang anything reading heph's output to EOF.
+Both subcommands are hidden and internal. If you run one by hand, it fails with a
+sentence that says so.
 
-A runner a plugin exports is shut down on a thread of its own when the engine
-ends, beside every other plugin's. heph waits 10 seconds for all of them
-together, then warns with the names of those that have not returned and goes on
-without them.
+The stdin of the agent is a **keepalive pipe** from heph, and the agent exits when
+it reads EOF. Nothing can skip this teardown: the OS closes descriptors when a
+process exits, whether or not any destructor runs. It therefore covers a panic, a
+`process::exit` and a `SIGKILL`. The stdout and stderr of the agent are pipes too,
+not heph's own descriptors. An agent that inherited those could outlive heph, and
+anything that reads heph's output to EOF would hang.
 
-Whichever way the agent goes — that EOF, or the `SIGTERM` heph's tidy shutdown
-sends its group — it first `SIGKILL`s the process group of every target still in
-flight. Each target runs in a session of its own, so nothing aimed at the
-agent's group reaches it: before this, a target that ignored its cancel (a hung
-`vitest` and its workers) and timed out just before heph exited was left
-running, reparented to init, after the build.
+When the engine ends, it shuts down each runner that a plugin exports on a thread of
+its own, at the same time as those of the other plugins. heph waits 10 seconds for
+all of them together. It then warns with the names of those that have not returned,
+and continues without them.
+
+The agent ends on that EOF, or on the `SIGTERM` that heph sends to its group in a
+normal shutdown. In both cases it first sends `SIGKILL` to the process group of
+every target that still runs. Each target runs in a session of its own, so a signal
+to the agent's group does not reach it. Without this step, a target could ignore its
+cancel (a hung `vitest` and its workers) and time out just before heph exits. It
+would then still run after the build, as a child of init.
 
 ## Plugins
 
 A driver in a **cdylib** plugin runs its target under a runner the same way a
-builtin does, but the wiring is not the same and the difference is worth
-knowing.
+builtin does, but the request takes another path.
 
-A cdylib statically links its own copy of every crate it uses, `hexecrunner`
-included, and statics are not shared across a dylib boundary. So the registry
-the engine fills with `install_exec_runner_host` is the *binary's*; the
-plugin's is empty. So the SDK installs a forwarder there when the plugin is
-loaded, which asks heph with the op `run.prepare_exec` of the run it works for.
-This is the same shape as the log sink (a cdylib's `tracing` has no subscriber)
-and the supervisor (its `proc` tracker is uninstalled) — the third instance of
-one problem.
+A cdylib statically links its own copy of every crate that it uses, `hexecrunner`
+included, and a dylib does not share statics with the binary. The engine fills the
+registry of the *binary* with `install_exec_runner_host`, and the registry of the
+plugin stays empty. When heph loads the plugin, the SDK therefore installs a
+forwarder there. The forwarder asks heph with the op `run.prepare_exec` of the run
+that it works for. The log sink and the supervisor solve the same problem: in a
+cdylib, `tracing` has no subscriber and the tracker of `proc` is not installed.
 
 ```
 plugin driver ──prepare──▶ SDK forwarder ──run.prepare_exec──▶ host registry ──▶ wrap/session
 ```
 
-The **whole** `prepare` crosses, not just the resolution: resolving builds the
-runner target, and a `session` runner holds an environment open. Keeping the
-pool on the host is what stops two plugins in one build from opening two
-`devenv shell`s for one environment. A plugin sends a spec and gets a spec back.
+The **whole** `prepare` goes to heph, not only the resolution. Resolving builds the
+runner target, and a `session` runner holds an environment open. The host keeps the
+pool of sessions, so two plugins in one build do not open two `devenv shell`s for
+one environment. A plugin sends a spec and gets a spec back.
 
-The program, the arguments and the environment's values cross as `bytes`
-(`Command` in `proto/protocol/runner.proto`), because they need not be UTF-8 and
-`SpecRewrite` holds `OsString` for that reason.
+The program, the arguments and the values of the environment cross as `bytes`
+(`Command` in `proto/protocol/runner.proto`), because they need not be UTF-8.
+`SpecRewrite` holds `OsString` for the same reason.
 
-If heph cannot prepare the command, the run fails rather than running locally —
-the same refusal to silently spawn in the wrong environment that applies
-everywhere else here.
+If heph cannot prepare the command, the run fails. heph never runs it locally
+instead, because it would then run in the wrong environment and nothing would
+report it.
 
-A plugin can also *be* a runner (`ExecRunner`). Its author has three things to
-know:
+A plugin can also *be* a runner (`ExecRunner`). Its author must know three things:
 
 - `RunnerCtx.visible_dirs` names the directories that the target must see, and
-  write to, under the same paths; its sandbox is in one of them. A runner whose
-  environment has files of its own, a container for one, mounts them all and
-  keeps one environment per set. They are paths of this machine: keep them out
-  of the `fingerprint`. The list is empty where heph does not say.
+  write to, under the same paths. The sandbox of the target is in one of them. A
+  runner whose environment has files of its own, such as a container, mounts them
+  all and keeps one environment per set. They are paths of this machine, so keep
+  them out of the `fingerprint`. The list is empty where heph does not say.
 - Start an environment that several targets share in a task of its own
-  (`tokio::spawn`), and only wait for it in `prepare`. heph can cancel or drop
-  the `prepare` that came first, which ends that call at its next await, and
-  the other targets still want the environment.
-- Start its process through `hproc`, and end it in `shutdown`, which has 10
-  seconds. heph kills what is left after that, but it knows only of processes
-  that `hproc` started. Any other one outlives the build.
+  (`tokio::spawn`), and only wait for it in `prepare`. heph can cancel or drop the
+  first `prepare`, which ends that call at its next await. The other targets still
+  need the environment.
+- Start the process of the environment through `hproc`, and end it in `shutdown`,
+  which has 10 seconds. heph then kills what is left, but it knows only the
+  processes that `hproc` started. Any other process outlives the build.
 
 ## Diagnosability
 
-- An unknown runner name is caught at **resolution**, before any consumer
-  executes, and lists the registered names.
-- A missing or empty `fingerprint` is refused with the reason.
-- An unknown `version` is refused by number.
-- A runner target producing no `runner.json` (or more than one) names the
-  target and says what it produced instead.
-- A spawn failure under a runner names the runner and the program that was
-  *actually* executed — under a wrapper those differ.
+- heph catches an unknown runner name at **resolution**, before any consumer
+  executes. The error lists the registered names.
+- heph refuses a missing or empty `fingerprint`, with the reason.
+- heph refuses an unknown `version`, with its number.
+- If a runner target produces no `runner.json`, or more than one, the error names
+  the target and says what it produced instead.
+- If a spawn fails under a runner, the error names the runner and the program that
+  was *actually* executed. Under a wrapper, that is not the program of the target.
 
 ## Known gaps
 
-- **stdout and stderr interleave in chunks.** A target's stdout and stderr
-  are two pipes, drained by two threads into one `log.txt` (and one live
-  stream). Each stream keeps its own order; their relative order is not kept.
-  Two writes made close together on different streams can land in either
-  order, so a compiler's `error:` line on stderr may follow the summary it
-  printed on stdout, and a bash target's `set -x` trace (stderr) can drift
-  from its commands' stdout. The streams are kept apart on purpose: a driver
-  that needs them apart gets them apart. A target that needs one exact order
-  writes both to one stream (`2>&1`).
-- **FUSE.** Runners are untested under `fuse.enabled`; bind-mounting a FUSE
-  mount into a container, in particular, is not something to assume works.
-  Presented credential files are not under the overlay: they live at the
-  plain `.heph/auth` path beside the workspace directory, so a refresh-ahead
-  rename is seen there and nothing enters the upper layer.
-- **R-E3. A runner that copies the auth directory, or bind-mounts one file,
-  pins the old credential file.** heph rewrites a presented credential file
-  ahead of its expiry by renaming a new file over it (`docs/CREDENTIALS.md`,
-  "Refresh ahead"). A runner that reaches `.heph/auth/<addr>/` as a
-  directory at the same path sees the rename. One that copies the directory
-  in, or bind-mounts a single file, keeps the inode the run started with: the
-  target keeps a snapshot until the token expires. A runner says which it
-  does with `ExecRunner::pins_presented_files` (see "Writing one"): through
-  one that answers `true`, a rewrite is reported
-  `snapshot_only{runner_pinned}` rather than `refreshed` (a
-  `credential_refresh` event, and a warning once per credential), and
-  `stopped` does not count it. A rename that fails with `EBUSY` marks the
-  file `snapshot_only{file_pinned}` (an event and a warning) and stops
-  rewriting it. The `oci` runner bind-mounts heph's home, which holds the
-  sandbox, as a directory at the same path, and answers `false`.
-- **`docker exec` line discipline.** Under `--shell`, and a `--raw` run on a
+- **stdout and stderr interleave in chunks.** The stdout and stderr of a target are
+  two pipes. Two threads drain them into one `log.txt` and one live stream.
+  - Each stream keeps its own order, but heph does not keep the order between them.
+    Two writes made close together on different streams can land in either order.
+  - The `error:` line of a compiler on stderr may therefore follow the summary that
+    it printed on stdout. The `set -x` trace of a bash target (stderr) can move away
+    from the stdout of its commands.
+  - heph keeps the streams apart on purpose, for a driver that needs them apart.
+  - A target that needs one exact order writes both to one stream (`2>&1`).
+- **FUSE.** Runners are untested under `fuse.enabled`. In particular, do not assume
+  that you can bind-mount a FUSE mount into a container. Presented credential files
+  are not under the overlay. They are at the plain `.heph/auth` path beside the
+  workspace directory, so a target sees a refresh-ahead rename there, and nothing
+  enters the upper layer.
+- **A runner that copies the auth directory, or bind-mounts one file, pins the old
+  credential file.** heph rewrites a presented credential file ahead of its expiry:
+  it renames a new file over the old one (`docs/CREDENTIALS.md`, "Refresh ahead").
+  - A runner that reaches `.heph/auth/<addr>/` as a directory at the same path sees
+    the rename. The `oci` runner does this: it bind-mounts heph's home, which holds
+    the sandbox, as a directory at the same path.
+  - A runner that copies the directory in, or bind-mounts a single file, keeps the
+    inode that the run started with. The target keeps a snapshot until the token
+    expires.
+  - A runner says which it does with `ExecRunner::pins_presented_files` (see
+    "Writing one"). The `oci` runner answers `false`.
+  - Through a runner that answers `true`, heph reports a rewrite as
+    `snapshot_only{runner_pinned}`, not as `refreshed`. It sends a
+    `credential_refresh` event, and warns once per credential. `stopped` does not
+    count the rewrite.
+  - If the rename fails with `EBUSY`, heph marks the file
+    `snapshot_only{file_pinned}`, with an event and a warning, and stops rewriting
+    it.
+- **`docker exec` line discipline.** Under `--shell`, and in a `--raw` run on a
   terminal, the oci runner enters with `docker exec -it`, so the tool has a
-  terminal and a live resize of heph's PTY reaches it: the docker client owns
-  the slave, takes the `SIGWINCH`, and forwards the size to the container's
-  tty. But that terminal is one the daemon allocated, not heph's slave, so its
-  line discipline is docker's default rather than the caller's termios the
-  driver copies onto its own PTY: `stty -a` inside the container shows
-  docker's settings, not your terminal's.
+  terminal.
+  - A live resize of heph's PTY reaches the tool. The docker client owns the slave,
+    takes the `SIGWINCH`, and forwards the size to the tty of the container.
+  - The daemon allocated that terminal, so it is not heph's slave. Its line
+    discipline is docker's default, not the termios of the caller that the driver
+    copies onto its own PTY. `stty -a` inside the container shows docker's settings,
+    not those of your terminal.
 - **Client startup cost.** Agent mode costs one `execve` of the heph binary per
-  target (measured at ~3 ms on darwin/arm64, warm and uncontended). For a
-  `go list`-heavy build that is worth measuring before turning it on; the
-  captured-env wrap runner has no such cost. The number under `2 × ncpu`
-  contention, and the peak RSS of that many concurrent clients, are unmeasured.
-- ~~Running a target inside a container is untested.~~ **Closed.** It needed
-  heph's binary inside the image, which on a macOS host is the wrong platform;
-  `docker exec` needs nothing of heph inside, so
-  `oci_runner::a_target_runs_inside_the_container` runs anywhere a daemon does.
-- **The devenv suite is opt-in** (`HEPH_E2E_DEVENV=1`), because an environment
-  nix has never evaluated costs ~2m40s and CI runners are ephemeral. Run it when
-  touching the devenv driver.
+  target. It takes ~3 ms on darwin/arm64, warm and without contention. Measure it
+  before you turn agent mode on for a build that runs `go list` often. The
+  captured-env `wrap` runner has no such cost. The time under `2 × ncpu` contention,
+  and the peak RSS of that many concurrent clients, are unmeasured.
+- **The container test needs a docker daemon.**
+  `oci_runner::a_target_runs_inside_the_container` runs a target inside a container
+  on any host that has a daemon, macOS included. `docker exec` needs nothing of heph
+  inside the image.
+- **The devenv suite is opt-in** (`HEPH_E2E_DEVENV=1`). An environment that nix has
+  never evaluated costs ~2m40s, and CI runners are ephemeral. Run the suite when you
+  change the devenv driver.
