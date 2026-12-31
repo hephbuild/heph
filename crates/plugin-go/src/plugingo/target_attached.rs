@@ -483,6 +483,24 @@ fn listed_args() -> Vec<String> {
     LISTED_ARGS.iter().map(|a| (*a).to_string()).collect()
 }
 
+/// The meta of `test_gen`: `description` alone. It is attached to no file.
+pub(crate) fn test_gen_meta(
+    description: String,
+    pkg: &str,
+) -> anyhow::Result<Option<Arc<TargetMeta>>> {
+    checked(
+        MetaDecl {
+            doc: Some(description),
+            params: Vec::new(),
+            attach: Vec::new(),
+            endpoints: Vec::new(),
+            listed_args: listed_args(),
+        },
+        pkg,
+        crate::plugingo::test_gen::TEST_GEN,
+    )
+}
+
 /// Runs `decl` through [`TargetMeta::check`], the one check for the meta of
 /// every provider.
 fn checked(decl: MetaDecl, pkg: &str, name: &str) -> anyhow::Result<Option<Arc<TargetMeta>>> {

@@ -34,6 +34,7 @@ mod target_lib;
 mod target_modfiles;
 mod target_std;
 mod target_test;
+mod test_gen;
 mod thirdparty;
 mod tool_log;
 mod toolchain;

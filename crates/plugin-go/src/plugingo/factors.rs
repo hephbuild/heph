@@ -177,6 +177,11 @@ pub const DEBUG_GCFLAGS: [&str; 2] = ["-N", "-l"];
 pub const DEBUG_LDFLAGS: [&str; 2] = ["-s=false", "-w=false"];
 
 impl Factors {
+    /// Whether this machine runs what they build.
+    pub fn is_host(&self) -> bool {
+        self.goos == hcore::htplatform::os() && self.goarch == hcore::htplatform::arch()
+    }
+
     /// Turn these factors into the variant's debug tree ([`Self::debug`]).
     ///
     /// `gcflags` become exactly [`DEBUG_GCFLAGS`]; the variant's own are

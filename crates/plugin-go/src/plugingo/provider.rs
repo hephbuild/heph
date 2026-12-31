@@ -26,6 +26,7 @@ use crate::plugingo::target_lib;
 use crate::plugingo::target_modfiles;
 use crate::plugingo::target_std;
 use crate::plugingo::target_test;
+use crate::plugingo::test_gen::{self, TEST_GEN, XTEST_BINARY_TARGET};
 use crate::plugingo::thirdparty;
 use crate::plugingo::toolchain;
 use crate::plugingo::toolchain_probe;
@@ -118,6 +119,9 @@ pub struct Config {
     pub skip: Arc<Ignore>,
     /// This provider's own `skip` option alone: nothing resolves in these.
     pub own_skip: Arc<Ignore>,
+    /// What the names of heph's own directories start with, as heph says. Set
+    /// by [`Config::with_skip`].
+    pub heph_prefixes: Vec<String>,
     /// Reject target names this provider doesn't own *before* the `_golist`
     /// resolve (see [`is_known_go_target_name`]). On by default: it avoids a
     /// wasted `go list` for foreign names (e.g. a buildfile codegen target
@@ -145,6 +149,7 @@ impl Default for Config {
             dlv: None,
             skip: Arc::new(Ignore::nothing()),
             own_skip: Arc::new(Ignore::nothing()),
+            heph_prefixes: Vec::new(),
             foreign_name_guard: true,
             walker: Arc::new(CachedWalker::disabled()),
         }
@@ -157,6 +162,7 @@ impl Config {
     /// directory that heph names by its prefix either: those are heph's.
     pub fn with_skip(mut self, walks: &WalkIgnore, own: &[String]) -> anyhow::Result<Self> {
         let prefixes = &walks.dir_prefixes;
+        self.heph_prefixes.clone_from(prefixes);
         self.own_skip = Arc::new(Ignore::with_dir_prefixes(&[], prefixes, own)?);
         self.skip = if walks.dirs.is_empty() && walks.globs.is_empty() {
             Arc::clone(&self.own_skip)
@@ -198,6 +204,8 @@ pub(crate) struct ProviderInner {
     skip: Arc<Ignore>,
     /// See [`Config::own_skip`].
     own_skip: Arc<Ignore>,
+    /// See [`Config::heph_prefixes`].
+    heph_prefixes: Vec<String>,
     /// Shared cross-run fs-walk cache backing the package walk. See [`Config::walker`].
     walker: Arc<CachedWalker>,
     /// See [`Config::foreign_name_guard`].
@@ -667,6 +675,7 @@ impl Provider {
                 dlv,
                 skip: config.skip,
                 own_skip: config.own_skip,
+                heph_prefixes: config.heph_prefixes,
                 walker: config.walker,
                 foreign_name_guard: config.foreign_name_guard,
                 runtime: runtime.into(),
@@ -1001,7 +1010,13 @@ impl Provider {
                      is what each run target reserves from the engine's pools while \
                      its test binary runs — compiles, links and `build_test` keep the \
                      default; it moves no cache key, and states combine per pool, the \
-                     deepest declaration winning. By default applies \
+                     deepest declaration winning. `gen` declares files the tests \
+                     write: `out` (string | list[string]) is their patterns, relative \
+                     to the package, and `env` (map[string]) the extra variables that \
+                     make the tests write them. It adds a `test_gen` target, which runs \
+                     the package's tests and writes those files back into the tree. \
+                     `gen.variants` maps a variant name to an `out` and `env` of its \
+                     own, for files that differ per variant. By default applies \
                      only to this package; set `recursive = True` to apply to \
                      descendant packages too.",
                 ),
@@ -1286,10 +1301,9 @@ impl ProviderInner {
             // ancestry variants whose `goos`/`goarch` match this machine.
             // `build_test`/`build_xtest` can cross-compile, so they list
             // whatever the platform.
-            let (host_goos, host_goarch) = (current_goos(), current_goarch());
             let ancestry_host: Vec<VariantRef> = ancestry_pairs
                 .iter()
-                .filter(|(_, f)| f.goos == host_goos && f.goarch == host_goarch)
+                .filter(|(_, f)| f.is_host())
                 .map(|(v, _)| v.clone())
                 .collect();
             // First-party libs enumerate the module universe; stdlib/thirdparty
@@ -1349,12 +1363,15 @@ impl ProviderInner {
                         ));
                     }
                 }
-                GoPackageKind::FirstParty { module_root, .. } => {
+                GoPackageKind::FirstParty {
+                    module_root: module_dir,
+                    ..
+                } => {
                     // Lint/format targets exist only for modules that opt in with a
                     // golangci config at the go.mod root. `get` has the same
                     // check, so without it here the list would name targets that
                     // resolve to NotFound.
-                    let module_lints = self.golangci_config_addr(module_root).is_some();
+                    let module_lints = self.golangci_config_addr(module_dir).is_some();
                     let lint_enabled =
                         module_lints && !pick_lint_skip(&req.states, req.package.as_str());
                     let skip_tests = pick_test_skip(&req.states, req.package.as_str());
@@ -1414,6 +1431,16 @@ impl ProviderInner {
                         if cx.entrypoint_families {
                             push_names(&mut addrs, target_attached::FAMILY_NAMES);
                         }
+                        let gen_args = test_gen::listed_args(
+                            &req.states,
+                            req.package.as_str(),
+                            &module_root,
+                            &self.heph_prefixes,
+                            !ancestry_host.is_empty(),
+                        );
+                        addrs.extend(gen_args.into_iter().map(|args| {
+                            Addr::new(req.package.clone(), TEST_GEN.to_string(), args)
+                        }));
                     }
                 }
             }
@@ -1538,6 +1565,8 @@ const TEST_TARGET_NAMES: &[&str] = &[
     "xtest",
     "test_race",
     "xtest_race",
+    TEST_GEN,
+    XTEST_BINARY_TARGET,
     // The entrypoint families (`target_attached::FAMILY_NAMES`).
     "test_run",
     "test_file",
@@ -1875,7 +1904,7 @@ fn lint_units(pkg: &GoPackage, tests: bool) -> Vec<LintVariant> {
 /// `recursive = True`. A deeper state overrides a shallower one completely: a
 /// `test = True` (or the struct form, which implies tests run) closer to the
 /// target enables tests that a recursive ancestor disabled.
-fn pick_test_skip(states: &[State], addr_pkg: &str) -> bool {
+pub(crate) fn pick_test_skip(states: &[State], addr_pkg: &str) -> bool {
     state_disables(states, addr_pkg, "test")
 }
 
@@ -1904,7 +1933,7 @@ fn state_disables(states: &[State], addr_pkg: &str, key: &str) -> bool {
 
 /// Parse a `map[string]string` Starlark value into a sorted map. A value that is
 /// not a string (e.g. an int) is an error.
-fn parse_str_map(v: &Value) -> anyhow::Result<BTreeMap<String, String>> {
+pub(crate) fn parse_str_map(v: &Value) -> anyhow::Result<BTreeMap<String, String>> {
     let Value::Map(m) = v else {
         anyhow::bail!("expected map[string], got: {v:?}");
     };
@@ -1928,6 +1957,9 @@ const TEST_STATE_KEYS: &[&str] = &[
     "pre_run",
     "runner",
     "resources",
+    // Read by `test_gen::gen_of` alone: a mistake in it is `test_gen`'s to
+    // report, and must not break `test`.
+    "gen",
 ];
 
 /// Whether a state's per-package config also applies to descendant packages
@@ -1947,7 +1979,11 @@ fn state_applies_to(state: &State, addr_pkg: &str) -> bool {
 /// Return the `states` that apply to `addr_pkg` (exact package, or `recursive`
 /// ancestors) and carry `key`, sorted shallow->deep so the closest declaration
 /// is applied last and wins on conflicting map keys.
-fn applicable_states<'a>(states: &'a [State], addr_pkg: &str, key: &str) -> Vec<&'a State> {
+pub(crate) fn applicable_states<'a>(
+    states: &'a [State],
+    addr_pkg: &str,
+    key: &str,
+) -> Vec<&'a State> {
     let mut out: Vec<&State> = states
         .iter()
         .filter(|s| state_applies_to(s, addr_pkg) && s.state.contains_key(key))
@@ -2107,6 +2143,10 @@ fn test_state_ty() -> ParamType {
                 ParamType::Float,
                 ParamType::String,
             ])),
+        ),
+        (
+            "gen",
+            <test_gen::GenState as hplugin::htspec::FromSpecValue>::spec_param_type(),
         ),
     ])
 }
@@ -2687,6 +2727,12 @@ impl ProviderInner {
                 .await;
         }
 
+        // test_gen picks its own variant, and a package without `gen` declines
+        // here, before any `go list`.
+        if addr.name == TEST_GEN || addr.name == XTEST_BINARY_TARGET {
+            return self.get_test_gen(&req, &kind, &module_rel).await;
+        }
+
         // Host-default `build`: `//pkg:build` with no addr args at all is a `group`
         // that forwards to `build@v=<variant>`, for the first ancestry variant
         // matching this machine's goos/goarch. Only first-party packages have a
@@ -2699,10 +2745,9 @@ impl ProviderInner {
             && addr.args.is_empty()
             && matches!(&*kind, GoPackageKind::FirstParty { .. })
         {
-            let (host_goos, host_goarch) = (current_goos(), current_goarch());
             let chosen = variant::ancestry_variants_with_factors(&req.states, &module_rel)
                 .into_iter()
-                .find(|(_, f)| f.goos == host_goos && f.goarch == host_goarch);
+                .find(|(_, f)| f.is_host());
             let Some((vref, _)) = chosen else {
                 return Err(GetError::NotFound);
             };
@@ -4032,6 +4077,83 @@ impl ProviderInner {
             crate::plugingo::driver_format::build_format_check_spec(params)
         };
         Ok(Some(GetResponse::new(target_spec)))
+    }
+
+    /// `test_gen`, and the hidden target that renames its second binary.
+    ///
+    /// Order matters: what `gen` says is checked before anything is skipped, so
+    /// a mistake in it is an error and never a missing target.
+    async fn get_test_gen(
+        &self,
+        req: &GetRequest,
+        kind: &GoPackageKind,
+        module_root: &str,
+    ) -> Result<GetResponse, GetError> {
+        let addr = &req.addr;
+        let pkg_path = addr.package.as_str();
+        // Not found rather than an error for an arg that names nothing, as for
+        // every other go target: `heph tool gc` reclaims only those.
+        let args: Vec<&str> = addr.args.keys().map(String::as_str).collect();
+        let args_fit = if addr.name == TEST_GEN {
+            matches!(args.as_slice(), [] | ["v"])
+        } else {
+            args == ["v", "vp"]
+        };
+        if !matches!(kind, GoPackageKind::FirstParty { .. }) || !args_fit {
+            return Err(GetError::NotFound);
+        }
+        let Some(generated) = test_gen::gen_of(&req.states, pkg_path, &self.heph_prefixes)
+            .with_context(|| addr.format())
+            .map_err(GetError::Other)?
+        else {
+            return Err(GetError::NotFound);
+        };
+        let sibling = |name: &str, args| Addr::new(addr.package.clone(), name.to_string(), args);
+        if addr.name == XTEST_BINARY_TARGET {
+            let build = sibling(TestBinary::External.build_name(), addr.args.clone());
+            return Ok(GetResponse::new(target_test::xtest_binary_spec(
+                addr.clone(),
+                &build,
+            )));
+        }
+
+        let (vref, run) = test_gen::pick_variant(addr, &generated, &req.states, module_root)
+            .map_err(GetError::Other)?;
+        let golist_addr = self.make_addr_with_name(&addr.package, "_golist", &vref);
+        let pkg = match self
+            .read_golist_package(Arc::clone(&req.executor), &golist_addr)
+            .await
+        {
+            Ok(pkg) => pkg,
+            Err(e) if downcast_chain_ref::<NoGoFilesError>(&e).is_some() => {
+                return Err(GetError::NotFound);
+            }
+            Err(e) => return Err(GetError::Other(e)),
+        };
+        let (binary, second) = match (pkg.test_go_files.is_empty(), pkg.xtest_go_files.is_empty()) {
+            (true, true) => return Err(GetError::NotFound),
+            (false, true) => (TestBinary::Internal, None),
+            (true, false) => (TestBinary::External, None),
+            (false, false) => (
+                TestBinary::Internal,
+                Some(sibling(XTEST_BINARY_TARGET, vref.to_args())),
+            ),
+        };
+        test_gen::refuse_overlap_below(addr, &run, &req.states, req.executor.as_ref())
+            .await
+            .map_err(GetError::Other)?;
+
+        let test_env = pick_test_env(&req.states, pkg_path).map_err(GetError::Other)?;
+        check_test_resources(&test_env, addr).map_err(GetError::Other)?;
+        let base = target_test::TestRunBase {
+            build_test_addr: self.make_addr_with_name(&addr.package, binary.build_name(), &vref),
+            data_query_addr: &go_test_data_query_addr(pkg_path),
+            test_env: &test_env,
+        };
+        let spec = target_test::test_gen_spec(addr.clone(), &base, second.as_ref(), &run);
+        let meta =
+            target_attached::test_gen_meta(run.description(), pkg_path).map_err(GetError::Other)?;
+        Ok(GetResponse::with_meta(spec, meta))
     }
 
     /// Whether the package directory holds any `_test.go` file, read through the

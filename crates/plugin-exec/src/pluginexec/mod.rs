@@ -5074,6 +5074,50 @@ mod tests {
         Ok(())
     }
 
+    /// The exec half of plugin-go's `test_gen`, which sets `gen.env` in both
+    /// `env` and `runtime_env` (its `test_gen_spec_matches_test` holds that):
+    /// the value is in the key, and nothing the host passes under that name
+    /// replaces it.
+    #[tokio::test]
+    async fn gen_env_wins_and_is_hashed() -> anyhow::Result<()> {
+        use hcore::htvalue::Value;
+        // Any variable every host has, so this test sets none.
+        const NAME: &str = "HOME";
+        let config = |value: &str| {
+            let env = Value::Map(HashMap::from([(
+                NAME.to_string(),
+                Value::String(value.to_string()),
+            )]));
+            HashMap::from([
+                ("env".to_string(), env.clone()),
+                ("runtime_env".to_string(), env),
+                (
+                    "pass_env".to_string(),
+                    Value::List(vec![Value::String(NAME.to_string())]),
+                ),
+                (
+                    "runtime_pass_env".to_string(),
+                    Value::List(vec![Value::String("*".to_string())]),
+                ),
+            ])
+        };
+        let one = parse_with(config("/gen/one")).await?;
+        let two = parse_with(config("/gen/two")).await?;
+        assert_ne!(one.hash, two.hash, "`env` keys the value");
+
+        let def = one.def::<TargetDef>();
+        assert!(def.pass_env.contains_key(NAME), "the host has {NAME}");
+        let out = run_bash_env(
+            "echo $HOME",
+            def.pass_env.clone(),
+            def.runtime_pass_env.clone(),
+            def.runtime_env.clone(),
+        )
+        .await?;
+        assert_eq!(out, "/gen/one");
+        Ok(())
+    }
+
     #[tokio::test]
     async fn test_run_env_not_leaked_from_parent() -> anyhow::Result<()> {
         unsafe {

@@ -4,10 +4,11 @@ use crate::plugingo::driver_link::{LinkMain, LinkParams, build_link_spec};
 use crate::plugingo::factors::Factors;
 use crate::plugingo::listed;
 use crate::plugingo::pkg_analysis::GoModule;
+use crate::plugingo::test_gen::{GenRun, XTEST_BINARY_FILE};
 use hcore::htvalue::Value;
 use hmodel::htaddr::Addr;
 use hplugin::provider::TargetSpec;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// Extra environment configuration plumbed onto the `test`/`xtest` run targets
 /// from a package's `provider_state(provider="go", test={...})`. Mirrors the
@@ -248,19 +249,7 @@ pub fn test_spec_from(addr: Addr, base: &TestRunBase<'_>, race: bool) -> TargetS
     config.insert("deps".to_string(), base.deps());
     config.insert("out".to_string(), Value::Map(HashMap::new()));
     base.insert_env(&mut config);
-    let test_env = base.test_env;
-    // Omitted when unset, like every other key here. A field that is always
-    // present would change the spec, and so the cache key, of every test target
-    // that has no runner.
-    if let Some(runner) = &test_env.runner {
-        config.insert("runner".to_string(), Value::String(runner.clone()));
-    }
-    if let Some(resources) = &test_env.resources {
-        config.insert(
-            hplugin::driver::Resources::CONFIG_KEY.to_string(),
-            resources.clone(),
-        );
-    }
+    base.insert_runner_and_resources(&mut config);
 
     // A race target deliberately does not carry the generic `test`/`go-test`
     // labels. A race build is several times slower to produce and to run, so
@@ -278,6 +267,130 @@ pub fn test_spec_from(addr: Addr, base: &TestRunBase<'_>, race: bool) -> TargetS
         driver: base.driver().to_string(),
         config,
         labels,
+        ..Default::default()
+    }
+}
+
+/// The `test_gen` target: the run `base` describes with `gen` laid over it,
+/// writing its files back into the tree.
+///
+/// `base` runs the package's internal test binary, or its external one when it
+/// is the only one. `xtest_binary` is the external one of a package with both,
+/// under its other name (see [`XTEST_BINARY_FILE`]).
+pub(crate) fn test_gen_spec(
+    addr: Addr,
+    base: &TestRunBase<'_>,
+    xtest_binary: Option<&Addr>,
+    generated: &GenRun,
+) -> TargetSpec {
+    // In both maps: `env` puts it in the cache key, and `runtime_env` is laid
+    // over what the host passes in, which could otherwise replace it unhashed.
+    // The host's value would be replaced and still be in the key, so it is not
+    // passed.
+    let mut test_env = base.test_env.clone();
+    test_env.env.extend(generated.env.clone());
+    test_env.runtime_env.extend(generated.env.clone());
+    test_env
+        .pass_env
+        .retain(|name| !generated.env.contains_key(name));
+    let base = TestRunBase {
+        build_test_addr: base.build_test_addr.clone(),
+        data_query_addr: base.data_query_addr,
+        test_env: &test_env,
+    };
+
+    let mut deps = base.dep_groups(xtest_binary);
+    // The declared outputs as they are in the tree, so heph can refuse the
+    // write-back when one changed while the tests ran.
+    deps.insert(
+        "gen".to_string(),
+        Value::List(vec![Value::String(
+            "//@heph/introspect:outputs".to_string(),
+        )]),
+    );
+    let out = generated
+        .out
+        .iter()
+        .map(|p| Value::String(p.output().to_string()))
+        .collect();
+
+    let mut config: HashMap<String, Value> = HashMap::from([
+        (
+            "run".to_string(),
+            to_run_value(test_gen_script(
+                &test_env.pre_run,
+                &generated.dirs(),
+                xtest_binary.is_some(),
+            )),
+        ),
+        ("deps".to_string(), Value::Map(deps)),
+        (
+            "out".to_string(),
+            Value::Map(HashMap::from([("gen".to_string(), Value::List(out))])),
+        ),
+        ("codegen".to_string(), Value::String("in_place".to_string())),
+    ]);
+    base.insert_env(&mut config);
+    base.insert_runner_and_resources(&mut config);
+
+    TargetSpec {
+        addr,
+        driver: listed::DRIVER_BASH.to_string(),
+        config,
+        labels: listed::owned(listed::TEST_GEN),
+        ..Default::default()
+    }
+}
+
+/// The bash lines of [`test_gen_spec`], under heph's `bash -u -e`.
+///
+/// `pre_run` first, in the sandbox `test` gives it, then the directories a
+/// first file needs. With `both`, the second binary runs even if the first
+/// failed, and a kill (128 and up) is the exit code whichever binary it hit:
+/// heph writes nothing back then, as a file may be half-written.
+fn test_gen_script(pre_run: &[String], dirs: &BTreeSet<String>, both: bool) -> Vec<String> {
+    let mut lines = pre_run.to_vec();
+    if !dirs.is_empty() {
+        let mut mkdir = "mkdir -p".to_string();
+        for dir in dirs {
+            mkdir.push(' ');
+            if dir.starts_with('-') {
+                mkdir.push_str("./");
+            }
+            push_shell_word(&mut mkdir, dir);
+        }
+        lines.push(mkdir);
+    }
+    if !both {
+        lines.push(format!("{TEST_BINARY} -test.v"));
+        return lines;
+    }
+    lines.extend([
+        "rc=0".to_string(),
+        format!("{TEST_BINARY} -test.v || rc=$?"),
+        "if [ $rc -ge 128 ]; then exit $rc; fi".to_string(),
+        "xrc=0".to_string(),
+        format!("./{XTEST_BINARY_FILE} -test.v || xrc=$?"),
+        "if [ $xrc -ne 0 ]; then exit $xrc; fi".to_string(),
+        "exit $rc".to_string(),
+    ]);
+    lines
+}
+
+/// The hidden target that re-exports `build_xtest`'s binary as
+/// [`XTEST_BINARY_FILE`], copying nothing.
+pub(crate) fn xtest_binary_spec(addr: Addr, build_xtest: &Addr) -> TargetSpec {
+    let path = match addr.package.as_str() {
+        "" => XTEST_BINARY_FILE.to_string(),
+        pkg => format!("{pkg}/{XTEST_BINARY_FILE}"),
+    };
+    TargetSpec {
+        addr,
+        driver: hbuiltins::pluginrelocate::DRIVER_NAME.to_string(),
+        config: HashMap::from([
+            ("dep".to_string(), Value::String(build_xtest.format())),
+            ("rename".to_string(), Value::String(path)),
+        ]),
         ..Default::default()
     }
 }
@@ -377,16 +490,22 @@ impl TestRunBase<'_> {
 
     /// `bin`, the test binary, and `data`, the package's `go_test_data`.
     pub fn deps(&self) -> Value {
-        Value::Map(HashMap::from([
+        Value::Map(self.dep_groups(None))
+    }
+
+    /// The groups of [`Self::deps`], with `second` as another binary in `bin`.
+    fn dep_groups(&self, second: Option<&Addr>) -> HashMap<String, Value> {
+        let bin = std::iter::once(&self.build_test_addr).chain(second);
+        HashMap::from([
             (
                 "bin".to_string(),
-                Value::List(vec![Value::String(self.build_test_addr.format())]),
+                Value::List(bin.map(|a| Value::String(a.format())).collect()),
             ),
             (
                 "data".to_string(),
                 Value::List(vec![Value::String(self.data_query_addr.format())]),
             ),
-        ]))
+        ])
     }
 
     /// The package-scoped test env from provider_state. An empty knob is
@@ -409,6 +528,21 @@ impl TestRunBase<'_> {
             config.insert(
                 "runtime_pass_env".to_string(),
                 str_list_value(&test_env.runtime_pass_env),
+            );
+        }
+    }
+
+    /// Omitted when unset, like every other key here. A field that is always
+    /// present would change the spec, and so the cache key, of every test target
+    /// that has no runner.
+    fn insert_runner_and_resources(&self, config: &mut HashMap<String, Value>) {
+        if let Some(runner) = &self.test_env.runner {
+            config.insert("runner".to_string(), Value::String(runner.clone()));
+        }
+        if let Some(resources) = &self.test_env.resources {
+            config.insert(
+                hplugin::driver::Resources::CONFIG_KEY.to_string(),
+                resources.clone(),
             );
         }
     }
@@ -1383,5 +1517,62 @@ mod tests {
             false,
         );
         assert_eq!(spec.driver, "exec");
+    }
+
+    /// Runs a [`test_gen_script`] as the `bash` driver does, in `dir`.
+    fn run_gen_script(dir: &std::path::Path, lines: &[String]) -> std::process::Output {
+        std::process::Command::new("bash")
+            .args(["--noprofile", "--norc", "-o", "pipefail", "-u", "-e", "-c"])
+            .arg(lines.join("\n"))
+            .current_dir(dir)
+            .output()
+            .expect("bash runs")
+    }
+
+    fn fake_binary(dir: &std::path::Path, name: &str, body: &str) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let path = dir.join(name);
+        let script = format!("#!/usr/bin/env bash\necho {name} \"$@\" >> ran\n{body}\n");
+        std::fs::write(&path, script).expect("write");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    }
+
+    #[test]
+    fn test_gen_reports_a_kill_over_a_failure() {
+        let kill = "kill -9 $$";
+        for (first, second, code, runs) in [
+            ("exit 0", "exit 0", 0, 2),
+            ("exit 1", "exit 0", 1, 2),
+            ("exit 0", "exit 2", 2, 2),
+            ("exit 1", "exit 2", 2, 2),
+            ("exit 1", kill, 137, 2),
+            (kill, "exit 0", 137, 1),
+        ] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            fake_binary(dir.path(), "test_binary", first);
+            fake_binary(dir.path(), XTEST_BINARY_FILE, second);
+            let out = run_gen_script(dir.path(), &test_gen_script(&[], &BTreeSet::new(), true));
+            assert_eq!(out.status.code(), Some(code), "{first} / {second}: {out:?}");
+            let ran = std::fs::read_to_string(dir.path().join("ran")).expect("ran");
+            assert_eq!(ran.lines().count(), runs, "{first} / {second}: {ran}");
+            assert!(ran.starts_with("test_binary -test.v"), "{ran}");
+        }
+    }
+
+    #[test]
+    fn test_gen_quotes_directories() {
+        let names = ["a b", "it's", "$(touch pwned)", "-p", "né", "x/y;z", "`id`"];
+        let dirs: BTreeSet<String> = names.iter().map(|n| (*n).to_string()).collect();
+        let dir = tempfile::tempdir().expect("tempdir");
+        fake_binary(dir.path(), "test_binary", "");
+        let lines = test_gen_script(&["echo pre >> ran".to_string()], &dirs, false);
+        let out = run_gen_script(dir.path(), &lines);
+        assert!(out.status.success(), "{lines:?}: {out:?}");
+        for name in names {
+            assert!(dir.path().join(name).is_dir(), "{name}: {lines:?}");
+        }
+        assert!(!dir.path().join("pwned").exists(), "{lines:?}");
+        let ran = std::fs::read_to_string(dir.path().join("ran")).expect("ran");
+        assert_eq!(ran, "pre\ntest_binary -test.v\n");
     }
 }
