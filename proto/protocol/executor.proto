@@ -79,7 +79,7 @@ service Reader {
     exported_by: HEPH
   };
 
-  // The next bytes, as many as heph likes. None: the end. One call at a time.
+  // The next bytes, as many as heph chooses. None: the end. One call at a time.
   rpc Read(ReadRequest) returns (Raw) {
     option (heph.op) = {
       id: 51

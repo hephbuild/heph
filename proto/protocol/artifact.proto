@@ -11,14 +11,15 @@ edition = "2024";
 // - A path is there once, and nothing is below the path of a file or a link. The directories above an
 //   entry need no entry of their own. One for a directory adds nothing, and an empty directory is not
 //   kept: a reader may not find it.
-// - On a Mac, no two paths are one file there. Its disk does not tell names apart that differ only in case or
-//   in how Unicode writes a character: `A.h` and `a.h`, and `A/x` and `a/y` for the directories above. This
-//   holds for all that a run hands over together, files and archives, of every output group and support
-//   files, and heph refuses it on a Mac. On Linux they are two files, and whoever reads the output gets both.
+// - On a Mac, no two paths may name the same file. A Mac's disk does not tell apart names that differ only in
+//   case or in how Unicode writes a character: `A.h` and `a.h`, and `A/x` and `a/y` for the directories
+//   above. The rule holds for everything that a run hands over together: files and archives, of every output
+//   group, and support files. heph refuses such a result on a Mac. On Linux they are two files, and whoever
+//   reads the output gets both.
 // - A link's target is relative to the directory the link is in. Resolved from there, it ends at a file or a
-//   directory of the same archive, where a directory is also what has an entry below it, and the root. It
-//   never leaves the archive on its way, and goes through directories only. That takes at most 32 links in
-//   all, the link itself included: macOS follows no more to open a file.
+//   directory of the same archive. The root is such a directory, and so is every path that has an entry
+//   below it. On its way the link never leaves the archive, and goes through directories only. That takes at
+//   most 32 links in all, the link itself included: macOS follows no more to open a file.
 // - Of a file's mode only one thing counts: it can be executed if any of the three `x` bits is set.
 //   Times, owners, the other bits and the mode of a link or a directory mean nothing.
 // - The format is ustar, with the additions of GNU tar for long names and large numbers, or PAX. Of the
@@ -37,10 +38,11 @@ message OutputArtifactRef {
   // The output group it belongs to, as `Output.group`. Several artifacts can be of one group. Absent or
   // empty: the unnamed group.
   string group = 1;
-  // Names the artifact within the run, for heph's store: 1 to 128 bytes, without `/` and
-  // without a zero byte. A run has no two artifacts with one `type` and one name, those included that heph collects for the def: they are
-  // called `<group>.tar`, and `support.tar` for the support files. Nor is, for one `type`, a name another
-  // one with `.tar`, `.zst`, `.raw`, `.tar.zst` or `.tar.raw` behind it: heph's store adds those.
+  // Names the artifact within the run, for heph's store: 1 to 128 bytes, without `/` and without a zero
+  // byte. A run has no two artifacts with the same `type` and the same name. That includes the artifacts
+  // that heph collects for the def: they are called `<group>.tar`, and `support.tar` for the support files.
+  // Also, among artifacts of one `type`, no name is another name followed by `.tar`, `.zst`, `.raw`,
+  // `.tar.zst` or `.tar.raw`: heph's store adds those.
   string name = 2;
   ArtifactType type = 3;
   oneof content {

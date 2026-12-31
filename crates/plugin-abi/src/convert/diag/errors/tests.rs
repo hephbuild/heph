@@ -1,4 +1,4 @@
-//! Which typed error is still one on the other side, which becomes text, and how much of it is kept.
+//! Which errors keep their type on the other side, which become text, and how much of a text is kept.
 
 use super::super::tests::full;
 use super::*;
@@ -22,13 +22,13 @@ fn cross(error: &anyhow::Error) -> anyhow::Error {
     read::<pb::Error>(&write::<pb::Error>(error, &on()), &on())
 }
 
-/// `error` as heph has it again after a plugin passed it on.
+/// `error` as heph gets it back after a plugin passed it on.
 fn there_and_back(error: &anyhow::Error) -> anyhow::Error {
     cross(&cross(error))
 }
 
-/// What heph has said of one plugin's target is not said again, and reaches another plugin with the
-/// feature it is about.
+/// When heph has refused one plugin's target, it does not blame another plugin for the same feature.
+/// The other plugin gets the error with the feature in it.
 #[test]
 fn a_refused_target_is_said_of_its_own_plugin() {
     let feature = &features::RUN_ATTACHED;
@@ -50,8 +50,8 @@ fn a_refused_target_is_said_of_its_own_plugin() {
     assert_eq!(missing.lacks, Some(Side::Heph));
 }
 
-/// A plugin found out by itself what is missing, and says it under words of its own. It can be a
-/// feature that this heph has never heard of.
+/// A plugin can report a missing feature itself, with its own text around the error. The feature can
+/// be one that this heph does not know.
 #[test]
 fn a_feature_that_a_plugin_misses_is_said_of_its_target() {
     let id = crate::agree::PluginId {
@@ -100,7 +100,7 @@ fn a_feature_that_a_plugin_misses_is_said_of_its_target() {
         assert!(without_missing(alone).is_none(), "{feature}");
         let said = cross(&anyhow::Error::new(missing).context("starting it"));
         let lacking = lacking(&said).expect("it says so");
-        // Its text is said once, above what the plugin says around it.
+        // The text about the feature is shown once, above the plugin's own text.
         let rest = without_missing(said).expect("the plugin's words");
         assert_eq!(chain(&rest), ["starting it"]);
         let refused = id.target_lacks("//a:b", lacking);
@@ -143,7 +143,7 @@ fn known() -> &'static feature::Feature {
     features::ALL.first().expect("number 1 has features")
 }
 
-/// Everything that the engine asks an error.
+/// Everything that the engine reads from an error.
 #[derive(Debug, PartialEq)]
 struct Facts {
     cancelled: bool,
@@ -168,7 +168,7 @@ fn chain(error: &anyhow::Error) -> Vec<String> {
     frames(error).iter().map(text).collect()
 }
 
-/// Under and over it, an empty text and one that looks like two.
+/// `typed` with texts above and below it. Some of them are empty, and some look like two texts.
 fn around<E: std::fmt::Display + std::fmt::Debug + Send + Sync + 'static>(
     typed: E,
 ) -> anyhow::Error {
@@ -176,7 +176,7 @@ fn around<E: std::fmt::Display + std::fmt::Debug + Send + Sync + 'static>(
     causes.context(typed).context("").context("a: b")
 }
 
-/// In every way that heph holds an error, with a text over it.
+/// `typed` in every way that heph holds an error: alone, under other texts, and shared by a memoizer.
 fn holding<E: StdError + Clone + Send + Sync + 'static>(typed: &E) -> Vec<anyhow::Error> {
     let alone = || anyhow::Error::new(typed.clone());
     vec![
@@ -189,7 +189,7 @@ fn holding<E: StdError + Clone + Send + Sync + 'static>(typed: &E) -> Vec<anyhow
     ]
 }
 
-/// Nothing that the engine asks, and no text, is different after two crossings.
+/// After two crossings, the error has the same texts, and the engine reads the same facts from it.
 #[track_caller]
 fn comes_back(error: &anyhow::Error) {
     let back = there_and_back(error);
@@ -245,7 +245,7 @@ fn an_exit_comes_back() {
         comes_back(&error);
         assert!(find::<ProcessFailed>(&there_and_back(&error)).is_some());
     }
-    // The exit that heph finds is the first that is known.
+    // heph finds the first known exit in the chain.
     comes_back(&anyhow::Error::new(exited()).context(ProcessFailed::new("gone", None)));
 }
 
@@ -257,7 +257,7 @@ fn an_error_of_no_type_is_its_texts() {
     comes_back(&nest(error).context("outer"));
 }
 
-/// An aggregate is one text. What the engine asks of it has the answer that it had.
+/// An aggregate crosses as one text. The engine still reads the same facts from it.
 #[test]
 fn an_aggregate_is_what_all_its_members_are() {
     let other = || anyhow::anyhow!("boom");
@@ -273,7 +273,7 @@ fn an_aggregate_is_what_all_its_members_are() {
             many(vec![cycle(), CycleError::through(addr("//p:c")).into()]),
             Some("cyclic dependency detected: //p:a → //p:b@k=v → //p:a"),
         ),
-        // A real failure among them is the failure.
+        // One real failure among the members makes the whole aggregate a failure.
         (many(vec![cancel(), other()]), None),
         (many(vec![anyhow::Error::new(full()), other()]), None),
         (many(vec![other(), exited().into(), other()]), None),
@@ -290,8 +290,8 @@ fn an_aggregate_is_what_all_its_members_are() {
     }
 }
 
-/// The one answer that doesn't come back: the schema has one arm for a whole error, and "it is a
-/// cycle" would hide the other failure.
+/// This is the one fact that is lost. The schema has one arm for a whole error, and calling the error
+/// a cycle would hide the other failure.
 #[test]
 fn a_cycle_beside_another_failure_is_text() {
     let error = many(vec![ring().into(), anyhow::anyhow!("boom")]);
@@ -301,7 +301,8 @@ fn a_cycle_beside_another_failure_is_text() {
     assert!(find::<CycleError>(&there_and_back(&error)).is_none());
 }
 
-/// A plugin's wait for itself: no address, and its call's is the best there is.
+/// The error of a plugin that waits for itself has no address. The address of the call is the best
+/// one that heph has.
 #[test]
 fn a_refused_wait_is_a_cycle_through_what_was_asked() {
     let error = anyhow::Error::new(WaitCycle).context("in get");
@@ -331,7 +332,7 @@ fn heph_says_which_plugin_failed_and_at_which_stage() {
     }
 }
 
-/// heph fails a plugin's call with a diagnostic of its own, and the plugin fails for it.
+/// heph fails a plugin's call with its own diagnostic, and the plugin then fails with that error.
 #[test]
 fn hephs_diagnostic_is_never_shown_as_a_plugins() {
     let handed_on = |error: &anyhow::Error| {
@@ -346,7 +347,7 @@ fn hephs_diagnostic_is_never_shown_as_a_plugins() {
         texts.extend(chain(&error));
         assert_eq!(chain(&shown), texts);
     }
-    // Whatever else heph fails with crosses as what it is, and so does what is below a diagnostic.
+    // Every other typed error of heph's keeps its type, also below a diagnostic.
     let mut others = holding(&CancelledError);
     others.extend(holding(&ring()));
     others.extend(holding(&exited()));
@@ -366,8 +367,9 @@ fn blanked(error: &anyhow::Error) -> pb::Error {
     error_from_heph(error, &on(), Some(&blank))
 }
 
-/// In a text above the typed error, in its own words and in one below, also in an error that a memoizer
-/// shares. What the engine asks of the error, and every other text, is as it was.
+/// The secret is in a text above the typed error, in its own text and in one below it, also in an
+/// error that a memoizer shares. Blanking changes nothing else: the engine reads the same facts, and
+/// every other text stays.
 #[test]
 fn a_blanked_error_is_still_what_it_was() {
     let failed = ProcessFailed::new(format!("exit status: 3 of {SECRET}"), Some(Exit::Code(3)));
@@ -401,7 +403,8 @@ fn a_blanked_error_is_still_what_it_was() {
     }
 }
 
-/// The middle of a long text is cut out. A secret where the cut goes through would leave a half.
+/// The middle of a long text is cut out. If the cut came first and went through a secret, half of the
+/// secret would stay.
 #[test]
 fn a_secret_is_blanked_before_the_cut() {
     let half = (ERROR_TEXT_MAX_BYTES - "…".len()) / 2;
@@ -416,7 +419,7 @@ fn a_secret_is_blanked_before_the_cut() {
     }
 }
 
-/// A plugin asks for the feature by this name, so it is no secret even if somebody's password is in it.
+/// A plugin looks the feature up by this name, so the name stays even if it contains a secret.
 #[test]
 fn a_features_name_is_not_blanked() {
     let error = anyhow::Error::msg(absent(known(), Why::Predates));
@@ -458,7 +461,7 @@ fn a_missing_feature_comes_back_whether_it_is_known_or_not() {
             message: Some(refused.to_string()),
         };
         assert_eq!(find::<MissingFeature>(&back), Some(&missing));
-        // A reader that knows the feature has the same words.
+        // A reader that knows the feature writes the same text itself.
         let unworded = MissingFeature {
             message: None,
             ..missing
@@ -494,7 +497,7 @@ fn a_missing_feature_comes_back_whether_it_is_known_or_not() {
         let missing = find::<MissingFeature>(&back).expect("a side lacks it");
         assert_eq!(missing.lacks, Some(lacks), "{why:?}");
     }
-    // Where neither side is too old for it, only the text can say so.
+    // When neither side is too old for the feature, only the text can say so.
     for why in [
         Why::NotImplemented,
         Why::Differs,
@@ -593,11 +596,12 @@ fn an_arm_that_says_little_is_never_refused() {
         (no_arm.to_string(), process_exit(&no_arm)),
         ("it failed".into(), None)
     );
-    // A diagnostic without a message is sent as the text that it has.
+    // A diagnostic without a message is sent as its text, not as a typed error.
     let silent = anyhow::Error::new(Diagnostic::new(Stage::Run, "")).context("outer");
     assert_eq!(message(&silent).typed, None);
     assert_eq!(chain(&cross(&silent)), ["outer", ""]);
-    // One that arrives without a message goes alone: what is around it says what failed.
+    // A diagnostic that arrives without a message is dropped. The texts around it stay, because they
+    // say what failed.
     for message in [None, Some(" ".to_owned())] {
         let blank = pb::Diagnostic {
             message,
@@ -642,7 +646,7 @@ fn a_path_that_cannot_be_kept_whole_runs_through_its_first_address() {
         pb::Addr::default(),
         with("\x1b[2J"),
         with(&long),
-        // heph can have such a target, and no address that is written down names it.
+        // heph can have a target with this name, but no written address can name it.
         at("p", "not an addr"),
         at("p", "a\x1b]0;x\x07"),
         at("p\nq", "a"),
@@ -659,7 +663,7 @@ fn a_path_that_cannot_be_kept_whole_runs_through_its_first_address() {
     let wide = at("p", &"n".repeat(MESSAGE_CAP - 1));
     assert_eq!(path(vec![wide; ERROR_CYCLE_MAX]).len(), 1);
 
-    // The sender holds to it, too.
+    // The sender applies the same rule.
     let ring = CycleError {
         path: vec![addr("//p:a"); ERROR_CYCLE_MAX + 1],
     };
@@ -699,7 +703,8 @@ fn a_typed_text_is_cut_within_no_character() {
     }
 }
 
-/// 256 KiB is the whole error's, its arm's words and the names of a cycle's targets included.
+/// The limit of 256 KiB is for the whole error. It includes the texts of the typed error and the names
+/// of a cycle's targets.
 #[test]
 fn all_the_text_of_an_error_is_counted() {
     let text = |bytes| "x".repeat(bytes);
@@ -730,12 +735,12 @@ fn all_the_text_of_an_error_is_counted() {
     };
     let bytes = |error: &anyhow::Error| chain(error).concat().len();
     for (typed, frames, kept) in [
-        // The longest is cut, and only that one.
+        // Only the longest text is cut.
         (Typed::from(worded(ERROR_TEXT_MAX_BYTES)), 3, frame),
         (worded(100).into(), ERROR_FRAMES_MAX, 2000),
-        // It stays whole, and the texts get what it leaves.
+        // The path stays whole, and the texts share the room that is left.
         (path(1000, 200).into(), ERROR_FRAMES_MAX, 400),
-        // It goes, and leaves them its room.
+        // The path is too long and is dropped, so the texts get all the room.
         (path(1000, 2000).into(), 3, frame),
         (diagnostic.into(), 3, frame),
     ] {
@@ -746,16 +751,16 @@ fn all_the_text_of_an_error_is_counted() {
             ..Default::default()
         };
         let error = crate::session::error::from_message(error, &on());
-        // Between the names of a path is what heph draws there.
+        // The arrows that heph draws between the names of a path do not count.
         let drawn = facts(&error).cycle.map_or(0, |path| 100 + 8 * path.len());
         assert!(bytes(&error) <= ERROR_TEXT_MAX_BYTES + drawn);
         let first = chain(&error).first().map_or(0, String::len);
-        // Up to a character's bytes are lost at the cut.
+        // The cut is at a character boundary, so it can lose up to 4 more bytes.
         assert!((kept - 4..=frame).contains(&first), "{first} of {kept}");
     }
 }
 
-/// An ordinary error may hold what a compiler printed.
+/// An ordinary error can hold the whole output of a compiler.
 #[test]
 fn a_long_output_arrives_whole() {
     let line = "p/lib.rs:1:2: \terror: expected `é`\n";
@@ -774,7 +779,7 @@ fn shown(error: &anyhow::Error) -> String {
     format!("{error:#}")
 }
 
-/// Every text once, in its place, whichever of them has a type.
+/// heph shows every text once and in its place, whether it belongs to a typed error or not.
 #[test]
 fn what_heph_shows_of_a_plugins_error() {
     let diag = || Diagnostic::new(Stage::Eval, "bad option");
@@ -784,7 +789,7 @@ fn what_heph_shows_of_a_plugins_error() {
         Stage::Eval,
         format!("{}\x1b[2J", "m".repeat(3 * MESSAGE_CAP)),
     );
-    // 2048 bytes with the `…`, and nothing of what comes after them.
+    // The message is cut to 2048 bytes, the `…` included.
     let cut = format!("evaluating p/BUILD: {}…", "m".repeat(2045));
     for (error, says) in [
         (anyhow::anyhow!("boom"), "boom"),
@@ -816,7 +821,7 @@ fn what_heph_shows_of_a_plugins_error() {
             anyhow::Error::new(exited()).context("running"),
             "running: process exited with status 3",
         ),
-        // A list ends its own lines, and says of what type it is.
+        // An aggregate ends each of its lines itself. The type that all members share follows it.
         (
             many(vec![CancelledError.into(), CancelledError.into()]).context("fan-out"),
             "fan-out: 2 errors:\n  [0] cancelled\n  [1] cancelled\n: cancelled",
@@ -858,8 +863,6 @@ fn what_heph_shows_of_a_plugins_error() {
     }
 }
 
-/// What the interface before number 1 cut, or didn't escape. This is all that is
-/// shown in another way than it was.
 #[test]
 fn what_heph_shows_of_a_long_error_and_of_a_cycle_without_its_path() {
     let name = "n".repeat(1500);
@@ -867,23 +870,23 @@ fn what_heph_shows_of_a_long_error_and_of_a_cycle_without_its_path() {
     let wide = addr(&format!("//p:{name}"));
     let is = "cyclic dependency detected";
 
-    // A path over 2 KiB is kept.
+    // A path of more than 2 KiB is kept: that limit is for a single message.
     assert_eq!(
         shown(&ring(vec![wide.clone(), wide.clone()])),
         format!("{is}: //p:{name} → //p:{name}")
     );
-    // One over 1024 addresses says one of them.
+    // A path of more than 1024 addresses is cut to the first one.
     assert_eq!(
         shown(&ring(vec![addr("//p:a"); 1025])),
         "cyclic dependency detected through //p:a"
     );
-    // One with an address that can't be sent says one that can.
+    // A path with an address that can't be sent is cut to the first one that can.
     let broken = Addr::new("p".into(), String::new(), Default::default());
     assert_eq!(
         shown(&ring(vec![broken.clone(), addr("//p:a"), broken])),
         "cyclic dependency detected through //p:a"
     );
-    // Several cycles, and nothing else, are a cycle.
+    // An aggregate of nothing but cycles is a cycle.
     assert_eq!(
         shown(&many(vec![
             ring(vec![addr("//p:a")]),
@@ -893,7 +896,7 @@ fn what_heph_shows_of_a_long_error_and_of_a_cycle_without_its_path() {
          [1] cyclic dependency detected through //p:b\n: \
          cyclic dependency detected through //p:a"
     );
-    // A long text is whole, around a typed one too, and its escapes don't act.
+    // A long text is kept whole, also around a typed error, and its control characters are escaped.
     let text = |start: &str| format!("{start}\n{}end", "l".repeat(2 * MESSAGE_CAP));
     let (long, whole) = (text("start\x1b[2J"), text("start\\x1b[2J"));
     assert_eq!(shown(&anyhow::Error::msg(long.clone())), whole);
@@ -901,15 +904,15 @@ fn what_heph_shows_of_a_long_error_and_of_a_cycle_without_its_path() {
         shown(&anyhow::Error::new(CancelledError).context(long)),
         format!("{whole}: cancelled")
     );
-    // 64 of 65 errors are shown, one of which says that others aren't.
+    // The chain has 65 errors, and 64 texts are shown. One of the 64 says that 2 errors are left out.
     let deep = (0..64).fold(anyhow::anyhow!("0"), |e, i| e.context(i + 1));
     let mut kept: Vec<_> = (0..=64).rev().map(|i| i.to_string()).collect();
     kept.splice(32..34, ["… 2 more errors …".to_owned()]);
     assert_eq!(shown(&deep), kept.join(": "));
 }
 
-/// Whichever error it is, and whichever of its texts: a plugin can't drive the terminal that heph
-/// shows it on.
+/// heph shows a plugin's error on a terminal. No text of any kind of error may send it a control
+/// sequence.
 #[test]
 fn no_text_of_a_plugin_acts_on_the_terminal() {
     const BAD: &str = "a\n\tb \x1b[2J\r\u{7f}\u{85}\u{202e}";

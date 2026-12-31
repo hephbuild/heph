@@ -1,5 +1,5 @@
-//! Functions (`function.proto`, and the call of another one in `heph.proto`):
-//! what one takes and returns, a call, and what it answers and declares.
+//! Functions (`function.proto`, and the call of another function in
+//! `heph.proto`): a signature, a call, and the answer with its declarations.
 
 use super::addr::package_from_pb;
 use super::spec::{
@@ -262,9 +262,10 @@ pub fn outcome_to_pb(o: FnOutcome) -> anyhow::Result<pb::CallReply> {
     })
 }
 
-/// As the function answered. What the schema says about several declarations,
-/// two of one name for one, is checked where they are put into the package,
-/// with those of the functions that heph has in itself.
+/// The outcome as the function answered it. The schema also has rules about
+/// several declarations together, such as no two with one name. Those are
+/// checked where the declarations are put into the package, in the same way as
+/// for heph's own functions.
 pub fn outcome_from_pb(r: pb::CallReply) -> anyhow::Result<FnOutcome> {
     let pb::CallReply {
         value,

@@ -76,7 +76,7 @@ fn a_declaration_crosses_and_what_is_absent_is_the_careful_answer() {
         let got = runner_decl_from_pb(sent(&runner_decl_to_pb(declared)));
         assert_eq!(got, declared);
     }
-    // The same as heph's trait has for a runner that says nothing.
+    // An absent field reads as the default of heph's trait.
     struct Silent;
     #[async_trait::async_trait]
     impl ExecRunner for Silent {
@@ -99,7 +99,7 @@ fn a_prepare_comes_back_as_it_was_sent() {
     let got = across(prepare());
     assert_eq!(got, prepare());
     assert_eq!(got.environment.addr.format(), "//tools:runner");
-    // As text too: -0.0 equals 0.0.
+    // Compared as text too, because -0.0 equals 0.0.
     assert_eq!(
         got.environment.config.to_string(),
         r#"{"a":"${read://x:y}","b":[null,true,{}],"e":1e+300,"f":3.0,"i":-9223372036854775808,"n":3,"t":0.1,"u":18446744073709551615,"z":-0.0}"#
@@ -129,7 +129,8 @@ fn an_environment_is_what_heph_tells_a_runner() {
     assert_eq!(why, "the address of the runner \"\"");
 }
 
-/// Another one is another variable, and would hide that heph lost it.
+/// heph drops these variables without an error, so it must not drop any other:
+/// nobody would see that one is lost.
 #[test]
 fn only_what_no_process_can_be_given_is_dropped() {
     let var = |key: &str| (OsString::from(key), OsString::from("v"));
@@ -143,8 +144,8 @@ fn only_what_no_process_can_be_given_is_dropped() {
         .expect("crosses");
 }
 
-/// A consumer's key covers the bytes of the `runner.json`, and of what
-/// crosses only `fingerprint` and `config` are in there.
+/// A consumer's key covers the bytes of the `runner.json`. Of the fields that
+/// cross, that file holds only `fingerprint` and `config`.
 #[test]
 fn the_fingerprint_crosses_to_the_byte_and_nothing_else_changes_it() {
     let file = |e: &Environment| {
@@ -198,7 +199,7 @@ fn a_number_of_a_config_is_in_the_arm_it_fits() {
     assert!(matches!(kind("3"), Kind::IntVal(3)));
     assert!(matches!(kind("9223372036854775808"), Kind::UintVal(_)));
     assert!(matches!(kind("3.0"), Kind::FloatVal(_)));
-    // The file has none.
+    // A `runner.json` without a `config` has null.
     assert!(matches!(kind("null"), Kind::NullVal(_)));
 
     let mut m = message();
@@ -213,7 +214,8 @@ fn a_number_of_a_config_is_in_the_arm_it_fits() {
     );
 }
 
-/// Not as today, where both arrive and each reader takes the one it likes.
+/// heph's own type can hold both, and two readers could then pick different
+/// ones. So only one crosses.
 #[test]
 fn the_later_of_two_variables_with_one_key_holds() {
     let mut twice = command();
@@ -235,7 +237,7 @@ fn the_later_of_two_variables_with_one_key_holds() {
 #[test]
 fn visible_dirs_cross_sorted_by_their_bytes() {
     let mut p = prepare();
-    // By their parts, "/a/b" would come first.
+    // Sorted by bytes. Sorted by path components, "/a/b" would come first.
     p.environment.visible_dirs = ["/a/b", "/a-b", "/a/b"].map(PathBuf::from).to_vec();
     let want = ["/a-b", "/a/b"].map(PathBuf::from).to_vec();
     assert_eq!(across(p).environment.visible_dirs, want);
@@ -392,7 +394,7 @@ fn a_route_that_breaks_a_rule_is_refused() {
         "HostEndpoint.kind is missing",
     );
 
-    // heph takes a call that failed for "unreachable".
+    // heph treats a failed call as "unreachable".
     refused(
         host_route_reply_from_pb(pb::HostRouteReply::default()),
         "HostRouteReply.route is missing",
@@ -411,7 +413,8 @@ fn a_run_asks_for_its_runner_by_the_input_that_stands_for_it() {
         path_suffix: Vec::new(),
         path_fallback: None,
     };
-    // No fallback is not an empty one, and neither has to be text.
+    // An absent fallback differs from an empty one. The suffix and the fallback
+    // need not be UTF-8.
     let raw = || OsString::from_vec(b"/a:/\xff".to_vec());
     for (path_suffix, path_fallback) in [
         (vec![], None),
@@ -459,7 +462,7 @@ fn no_secret_is_in_debug_output() {
         format!("{:?}", prepare_exec_to_pb(exec).expect("crosses")),
     ] {
         assert!(!shown.contains("sup3r"), "{shown}");
-        // As the generated messages would show its bytes.
+        // The same bytes, as the `Debug` of a generated message would print them.
         assert!(!shown.contains("115, 117, 112, 51, 114"), "{shown}");
     }
 }

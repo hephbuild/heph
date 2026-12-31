@@ -1,9 +1,9 @@
-//! One run of a target (`run.proto`): what `driver.run` is told, and how it
-//! ends. What crosses while it is under way is in [`attached`], and what it
-//! produces in [`artifact`].
+//! One run of a target (`run.proto`): what `driver.run` gets, and how the run
+//! ends. [`attached`] has what crosses during the run, and [`artifact`] has what
+//! the run produces.
 //!
-//! heph's own type for a run holds streams, clocks and hooks, which cross as
-//! the run object ([`Run::run`]) or not at all. [`Run`] holds the rest.
+//! heph's own type for a run holds streams, clocks and hooks. They cross as the
+//! run object ([`Run::run`]) or not at all. [`Run`] holds the rest.
 
 pub mod artifact;
 pub mod attached;
@@ -42,8 +42,8 @@ use std::path::{Path, PathBuf};
 
 // ---- Paths ----
 
-/// An absolute path in a text field. One that isn't UTF-8 fails: a path that
-/// was changed on the way names another file.
+/// An absolute path in a text field. A path that isn't UTF-8 fails, because a
+/// path that was changed to fit would name another file.
 pub(super) fn path_to_pb(path: &Path, field: &'static str) -> anyhow::Result<Option<String>> {
     let Some(text) = path.to_str() else {
         bail!("{field} is {path:?}, which is not UTF-8");
@@ -67,16 +67,16 @@ fn check_absolute(path: &str, field: &'static str) -> anyhow::Result<()> {
 
 // ---- What a run is told ----
 
-/// What `driver.run` is told.
+/// What `driver.run` gets.
 pub struct Run<'a> {
     pub request_id: Option<String>,
-    /// Whole on heph's side. What [`run_from_pb`] gives is for
-    /// [`RunDef::sent`](hplugin::driver::RunDef::sent) alone.
+    /// Complete on heph's side. The one that [`run_from_pb`] returns is only for
+    /// [`RunDef::sent`](hplugin::driver::RunDef::sent).
     pub target: Cow<'a, TargetDef>,
     /// Which of the call's references is heph's end of the run.
     pub run: u32,
-    /// `None` only with [`options`](Self::options): nothing of the run is
-    /// stored.
+    /// `None` only with [`options`](Self::options), because nothing of such a
+    /// run is stored.
     pub hashin: Option<String>,
     pub tree_root_path: PathBuf,
     pub sandbox_dir: PathBuf,
@@ -88,7 +88,7 @@ pub struct Run<'a> {
     pub credentials: Vec<CredentialMount>,
     pub templates: Vec<ResolvedTemplate>,
     pub allotment: Option<Allotment>,
-    /// `None`: a build's run.
+    /// `None` for the run of a build.
     pub options: Option<Options>,
 }
 
@@ -193,7 +193,7 @@ pub fn run_from_pb(r: pb::RunRequest) -> anyhow::Result<Run<'static>> {
     })
 }
 
-/// A build's run always has a key: without one, heph has lost it.
+/// The run of a build always has a key. A missing key there is a bug in heph.
 fn check_hashin(hashin: Option<&str>, options: Option<&Options>) -> anyhow::Result<()> {
     let Some(hashin) = hashin else {
         if options.is_none() {
@@ -214,8 +214,8 @@ fn check_hashin(hashin: Option<&str>, options: Option<&Options>) -> anyhow::Resu
     Ok(())
 }
 
-/// No build ever gets its caller's options: its outputs are cached, and no
-/// key covers them.
+/// A build never gets the options of its caller. Its outputs are cached, and no
+/// key covers the options.
 fn check_options(target: &TargetDef, options: Option<&Options>) -> anyhow::Result<()> {
     let Some(options) = options else {
         return Ok(());
@@ -226,7 +226,7 @@ fn check_options(target: &TargetDef, options: Option<&Options>) -> anyhow::Resul
             target.addr.format()
         );
     };
-    // `..`: that it is a terminal is all that counts here, `attached` converts its fields.
+    // `..` is right here, because only the variant matters. `attached` converts the fields.
     if matches!(options.stdio, attached::Stdio::Terminal { .. }) && !entrypoint.offers_pty {
         bail!(
             "RunOptions.terminal is there, and {} does not say `Entrypoint.offers_pty`",
@@ -238,29 +238,30 @@ fn check_options(target: &TargetDef, options: Option<&Options>) -> anyhow::Resul
 
 // ---- Inputs ----
 
-/// One artifact of an input, as the driver finds it: heph has unpacked it, so
-/// this has no content, where heph's own [`RunInput`] has one.
+/// One artifact of an input, as the driver finds it. heph has unpacked it, so
+/// this type has no content. heph's own [`RunInput`] has one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StagedInput {
     pub r#type: inputartifact::Type,
     pub origin_id: String,
     pub source_addr: Addr,
     pub filters: Vec<String>,
-    /// Without those of heph's that a field of `Input` says.
+    /// Without heph's own annotations, which are fields of `Input`.
     pub annotations: BTreeMap<String, String>,
     pub unpack_dir: PathBuf,
     pub entries: StagedEntries,
-    /// `None`: the key covers the target that made it and not its content
-    /// (`cache.key_on = "inputs"`), or not this input at all; or not known.
+    /// `None` if heph does not know the hash, or if the key does not cover the
+    /// content. The key then covers the target that made the input
+    /// (`cache.key_on = "inputs"`), or nothing of this input.
     pub hashout: Option<String>,
 }
 
-/// The list of an input's files, which says the same either way.
+/// The list of an input's files. Both forms hold the same entries.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StagedEntries {
-    /// A short one, in the message.
+    /// A short list, in the message.
     Inline(Vec<InputEntry>),
-    /// The records file that heph wrote a long one to.
+    /// The records file that heph wrote a long list to.
     File(PathBuf),
 }
 
@@ -296,8 +297,8 @@ fn staged_entries_from_pb(entries: pb::run_input::Entries) -> anyhow::Result<Sta
 }
 
 impl StagedInput {
-    /// `input` as it was put into the sandbox. The driver is shown the hash
-    /// that one linked into heph is told ([`RunInput::hashout`]).
+    /// `input` as it was put into the sandbox. The driver gets the same hash as a
+    /// driver that is linked into heph ([`RunInput::hashout`]).
     pub fn of(
         input: &RunInput,
         unpack_dir: PathBuf,
@@ -313,12 +314,12 @@ impl StagedInput {
         } = input);
         take_apart!(let InputArtifact {
             r#type,
-            // The input's own is the one that a driver finds it by.
+            // A driver finds the input by the `origin_id` of the input, not by this one.
             origin_id: _,
             content: _,
         } = artifact);
-        // Most drivers never read it, so one that heph can't tell doesn't fail
-        // the run.
+        // Most drivers never read the hash, so a hash that heph can't compute
+        // doesn't fail the run.
         let hashout = input.hashout().ok().flatten();
         Ok(Self {
             r#type: *r#type,
@@ -333,14 +334,15 @@ impl StagedInput {
     }
 }
 
-/// `Input.annotations` for an input that has `annotations` in heph. Asked of
-/// the function that makes the def's, so the two never say different things.
+/// `Input.annotations` for an input that has `annotations` in heph. The function
+/// that converts the inputs of a def computes it, so the two always agree.
 fn free_annotations(
     addr: &Addr,
     annotations: &BTreeMap<String, String>,
 ) -> anyhow::Result<BTreeMap<String, String>> {
-    // Hashed and runtime, as whatever is staged may be: a scratch directory
-    // or a credential is neither, so one of those among the inputs fails.
+    // Both flags are set, which is allowed for any input that is staged. A
+    // scratch directory or a credential may have neither flag, so one of those
+    // among the inputs fails.
     let staged = made!(Input::standard(
         r#ref: addr.clone().into(),
         mode: InputMode::Standard,
@@ -447,8 +449,9 @@ fn scratch_mount_from_pb(m: pb::ScratchMount) -> anyhow::Result<ScratchMount> {
     } = m;
     Ok(made!(ScratchMount::new(
         addr: from_msg(addr, "ScratchMount.addr", addr_from_pb)?,
-        // As its author wrote it, or empty for one that is linked nowhere. heph checked it when it read
-        // the scratch target: a refusal here could never be taken back in a plugin that is built.
+        // The path is as its author wrote it, or empty if the directory is linked nowhere. heph
+        // checked it when it read the scratch target. A check here would stay forever in each
+        // built plugin.
         path: required(path, "ScratchMount.path")?,
         env: not_empty(env, "ScratchMount.env")?,
         dir: path_from_pb(dir, "ScratchMount.dir")?,
@@ -526,7 +529,7 @@ fn allotment_from_pb(a: pb::Allotment) -> anyhow::Result<Allotment> {
         pools,
         __buffa_unknown_fields: _,
     } = a;
-    // Not the pools' names, whose rule is heph's and may loosen.
+    // The names of the pools are not checked here, because heph owns that rule and may loosen it.
     check_amounts(&pools)?;
     Ok(Allotment::new(pools))
 }
@@ -536,7 +539,7 @@ fn check_amounts(pools: &BTreeMap<String, String>) -> anyhow::Result<()> {
         bail!("Allotment.pools has no `cpu`");
     }
     for (pool, amount) in pools {
-        // A pool of which the run got nothing isn't there, so 0 is none.
+        // A pool of which the run got nothing is left out, so 0 is not a valid amount.
         if amount.starts_with('0')
             || amount.is_empty()
             || !amount.bytes().all(|b| b.is_ascii_digit())
@@ -549,7 +552,7 @@ fn check_amounts(pools: &BTreeMap<String, String>) -> anyhow::Result<()> {
 
 // ---- How it ended ----
 
-/// How a run ended that got as far as to say so.
+/// How a run ended, if the plugin sent a reply.
 pub enum Ended {
     Passed(RunResponse),
     Failed(Failed),
@@ -558,9 +561,9 @@ pub enum Ended {
 /// A run that failed.
 pub struct Failed {
     pub error: anyhow::Error,
-    /// How the target's process ended, if that is the failure. heph decides
-    /// by this and not by an exit somewhere in `error`: that can be the exit
-    /// of another program that the driver ran.
+    /// How the target's process ended, if that is the failure. heph decides by
+    /// this field and not by an exit somewhere in `error`. That exit can belong
+    /// to another program that the driver ran.
     pub exit: Option<Exit>,
     pub artifacts: Vec<OutputArtifact>,
 }
@@ -572,8 +575,8 @@ pub fn run_output_to_pb(r: &RunResponse) -> anyhow::Result<pb::RunReply> {
         sandbox_cleanup,
         sandbox_guards,
     } = r);
-    // They are heph's, which made the sandbox. Left out without a word, what
-    // they are for would never happen.
+    // Only heph makes the sandbox of a run that crosses, so only heph has these.
+    // Without this error, the cleanup would silently never happen.
     if sandbox_cleanup.is_some() || !sandbox_guards.is_empty() {
         bail!("the run made a sandbox of its own, which does not cross");
     }
@@ -586,8 +589,8 @@ pub fn run_output_to_pb(r: &RunResponse) -> anyhow::Result<pb::RunReply> {
     })))
 }
 
-/// The reply for a run that failed with `error`, from the plugin's side. An
-/// artifact that can't cross is left out: the error still says what failed.
+/// The plugin's reply for a run that failed with `error`. An artifact that can't
+/// cross is left out, and the error still says what failed.
 pub fn run_failure_to_pb(error: &anyhow::Error, features: &Features) -> pb::RunReply {
     let artifacts = hplugin::error::failure_artifacts(error)
         .map(|kept| output_artifacts_that_cross(&kept.0, output_artifact_to_pb))
@@ -607,8 +610,8 @@ fn reply(outcome: pb::run_reply::Outcome) -> pb::RunReply {
     }
 }
 
-/// The error of a failure is as it came: whoever made the call puts it
-/// through [`failed_call`](super::diag::errors::failed_call), like any other.
+/// The error of a failure is returned as it came. The caller passes it through
+/// [`failed_call`](super::diag::errors::failed_call), like any other error.
 pub fn run_reply_from_pb(r: pb::RunReply, features: &Features) -> anyhow::Result<Ended> {
     use pb::run_reply::Outcome;
     let pb::RunReply {
@@ -637,7 +640,7 @@ fn run_output_from_pb(o: pb::RunOutput) -> anyhow::Result<RunResponse> {
     }
     let mut host_paths: Vec<HostPath> = each(host_paths, "RunOutput.host_paths", |sent| {
         let path = HostPath::new(&sent)?;
-        // heph's own type takes a `/` off the end, and there is none here.
+        // heph's own type removes a `/` at the end. The message must not have one.
         if path.as_str() != sent {
             bail!("{sent:?} has an empty part");
         }

@@ -38,25 +38,26 @@ fn a_call_goes_there_and_back() {
     assert_eq!(error.to_string(), "another address");
 }
 
-/// Beside buffa's box for the address on each side, nothing: no buffer, no counter, no list.
+/// The two allocations are buffa's box for the address, one on each side. The session itself
+/// allocates nothing: no buffer, no counter, no list.
 #[test]
 fn a_call_allocates_only_its_message() {
     let root =
         line().serve(|arrived| arrived.call::<NoteDep>(|_, _| Ok(pb::NoteDepReply::default())));
     let connection = connect(root.into_object(), Arc::new(Nothing));
     let deps = executor::Handle::new(line().root(connection.peer()));
-    // The first one makes the buffer.
+    // The first call makes the buffer, so it is not counted.
     deps.note_dep(dep("dep")).expect("a reply");
     let (count, reply) = allocations(|| deps.note_dep(dep("dep")));
     reply.expect("a reply");
     assert_eq!(count, 2);
 }
 
-/// The handler has begun before anybody polls, and the caller's waker still wakes it: the first poll,
-/// which nobody waits for, loses no wake-up.
+/// The handler begins before the caller polls. Nobody waits for that first poll, but no wake-up is
+/// lost: the caller's waker is woken when the handler can go on.
 #[test]
 fn a_started_op_begins_at_once() {
-    // The waker of each poll that found nothing to answer with yet.
+    // The waker of each poll that had no answer yet.
     let polls = Arc::new(Mutex::new(Vec::<Waker>::new()));
     let open = Arc::new(AtomicBool::new(false));
     let (polled, opened) = (polls.clone(), open.clone());
@@ -91,7 +92,7 @@ fn a_started_op_begins_at_once() {
     assert_eq!(&bytes.expect("its bytes")[..], b"content");
 }
 
-/// Whether anybody was woken.
+/// A waker that records whether it was woken.
 #[derive(Default)]
 struct Woken(AtomicBool);
 
@@ -101,8 +102,8 @@ impl Wake for Woken {
     }
 }
 
-/// One that has its answer at once is no future any more when the caller gets it: it is dropped by
-/// then, whatever the caller does.
+/// When the handler answers at once, its future is dropped before the caller gets the op, whatever the
+/// caller does with the op.
 #[test]
 fn an_op_that_is_done_at_once_keeps_nothing() {
     let held = Arc::new(());
@@ -123,9 +124,9 @@ fn an_op_that_is_done_at_once_keeps_nothing() {
     assert_eq!(&block_on(read).expect("its bytes")[..], b"content");
 }
 
-/// What a started op takes, all of it the link's: the served future, the one that crosses, the owner
-/// of a reply that is not empty, and the signal that the caller can cancel with. A raw payload is
-/// not copied.
+/// The link makes all four allocations of a started op: the served future, the future that crosses,
+/// the owner of a reply that is not empty, and the signal for a cancel by the caller. A raw payload
+/// is not copied.
 #[test]
 fn a_start_allocates_four_times() {
     static CONTENT: [u8; 4096] = [7; 4096];

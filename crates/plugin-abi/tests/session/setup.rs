@@ -54,7 +54,8 @@ pub fn block_on<F: Future>(future: F) -> F::Output {
     }
 }
 
-/// Leaves the caller's `start`, inside which a served op may not call the other side.
+/// Is ready on the second poll, so the code after it runs outside the caller's `start`. Inside
+/// `start`, a served op may not call the other side.
 pub async fn polled_again() {
     let mut first = true;
     std::future::poll_fn(|_| match std::mem::take(&mut first) {
@@ -64,7 +65,7 @@ pub async fn polled_again() {
     .await;
 }
 
-/// Without `create`, so that a line with no handshake may use it like any other op.
+/// Names no op as `create`, so that a line without a handshake may use `create` like any other op.
 pub static SCHEMA: Schema = Schema {
     create: 0,
     features: features::ALL,
@@ -86,7 +87,7 @@ pub fn line_with(off: &[&Feature], limits: &Limits) -> Line {
     Line::new(&SCHEMA, number, without(off), without(off), limits)
 }
 
-/// Of two builds of today that agreed on this number, with every feature that it has.
+/// The line of two current builds that agreed on this number, with every feature that it has.
 pub fn line_at(number: u32) -> Line {
     line_of(&SCHEMA, number)
 }
@@ -135,7 +136,7 @@ pub fn connect(plugin: Arc<dyn Object>, heph: Arc<dyn Object>) -> Connection {
 pub struct Nothing;
 impl Object for Nothing {}
 
-/// Objects, and how many of them somebody still holds.
+/// Makes objects, and counts how many of them are still held.
 #[derive(Default)]
 pub struct Objects(Arc<()>);
 
@@ -161,7 +162,7 @@ impl Objects {
         (0..count).map(|_| self.own(line)).collect()
     }
 
-    /// For whatever holds it to be counted.
+    /// Whatever holds the result is counted, too.
     pub fn hold(&self) -> Arc<()> {
         self.0.clone()
     }

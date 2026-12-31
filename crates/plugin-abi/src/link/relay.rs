@@ -30,7 +30,7 @@ pub fn pass_on(to: Arc<Remote>, error: ErrorEncoder) -> Arc<dyn Object> {
 }
 
 /// Passes on to the root of another connection: a guest's. `open` is dropped with what this returns, so
-/// put there what ends the guest, its [`Connection`](super::Connection) for one.
+/// put there what ends the guest, for example its [`Connection`](super::Connection).
 pub fn pass_on_to(
     peer: Peer,
     open: impl Send + Sync + 'static,
@@ -54,15 +54,15 @@ enum To {
         _open: Box<dyn Any + Send + Sync>,
     },
     Shared(Arc<Remote>),
-    /// It came in a message. Each reference gets a [`PassesOn`] of its own, also to the same object. So
-    /// that one alone has it, and can give it back.
+    /// It came in a message. Each reference gets a [`PassesOn`] of its own, even when two are to the same
+    /// object. So that [`PassesOn`] is the only owner of the reference, and can give it back.
     Sent(Remote),
 }
 
 impl Object for PassesOn {
-    /// It may be a one-way op, and only its sender knows. So the sender alone is held to what may be
-    /// sent from where: this thread can be inside a call of the side that it goes on to, and from there
-    /// a one-way op may be sent.
+    /// Only the sender knows whether this is a one-way op, so only the sender's end checks what may be
+    /// sent from where. The relay does not check. This thread can be inside a call of the side that the
+    /// op goes on to, and from there a one-way op may be sent.
     fn call(&self, op: u32, request: Request<'_>, _: Peer) -> Outcome {
         let refs = passed(request.refs, self.error)?;
         let (conn, id) = match &self.to {
@@ -107,8 +107,9 @@ impl Future for Passing {
     type Output = Outcome;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Outcome> {
-        // Whoever cancels polls next, without a wake, so nothing here waits for a cancel. Each one is an
-        // allocation of its own, and `told` keeps the last one's from being used for the next.
+        // Whoever cancels polls next, without a wake, so nothing here waits for a cancel. Each cancel is
+        // an allocation of its own, so the pointer tells two of them apart. `told` keeps the last one
+        // alive, so that the next one cannot get the same address.
         if let Some(why) = self.cancel.why()
             && !(self.told.as_ref()).is_some_and(|told| Arc::ptr_eq(told, &why))
         {
@@ -154,8 +155,8 @@ fn passed(refs: Refs, error: ErrorEncoder) -> Result<Refs, Refusal> {
     })
 }
 
-/// What `object` passes on to, to go back to where it is from. `None`: it passes on to nothing that was
-/// sent, or a call of it still runs, and whoever gives an object back may have none.
+/// What `object` passes on to, to go back to where it is from. `None` if it passes on to nothing that was
+/// sent, or if a call of it still runs: an object may not be given back during a call of it.
 fn given_back(object: Arc<dyn Object>) -> Option<Remote> {
     let object: Arc<dyn Any + Send + Sync> = object;
     let object = object.downcast::<PassesOn>().ok()?;

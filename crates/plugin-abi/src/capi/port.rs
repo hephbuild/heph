@@ -76,8 +76,8 @@ pub(super) unsafe extern "C" fn release(ctx: *mut c_void, obj: u64) {
     }
 }
 
-/// `None`: the message's memory cannot exist. The rules rule that out, so any
-/// answer will do that reads nothing.
+/// `None`: the message's memory cannot exist. The header's rules forbid such a
+/// message, so any answer is right that does not read it.
 ///
 /// # Safety
 /// `req` points at a request that stays valid during `'a`.
@@ -155,15 +155,16 @@ pub(super) unsafe extern "C" fn drop_over(_: *mut c_void) {}
 macro_rules! slot {
     ($vt:expr, $member:ident) => {
         // SAFETY: `$vt` is a live table of at least the first version: a port's is
-        // checked at the connect, a future's is so by rule "Growth". Only this
-        // slot is read, through a raw pointer.
+        // checked at the connect, and rule "Growth" says it of a future's. Only
+        // this slot is read, through a raw pointer.
         unsafe { (&raw const (*$vt).$member).read() }
     };
 }
 
 /// The size of the first version's `heph_port_vt`, below which a port is broken.
-/// It never changes, so it is not the size of the table in this header: against
-/// that, a heph with a function more would refuse every plugin built before.
+/// It never changes, so it is not the size of the table in this header. With
+/// that size, a heph whose header has one more function would refuse every
+/// plugin built before it.
 pub(super) const FIRST_PORT_SIZE: usize = offset_of!(HephPortVt, release) + size_of::<usize>();
 
 /// The other side's port. The first version's functions are read once: a table
@@ -239,8 +240,8 @@ impl Transport for PeerPort {
     }
 
     fn notify(&self, obj: u64, op: u32, data: &[u8]) {
-        // A one-way op is a `call` whose reply says nothing. If it says something
-        // all the same, dropping it frees it.
+        // A one-way op is a `call` whose reply is empty. If the reply is not
+        // empty, the drop frees it.
         drop(self.call(obj, op, data, &[]));
     }
 

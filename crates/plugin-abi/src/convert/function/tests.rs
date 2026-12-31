@@ -95,7 +95,7 @@ fn call() -> Call {
     }
 }
 
-/// Everything of a signature: [`FnSignature`] can't be compared.
+/// Everything in a signature, as text, because [`FnSignature`] can't be compared.
 fn shown(s: &FnSignature) -> String {
     format!("{s:?}")
 }
@@ -276,7 +276,7 @@ fn an_outcome_that_breaks_a_rule_is_refused() {
         received(|m| m.states.iter_mut().for_each(|s| s.provider = None)),
         "CallReply.states[0]: DeclaredState.provider is missing",
     );
-    // Null is what an absent one is.
+    // An explicit null is the same as an absent value.
     let null = received(|m| {
         for t in &mut m.targets {
             t.transitive = value_to_pb(&Value::Null(), NONE).expect("null").into();

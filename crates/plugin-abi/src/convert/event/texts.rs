@@ -1,4 +1,4 @@
-//! The words of an event, in which a secret can stand.
+//! The texts of an event that can hold a secret.
 
 use super::fields;
 use crate::protocol::pb;
@@ -7,12 +7,15 @@ use pb::cache_outcome::{Miss, Outcome};
 use pb::selection_incomplete::{Example, Gap};
 use pb::target_end::{self, Cancelled, Skipped, outcome::Kind as End};
 
-/// Every text of `event` that heph takes secrets out of, whoever wrote it. An event has none unless
+/// Every text of `event` that heph removes secrets from, whoever wrote it. An event has none unless
 /// something went wrong.
 ///
-/// A hook looks things up by the rest, so that stays as it is: addresses, the names of what the user has
-/// configured (a pool, a driver, a provider, a cache, an output group), and the paths of a failed run's
-/// log and outputs, which heph made.
+/// The other texts stay as they are, because a hook looks things up by them:
+///
+/// - addresses;
+/// - the names of what the user has configured (a pool, a driver, a provider, a cache, an output
+///   group);
+/// - the paths of a failed run's log and outputs, which heph made.
 pub fn texts_mut(event: &mut pb::BuildEvent) -> Vec<&mut String> {
     let fields!(pb::BuildEvent {
         at_unix_ms: _,

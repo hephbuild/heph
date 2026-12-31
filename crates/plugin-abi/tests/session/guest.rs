@@ -1,7 +1,7 @@
-//! Two sessions over one connection: a guest's beside its host's.
+//! Two sessions over one connection: the session of a guest beside the session of its host.
 //!
-//! The toy protocol has no host. `driver.parse` on the host's root brings it heph's root for a guest,
-//! and `executor.result` gives heph the guest's.
+//! The toy protocol has no ops for a host, so two others stand in on the host's root. `driver.parse`
+//! brings the host heph's root for a guest, and `executor.result` gives heph the guest's root.
 
 use super::create::{SHUT, create, reply, request};
 use super::features;
@@ -27,7 +27,7 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// A host that carries whatever its own link does.
+/// A host that carries everything that its own link carries.
 fn over() -> Over<'static> {
     Toy::over(Link::C { layer: 1 })
 }
@@ -40,9 +40,9 @@ type Opens = Box<dyn FnOnce(Remote) -> anyhow::Result<link::Answer> + Send>;
 struct Hosting {
     /// How it opens the next guest.
     next: Mutex<Option<Opens>>,
-    /// The root of the one that it has opened.
+    /// The root of the guest that it has opened.
     root: Mutex<Option<Own>>,
-    /// Calls of its own root.
+    /// How many calls its own root got.
     called: AtomicUsize,
 }
 
@@ -101,7 +101,7 @@ struct Host {
     sides: Sides,
     open: Arc<Open>,
     plugin: Arc<Hosting>,
-    /// Calls of heph's root for the host.
+    /// How many calls heph's root for the host got.
     heph_called: Arc<AtomicUsize>,
 }
 
@@ -183,7 +183,8 @@ impl Host {
         create(self.handshake(guest).expect("a handshake")).expect("a guest")
     }
 
-    /// The host's own session goes on, and nothing of a guest is left in its connection.
+    /// Checks that the host's own session still works, and that no guest left anything in its
+    /// connection.
     #[track_caller]
     fn is_fine(&self) {
         call(&self.open.root()).expect("the host answers");
@@ -194,10 +195,10 @@ impl Host {
 /// What both ends of a guest's session did.
 #[derive(Default)]
 struct Seen {
-    /// Calls of heph's root for the guest, and of the guest's root.
+    /// How many calls heph's root for the guest got, and how many the guest's root got.
     heph: AtomicUsize,
     guest: AtomicUsize,
-    /// The other side's root, as the last call showed it to each.
+    /// For each side, the other side's root, as the last call showed it.
     hephs_root: Mutex<Option<Remote>>,
     guests_root: Mutex<Option<Remote>>,
     /// The protocol number that the guest's plugin was served with.
@@ -221,7 +222,7 @@ impl Seen {
     }
 }
 
-/// Tells of its end.
+/// Records its name in `Seen::ended` when it is dropped.
 struct Told(&'static str, Arc<Seen>);
 impl Drop for Told {
     fn drop(&mut self) {
@@ -263,7 +264,7 @@ impl Guest {
         session::refuse(&self.sides.plugin, "it does not fit").into()
     }
 
-    /// The guest's root, which calls heph's within `create`.
+    /// The guest's root. It calls heph's root inside `create`.
     fn plugin(&self) -> impl Fn(Arrived<'_>) -> Answer + Send + Sync + 'static {
         let (seen, hooks, held) = (
             self.seen.clone(),
@@ -320,13 +321,13 @@ impl Guest {
     }
 }
 
-/// Both older and newer than its host, over the same connection at the same time.
+/// One guest is older than its host and one is newer. Both run over the same connection at once.
 #[test]
 fn a_guest_has_its_own_agreement() {
     let host = Host::open(Sides::new(1..=15, 1..=12));
     let old = Guest::new(Sides::new(1..=15, 3..=9));
     let mut sides = Sides::new(1..=15, 1..=15);
-    // One that the host's session has.
+    // The host's session has this feature.
     sides.heph.provides.retain(|name| name != "target.timeout");
     let new = Guest::new(sides);
     let guests = [&old, &new].map(|guest| host.guest(guest));
@@ -343,7 +344,7 @@ fn a_guest_has_its_own_agreement() {
     assert_eq!(told(&new_open), (15, true, false));
     let served = |guest: &Guest| guest.seen.number.load(Ordering::Relaxed);
     assert_eq!((served(&old), served(&new)), (9, 15));
-    // What a guest's message brings is on the guest's line, not on the host's.
+    // An object that a guest's message brings belongs to the guest's line, not to the host's.
     let hooks = [&mut old_refs, &mut new_refs].map(|refs| refs.take(Some(0)).expect("a hook"));
     assert_eq!(hooks.each_ref().map(|hook| hook.terms().number), [9, 15]);
     let has_timeout = |hook: &Remote| hook.terms().features.has(&features::TARGET_TIMEOUT);
@@ -357,13 +358,14 @@ fn a_guest_has_its_own_agreement() {
     host.is_fine();
 }
 
-/// On both sides, and from a handle that was kept.
+/// Each side of a guest's session reaches the other side's root of that session, also through a handle
+/// that it kept.
 #[test]
 fn a_guest_calls_its_own_root() {
     let (host, one, two) = (Host::newest(), Guest::newest(), Guest::newest());
     let (one_open, _one_refs) = host.guest(&one);
     let (two_open, _two_refs) = host.guest(&two);
-    // Within `create`.
+    // Each guest called heph once inside `create`.
     assert_eq!((one.seen.calls(), two.seen.calls()), ((1, 0), (1, 0)));
     let (hephs, guests) = one.seen.roots();
     call(&hephs).expect("heph answers");
@@ -373,12 +375,13 @@ fn a_guest_calls_its_own_root() {
     assert_eq!((one.seen.calls(), two.seen.calls()), ((2, 2), (1, 0)));
     call(&two_open.root()).expect("the guest answers");
     assert_eq!((one.seen.calls(), two.seen.calls()), ((2, 2), (1, 1)));
-    // Nothing of it got to the host, nor to heph's root for that one.
+    // None of these calls reached the host's root, or heph's root for the host.
     assert_eq!(host.plugin.called.load(Ordering::Relaxed), 0);
     assert_eq!(host.heph_called.load(Ordering::Relaxed), 0);
 }
 
-/// Each side has a handle to the other's root, and to an object, for longer than the guest is there.
+/// Each side keeps a handle to the other side's root after the guest has ended. heph also keeps one to
+/// an object of the guest.
 #[test]
 fn a_late_call_of_an_ended_guest_is_answered() {
     let (host, guest) = (Host::newest(), Guest::newest());
@@ -393,10 +396,10 @@ fn a_late_call_of_an_ended_guest_is_answered() {
         let started = late.start::<Parse>((pb::ParseRequest::default(), Refs::default()));
         assert_eq!(block_on(started).expect_err("too late").to_string(), ENDED);
     }
-    // The hook keeps the roots, and heph answers for itself that it is over.
+    // The hook keeps the roots alive, so heph itself answers that the guest has ended.
     assert_eq!(told(&hephs).to_string(), ENDED);
     drop(hook);
-    // From here on nothing gets to the link, whose ids may not be called any more.
+    // The roots have ended, so their ids may not be called. From here on nothing reaches the link.
     let gone = |error: anyhow::Error| matches!(error.downcast_ref(), Some(Failure::Gone));
     assert!(gone(told(&hephs)));
     let started = hephs.start::<Parse>((pb::ParseRequest::default(), Refs::default()));
@@ -404,7 +407,7 @@ fn a_late_call_of_an_ended_guest_is_answered() {
     let log = hephs.notify::<Log>(pb::LogRequestView::default());
     log.expect("a one-way op is lost without a word");
 
-    // Nor can heph take what came with a reply.
+    // heph cannot take an object that came with a reply either.
     let (open, mut refs) = untaken;
     drop(open);
     let late = refs.take(Some(0)).expect_err("it has ended");
@@ -414,7 +417,8 @@ fn a_late_call_of_an_ended_guest_is_answered() {
     host.is_fine();
 }
 
-/// It has a reference of its own to that root, which heph can't take from it.
+/// The host has its own reference to heph's root for the guest, and heph cannot take it back. So heph
+/// must refuse the calls that come through it.
 #[test]
 fn a_host_that_keeps_hephs_root_reaches_nothing() {
     let (host, guest) = (Host::newest(), Guest::newest());
@@ -448,7 +452,8 @@ fn a_host_that_keeps_hephs_root_reaches_nothing() {
     host.is_fine();
 }
 
-/// heph's own objects, which the guest's plugin holds, have no part in the order.
+/// The guest's root ends after the guest's other objects. An object of heph's that the guest's plugin
+/// still holds does not delay it.
 #[test]
 fn the_root_goes_last() {
     let (host, guest) = (Host::newest(), Guest::newest());
@@ -469,7 +474,7 @@ fn the_root_goes_last() {
     assert!(ended().is_empty(), "{:?}", ended());
     drop(hook);
     assert_eq!(ended(), ["hook", "root"]);
-    // heph's root for the guest has gone as well, though a task of the guest's still has an object.
+    // heph's root for the guest has ended too, although the guest still holds an object of heph's.
     guest.is_gone();
     assert_eq!(executors.held(), 1);
     drop(locked(&guest.seen.kept).take());
@@ -477,7 +482,8 @@ fn the_root_goes_last() {
     host.is_fine();
 }
 
-/// Wherever the two are dropped, the last one ends the root, behind its own object.
+/// Two threads drop the connection and the hook at once. The last drop ends the root, and always after
+/// the hook.
 #[test]
 fn the_root_goes_last_from_two_threads() {
     let host = Host::newest();
@@ -502,8 +508,8 @@ fn the_root_goes_last_from_two_threads() {
     host.is_fine();
 }
 
-/// A thread of the guest's calls heph all the while. Each call has an answer, and after one that says
-/// that it is over there is no other.
+/// A thread of the guest calls heph while the guest ends. Each call gets an answer. After the first
+/// call that is refused, every later call is refused.
 #[test]
 fn a_guest_may_end_while_it_calls() {
     let host = Host::newest();
@@ -515,7 +521,7 @@ fn a_guest_may_end_while_it_calls() {
         std::thread::scope(|scope| {
             let caller = scope.spawn(move || {
                 while call(&hephs).is_ok() {
-                    // Nobody may listen any more.
+                    // The receiver may already be dropped.
                     let _sent = calling.send(());
                 }
                 call(&hephs).expect_err("it is over for good");
@@ -524,7 +530,7 @@ fn a_guest_may_end_while_it_calls() {
             drop(opened);
             let at_the_end = guest.seen.calls();
             caller.join().expect("it ends by itself");
-            // One can have been let in just before.
+            // One call can have been accepted just before the end.
             let after = guest.seen.calls().0 - at_the_end.0;
             assert!(after <= 1, "{after} calls came after the end");
         });
@@ -546,7 +552,7 @@ fn a_host_stays_for_as_long_as_its_guest() {
     assert_eq!(sides.roots.held(), 0);
 }
 
-/// Before there is an `Open`, it is the handshake that ends the guest.
+/// While there is no `Open` yet, the handshake ends the guest.
 #[test]
 fn a_guest_whose_create_fails_is_shut() {
     let (host, guest) = (Host::newest(), Guest::newest());
@@ -582,7 +588,7 @@ fn a_guest_that_does_not_fit_is_refused() {
     host.is_fine();
 }
 
-/// What the host says is not lost on the way, and neither the guest nor the link is blamed.
+/// The error keeps what the host said, and blames neither the guest nor the link.
 #[test]
 fn a_host_that_fails_to_open_is_named() {
     let (host, guest) = (Host::newest(), Guest::newest());

@@ -1,32 +1,32 @@
-//! heph's own Rust types to and from the messages of the plugin protocol
-//! ([`crate::protocol::pb`]), as its newest number has them. What lies between
-//! two numbers is in `src/revs`, and a message of an older one has been through
-//! it before it gets here. Both sides of a connection use these; none of them
-//! needs a session.
+//! Converts heph's own Rust types to and from the messages of the plugin
+//! protocol ([`crate::protocol::pb`]) at its newest protocol number. The
+//! conversions between two numbers are in `src/revs`. A message of an older
+//! number goes through them before it gets here. Both sides of a connection use
+//! these functions, and none of them needs a session.
 //!
-//! What each message means, and what its absent fields mean, is said once, in
-//! `proto/protocol/*.proto`. The functions here hold to it:
+//! `proto/protocol/*.proto` says what each message means, and what its absent
+//! fields mean. The functions here follow these rules:
 //!
 //! - **A forgotten field does not compile.** Both types are taken apart without
-//!   `..` and built without a default, so a field that is new on either side
-//!   stops the build here until somebody decides how it crosses. An enum's
-//!   arms are listed for the same reason.
-//! - **Nothing is guessed.** What the schema requires and the message lacks, a
-//!   value that is not known, and a number out of range are errors that name
-//!   the field as `Message.field`.
-//! - **What goes out and comes back is equal**, to the byte wherever a cache
-//!   key covers it. Every map of a message is sorted by its keys.
+//!   `..` and built without a default. So a new field on either side stops the
+//!   build here until somebody decides how it crosses. The arms of an enum are
+//!   listed for the same reason.
+//! - **Nothing is guessed.** A required field that is missing, a value that is
+//!   not known, and a number out of range are errors. Each error names the field
+//!   as `Message.field`.
+//! - **A value that goes out and comes back is equal.** It is equal to the byte
+//!   wherever a cache key covers it. Every map of a message is sorted by its keys.
 //!
-//! A message holds an unknown field or an arm of a feature that is off only
-//! where nobody has checked it: that is [`crate::codec::Message::incoming`]'s
-//! work, which the session does before anything here runs.
+//! These functions do not look for unknown fields, or for arms of a feature that
+//! is off. The session checks for them with [`crate::codec::Message::incoming`]
+//! before anything here runs.
 //!
-//! In a plugin author's build heph's types are `#[non_exhaustive]`, and nothing
-//! here may take one apart without `..` or build one with a literal.
-//! `take_apart!`, `variant!` and `made!` do so there, and in heph's own build,
-//! with the feature `in-tree`, they hold to the first rule above. A `match` has an arm for the
-//! rest under `cfg(not(feature = "in-tree"))`, which is never reached: whoever
-//! adds a variant has built this with the feature.
+//! In a plugin author's build heph's types are `#[non_exhaustive]`, so code here
+//! cannot take one apart without `..` or build one with a literal.
+//! `take_apart!`, `variant!` and `made!` handle that build. In heph's own build,
+//! which has the feature `in-tree`, they enforce the first rule above. A `match`
+//! has an arm for the rest under `cfg(not(feature = "in-tree"))`. That arm is
+//! never reached, because whoever adds a variant builds this with the feature.
 
 /// `let Type { every, field } = value;`
 macro_rules! take_apart {
@@ -38,7 +38,7 @@ macro_rules! take_apart {
     };
 }
 
-/// The pattern `Enum::Variant { every, field }`. A variant is made by its
+/// The pattern `Enum::Variant { every, field }`. To build a variant, call its
 /// constructor, which names every field too.
 #[cfg(feature = "in-tree")]
 macro_rules! variant {
@@ -56,9 +56,9 @@ macro_rules! variant {
 /// `Type { every: field }`, made by the constructor `Type::new(every: field)`
 /// and then `{ the: others }`.
 ///
-/// It proves that each field is named, and not that an argument fills the
-/// field whose name it has here: two of one type can be swapped, and only a
-/// round trip shows that.
+/// It proves that each field is named. It does not prove that an argument fills
+/// the field whose name it has here. Two arguments of one type can be swapped,
+/// and only a round trip shows that.
 macro_rules! made {
     (@value $field:ident) => { $field };
     (@value $field:ident $value:expr) => { $value };
@@ -128,8 +128,8 @@ fn from_msg<T: Default, P: ProtoBox<T>, U>(
 }
 
 /// The rule for every relative path of the schema (the header of
-/// `value.proto`), except that a directory's may end in a `/`: the caller
-/// takes that one off first.
+/// `value.proto`). The path of a directory may end in a `/`, which the caller
+/// removes first.
 fn check_relative(path: &str, field: &'static str) -> anyhow::Result<()> {
     if path.split('/').any(|part| matches!(part, "" | "." | "..")) {
         bail!("{field} is {path:?}, and a relative path has no empty part, no `.` and no `..`");
@@ -137,10 +137,10 @@ fn check_relative(path: &str, field: &'static str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The rule for a path that an author may have written: relative, and never out
-/// of the workspace. `./x`, `a//b`, `a/../b` and `x/` pass, and cross as they
-/// are, since a key may hold the text. heph judges them the same way when it
-/// collects them (`check_declared_path` of `driver-support`).
+/// The rule for a path that an author may have written: it is relative and never
+/// leaves the workspace. `./x`, `a//b`, `a/../b` and `x/` pass. They cross
+/// unchanged, because a key may hold the text. heph applies the same rule when it
+/// collects the files (`check_declared_path` of `driver-support`).
 fn check_inside(path: &[u8], field: &'static str) -> anyhow::Result<()> {
     let mut depth = Some(0_usize);
     for part in path.split(|b| *b == b'/') {
@@ -159,14 +159,14 @@ fn check_inside(path: &[u8], field: &'static str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// What a missing field says, and so an enum's value 0, which "means nothing
-/// and fails the call, exactly as an absent value does".
+/// The error for a missing field. An enum's value 0 gets the same error, because
+/// the schema treats it as an absent value.
 fn missing(field: &'static str) -> String {
     format!("{field} is missing")
 }
 
-/// A closed value that this build knows. The caller's match still has the arm
-/// for the enum's 0, and answers it with [`missing`].
+/// A value of a closed enum that this build knows. The caller's `match` still has
+/// an arm for the enum's value 0, and answers it with [`missing`].
 pub(crate) fn known<E: Enumeration>(v: EnumValue<E>, field: &'static str) -> anyhow::Result<E> {
     match v {
         EnumValue::Known(e) => Ok(e),
@@ -174,7 +174,7 @@ pub(crate) fn known<E: Enumeration>(v: EnumValue<E>, field: &'static str) -> any
     }
 }
 
-/// A closed value that the schema requires.
+/// A value of a closed enum that the schema requires.
 fn required_enum<E: Enumeration>(
     v: Option<EnumValue<E>>,
     field: &'static str,
@@ -182,15 +182,16 @@ fn required_enum<E: Enumeration>(
     known(required(v, field)?, field)
 }
 
-/// A text whose empty form is heph's way to say "none", where the schema's is
-/// to leave it out.
+/// For a text that is empty in heph's type when there is none. The schema leaves
+/// the field out instead.
 fn unless_empty(s: &str) -> Option<String> {
     (!s.is_empty()).then(|| s.to_owned())
 }
 
-/// Each item converted, an error saying which one it was, counted from 0.
-/// The list has room for them and no more, since heph keeps those of every target. A `collect` into
-/// a `Result` would grow it by doubling.
+/// Converts each item. An error says which item failed, counted from 0.
+///
+/// The list has room for the items and no more, because heph keeps the lists of
+/// every target. A `collect` into a `Result` would grow it by doubling.
 fn each<T, U>(
     items: impl IntoIterator<Item = T>,
     field: &'static str,
@@ -204,7 +205,7 @@ fn each<T, U>(
     Ok(all)
 }
 
-/// The error where the schema says that a name is there once.
+/// Fails if a name is there twice, where the schema allows it once.
 fn once<'a>(names: impl IntoIterator<Item = &'a str>, field: &'static str) -> anyhow::Result<()> {
     let mut seen = std::collections::BTreeSet::new();
     for name in names {
@@ -220,7 +221,7 @@ mod testing {
     use crate::feature::Features;
     use buffa::Message;
 
-    /// `m` as its receiver reads it: through bytes, and through the check
+    /// `m` as its receiver reads it. It goes through bytes, and through the check
     /// that a session makes first, with every feature on.
     pub fn sent<M: Message + crate::codec::Message>(m: &M) -> M {
         let got = M::decode_from_slice(&m.encode_to_vec()).expect("decodes");

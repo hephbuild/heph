@@ -4,16 +4,16 @@
 //! `revs/rNNNN.rs`: two functions for each message it changed, `up` from the number before to this
 //! one and `down` for the way back. The generator writes the trait that the file implements, so a
 //! message without its functions does not compile. It also writes the walk that finds every such
-//! message, however deep, and the numbers whose reshapes a payload can hold.
+//! message at any depth, and the list of the numbers whose reshapes a payload can hold.
 //!
 //! A connection at an older number converts a payload on this side: `down`, newest reshape first,
-//! before it is sent, and `up`, oldest first, after it was received. In both directions what is
-//! inside a message is at the newer number while the message's own converter runs. So `up` begins
-//! with the innermost message, and `down` with the outermost.
+//! before it is sent, and `up`, oldest first, after it was received. In both directions, while the
+//! converter of a message runs, the messages inside it are at the newer number. So `up` begins with
+//! the innermost message, and `down` with the outermost.
 //!
 //! A message is checked against the numbers that it passes:
-//! - before a converter runs, so that it only ever sees what its number has;
-//! - after it, so that a converter that forgot something is what the error names.
+//! - before a converter runs, so that the converter only sees what its number has;
+//! - after it runs, so that the error names a converter that forgot something.
 //!
 //! **A converter never numbers a reference.** It moves the field that names one, or clears it. After
 //! the last converter the references that are still named get new positions, and the others are
@@ -62,7 +62,7 @@ impl<'a> Hop<'a> {
 }
 
 impl Hop<'_> {
-    /// Of the connection, or of the component that the op is sent to.
+    /// The features of the connection, or of the component that the op is sent to.
     pub fn features(&self) -> &Features {
         &self.terms.features
     }
@@ -82,7 +82,7 @@ pub enum Direction {
 pub struct Failed {
     /// `driver.parse`.
     pub op: &'static str,
-    /// The reshape's.
+    /// The number of the reshape.
     pub number: u32,
     pub direction: Direction,
     pub why: Why,
@@ -115,17 +115,17 @@ impl std::error::Error for Failed {}
 /// A message that a reshape changes, or one with such a message in it. Generated.
 #[doc(hidden)]
 pub trait Reshaped: Past {
-    /// From the number before `number` to it, with everything inside.
+    /// Converts the message and everything inside it from the number before `number` to `number`.
     fn up(&mut self, number: u32, hop: &mut Hop<'_>) -> Result<(), Refuse>;
-    /// From `number` to the one before.
+    /// Converts the message and everything inside it from `number` to the number before.
     fn down(&mut self, number: u32, hop: &mut Hop<'_>) -> Result<(), Refuse>;
 }
 
-/// A message on its way between numbers. Mostly one of the `wire` tree; where ops took over from
-/// one another, one of several, and the generator writes the enum.
+/// A message on its way between numbers. This is usually a message of the `wire` tree. Where one op
+/// took over from another, it is an enum of their messages, which the generator writes.
 #[doc(hidden)]
 pub trait Carried: Past + Sized {
-    /// The one that a peer at `number` sends.
+    /// Reads the message that a peer at `number` sends.
     fn read(number: u32, data: &[u8], options: &DecodeOptions) -> Result<Self, DecodeError>;
     fn size(&self, sizes: &mut SizeCache) -> u32;
     fn write(&self, sizes: &mut SizeCache, data: &mut Vec<u8>);
@@ -145,12 +145,12 @@ impl<M: Past + buffa::Message> Carried for M {
     }
 }
 
-/// The message of an op that took over from others: that of the op which the number has. For
-/// generated code. The newest op comes first, then the others, the oldest first, each with the
-/// number that retired it.
+/// Writes the enum for the message of an op that took over from others. Its value is the message of
+/// the op that the number has. Only generated code uses it.
 ///
-/// `pb::EndedReply = ` before the first one says what the newest number has. An op that is gone
-/// has nothing to say there.
+/// The newest op comes first. The others follow, the oldest first, each with the number that
+/// retired it. `pb::EndedReply = ` before the first one names the message of the newest number. An
+/// op that is gone has no such message, so it leaves this out.
 #[doc(hidden)]
 #[macro_export]
 macro_rules! line {
@@ -172,7 +172,8 @@ macro_rules! line {
                 number: u32,
                 features: &$crate::feature::Features,
             ) -> Result<(), $crate::codec::Bad> {
-                // The op that the number has, as in `read`. Another one would cross under its id.
+                // The message must be of the op that the number has, as in `read`. The message of
+                // another op would cross under the id of this one.
                 let is_of_number = 'has: {
                     $(
                         if number < $until {
@@ -273,7 +274,7 @@ macro_rules! line {
     };
 }
 
-/// From one number to the next: from the one before `number`, or to it.
+/// Converts between `number` and the number before it, in one direction.
 pub type Step<C> = fn(&mut C, number: u32, hop: &mut Hop<'_>) -> Result<(), Refuse>;
 
 /// The numbers that a payload passes through.
@@ -288,7 +289,7 @@ pub struct Steps<C> {
 }
 
 impl<C> Steps<C> {
-    /// Of a payload that no reshape has changed.
+    /// The steps of a payload that no reshape has changed.
     pub const fn none(op: &'static str) -> Self {
         Self {
             op,
@@ -299,8 +300,8 @@ impl<C> Steps<C> {
     }
 }
 
-/// How a payload of an op with the message `M` gets to older numbers and back. Generated for each
-/// one that a reshape reaches.
+/// How a payload of an op with the message `M` is converted to older numbers and back. Generated
+/// for each payload that a reshape changes.
 pub trait Way<M: Newest>: 'static {
     type Carried: Carried + From<M> + TryInto<M, Error = Bad>;
     const STEPS: Steps<Self::Carried>;
@@ -339,13 +340,13 @@ pub trait Removal: 'static {
     fn answer(request: Self::Request, hop: &mut Hop<'_>) -> Result<Self::Reply, Refuse>;
 }
 
-/// The same with a reply.
+/// A [`Removal`] of an op that has a reply.
 #[doc(hidden)]
 pub trait RemovalReply: Removal<Reply: Carried + Send + 'static> {
     const REPLY: Steps<Self::Reply>;
 }
 
-/// A message for a peer below [`Way::BELOW`], from one that is ready for the newest number.
+/// Converts a message of the newest number, ready to be sent, for a peer below [`Way::BELOW`].
 pub(crate) fn send<M: Newest, W: Way<M>, R: Refs>(
     message: M,
     refs: R,
@@ -354,8 +355,8 @@ pub(crate) fn send<M: Newest, W: Way<M>, R: Refs>(
     leave(message.into(), &W::STEPS, refs, terms)
 }
 
-/// Reads a request of an op that is gone, and has it answered. Its references end here: nobody is
-/// left who would want them.
+/// Reads a request of an op that is gone, and has its converter answer it. The references of the
+/// request end here, because nothing uses them after that.
 pub(crate) fn answer<W: Removal, R: Refs>(
     data: &[u8],
     refs: R,
@@ -371,12 +372,12 @@ pub(crate) fn answer<W: Removal, R: Refs>(
     })?)
 }
 
-/// What [`answer`] gave, for the peer.
+/// Converts the reply that [`answer`] gave to the number of the peer.
 pub(crate) fn answered<W: RemovalReply, R: Refs>(
     reply: W::Reply,
     terms: &Terms,
 ) -> anyhow::Result<(W::Reply, R)> {
-    // Only the converter has seen it so far, and it has no references to name.
+    // Nothing has checked the reply of the converter yet. The reply has no references to name.
     after(&reply, Ok(()), W::UNTIL, 0, terms).map_err(|why| Failed {
         op: W::REPLY.op,
         number: W::UNTIL,
@@ -386,7 +387,7 @@ pub(crate) fn answered<W: RemovalReply, R: Refs>(
     leave(reply, &W::REPLY, R::default(), terms)
 }
 
-/// Down to the peer's number.
+/// Converts a message down to the peer's number.
 fn leave<C: Carried, R: Refs>(
     mut message: C,
     steps: &Steps<C>,
@@ -416,20 +417,20 @@ fn leave<C: Carried, R: Refs>(
     Ok((message, refs))
 }
 
-/// A message of the newest number, from a peer below [`Way::BELOW`]. The features that it uses are
-/// checked, and its references fit it.
+/// Reads a message from a peer below [`Way::BELOW`], and converts it to the newest number. The
+/// features that it uses are checked, and its references fit it.
 pub(crate) fn receive<M: Newest, W: Way<M>, R: Refs>(
     data: &[u8],
     refs: R,
     terms: &Terms,
 ) -> anyhow::Result<(M, R)> {
     let (message, refs) = arrive(data, &W::STEPS, refs, terms)?;
-    // The check at the last reshape has found whatever is retired.
+    // The check at the last reshape has already refused everything that is retired.
     let message = message.try_into().with_context(|| W::STEPS.op)?;
     Ok((message, refs))
 }
 
-/// Up from the peer's number.
+/// Reads a message of the peer's number, and converts it up to the newest.
 fn arrive<C: Carried, R: Refs>(
     data: &[u8],
     steps: &Steps<C>,
@@ -438,7 +439,7 @@ fn arrive<C: Carried, R: Refs>(
 ) -> anyhow::Result<(C, R)> {
     let message = C::read(terms.number, data, &terms.decode);
     let mut message = message.with_context(|| at(steps.op, terms.number))?;
-    // This holds until the first reshape, too: no number in between takes anything away.
+    // The first converter needs no other check: no number before its own takes anything away.
     check(&message, steps.op, terms.number, terms)?;
     fit(&message, steps.op, refs.len(), terms)?;
 
@@ -465,7 +466,7 @@ fn check(message: &impl Past, op: &'static str, number: u32, terms: &Terms) -> a
     checked.with_context(|| at(op, number))
 }
 
-/// Each reference has the one field that names it.
+/// Checks that exactly one field names each reference.
 fn fit(
     message: &impl Past,
     op: &'static str,
@@ -478,8 +479,7 @@ fn fit(
     fit.with_context(|| at(op, terms.number))
 }
 
-/// What a converter left has to be a message of its number that names only references which there
-/// are.
+/// Checks what a converter left: a message of its number, which names only references that exist.
 fn after(
     message: &impl Past,
     converted: Result<(), Refuse>,

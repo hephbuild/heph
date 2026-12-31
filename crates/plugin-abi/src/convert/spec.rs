@@ -51,9 +51,9 @@ pub fn state_from_pb(s: pb::State) -> anyhow::Result<State> {
 
 // ---- What a target passes on ----
 
-/// Fails for what heph's type holds and this protocol does not: a dep that is
-/// a link, and a variable that is appended to. Nothing in heph reads either,
-/// and nothing makes one.
+/// Fails for two things that heph's type can hold and this protocol cannot: a
+/// dep that is a link, and a variable that is appended to. Nothing in heph
+/// makes or reads either.
 pub fn sandbox_to_pb(s: &Sandbox) -> anyhow::Result<pb::Transitive> {
     let SandboxParts { tools, deps, env } = s.parts();
     Ok(pb::Transitive {
@@ -70,8 +70,9 @@ pub fn sandbox_to_pb(s: &Sandbox) -> anyhow::Result<pb::Transitive> {
     })
 }
 
-/// Two entries for one output and one group become one, as wherever heph
-/// makes a sandbox: hashed, and runtime, if either is.
+/// Two entries for one output and one group become one, as everywhere that heph
+/// makes a sandbox. The result is hashed if either entry is, and runtime if
+/// either entry is.
 pub fn sandbox_from_pb(s: pb::Transitive) -> anyhow::Result<Sandbox> {
     let pb::Transitive {
         tools,
@@ -219,8 +220,8 @@ fn env_from_pb(e: pb::Env) -> anyhow::Result<Env> {
 
 // ---- Specs ----
 
-/// The spec as a provider answers with it. A reference of heph's is text in
-/// it: heph finds it there.
+/// The spec as a provider answers with it. One of heph's references, such as
+/// `${read://…}`, is plain text in it, and heph finds it there.
 pub fn target_spec_to_pb(t: &TargetSpec) -> anyhow::Result<pb::TargetSpec> {
     spec_to_pb(
         t,
@@ -229,8 +230,8 @@ pub fn target_spec_to_pb(t: &TargetSpec) -> anyhow::Result<pb::TargetSpec> {
     )
 }
 
-/// The spec as heph sends it to a driver: the references split, and without
-/// where it was declared, which must not change a def.
+/// The spec as heph sends it to a driver. The references are split. The place
+/// where it was declared is left out, because that must not change a def.
 pub fn target_spec_to_pb_without_source(t: &TargetSpec) -> anyhow::Result<pb::TargetSpec> {
     spec_to_pb(t, Templates::Allowed, None)
 }
@@ -320,8 +321,8 @@ fn spec_from_pb(
     .with_context(|| format!("the spec of {addr}"))
 }
 
-/// What the provider recorded when it evaluated the file stays behind: only
-/// its own index reads that, and it has none on the other side.
+/// What the provider recorded when it evaluated the file does not cross. Only
+/// the provider's own index reads that, and the other side has no such index.
 fn spec_source_to_pb(s: &SpecSource) -> pb::SpecSource {
     let Span {
         start_line,
@@ -339,8 +340,8 @@ fn spec_source_to_pb(s: &SpecSource) -> pb::SpecSource {
     }
 }
 
-/// `None` for one that breaks a rule, a missing field included: it is only
-/// shown, so the spec around it is kept.
+/// `None` for a source that breaks a rule or misses a field. A source is only
+/// shown, so a bad one does not fail the spec around it.
 fn spec_source_from_pb(s: pb::SpecSource, addr: &Addr) -> Option<SpecSource> {
     let pb::SpecSource {
         file,
@@ -364,7 +365,7 @@ fn spec_source_from_pb(s: pb::SpecSource, addr: &Addr) -> Option<SpecSource> {
         .ok()
 }
 
-/// Absent for the default, which asks nobody.
+/// Absent for the default, which needs no approval.
 pub fn approval_to_pb(a: &Approval) -> Option<pb::Approval> {
     take_apart!(let Approval { required, notice } = a);
     (*a != Approval::default()).then(|| pb::Approval {
@@ -391,8 +392,8 @@ pub fn approval_from_pb(a: Option<pb::Approval>) -> anyhow::Result<Approval> {
 
 // ---- What a target is for ----
 
-/// The declaration that checks back into `m`, never the checked form: heph
-/// runs the check of a BUILD file on what it receives.
+/// Sends the declaration that `m` was checked from, never the checked form.
+/// heph runs the same check on what it receives as on a BUILD file.
 pub fn target_meta_to_pb(m: &TargetMeta) -> pb::TargetMeta {
     take_apart!(let MetaDecl {
         doc,
@@ -418,8 +419,8 @@ pub fn target_meta_to_pb(m: &TargetMeta) -> pb::TargetMeta {
 
 /// `None` where nothing is declared. A declaration that breaks a rule fails
 /// the `get`, with [`MetaError`](hplugin::provider::MetaError) in the chain.
-/// What the check changes in a doc is not told: the sender heard it when it
-/// made the meta.
+/// What the check changes in a doc is not reported here: the sender was told
+/// when it made the meta.
 pub fn target_meta_from_pb(
     m: Option<pb::TargetMeta>,
     addr: &Addr,
@@ -551,8 +552,8 @@ pub fn listed_facts_to_pb(f: &ListedFacts) -> Option<pb::ListedFacts> {
         values: values.to_vec(),
         __buffa_unknown_fields: Default::default(),
     };
-    // `ListedFacts` keeps its fields to itself, so the compiler does not find
-    // one that is new there.
+    // The fields of `ListedFacts` are private, so the compiler does not report
+    // a new one that is missing here.
     (!f.is_unknown()).then(|| pb::ListedFacts {
         labels: f.labels().map(set).into(),
         driver: f.driver().map(str::to_owned),
@@ -724,7 +725,7 @@ mod tests {
         )
     }
 
-    /// What nobody would write, and heph takes from a provider that is linked in.
+    /// Unusual values that heph accepts from a provider that is linked into it.
     fn odd_spec() -> TargetSpec {
         let list = |items: &[&str]| items.iter().map(|&s| s.to_owned()).collect::<Vec<_>>();
         let r#ref = TargetAddr {
@@ -791,7 +792,7 @@ mod tests {
         }
     }
 
-    /// The bare spec says nothing about what it does not have.
+    /// Everything that the spec does not have is absent from the message.
     #[test]
     fn an_empty_spec_goes_out_with_two_fields() {
         let out = target_spec_to_pb(&spec(addr("", "t", &[]))).expect("goes out");
@@ -803,9 +804,9 @@ mod tests {
         assert_eq!(out, bare);
     }
 
-    /// Nothing of a target's `doc`, `params`, `attach` and `debug` is in its key, so no driver may be
-    /// told of it: its def could depend on that. Each field is named here, so that a new one doesn't
-    /// compile until somebody has decided that it is none of those.
+    /// Nothing of a target's `doc`, `params`, `attach` and `debug` is in its key, so no driver may
+    /// receive it: the driver's def could depend on it. Each field is named here, so that a new one
+    /// does not compile until somebody has decided that it is none of those.
     #[test]
     fn parse_request_has_no_place_for_meta() {
         let pb::ParseRequest {
@@ -1003,7 +1004,7 @@ mod tests {
                 |t| variable(t).hashed = None,
                 "TargetSpec.transitive: Transitive.env[\"A\"]: Env.hashed is missing",
             ),
-            // What may be absent, one at a time.
+            // The fields that may be absent, one at a time.
             (|t| t.transitive = MessageField::none(), ""),
             (|t| t.approval = MessageField::none(), ""),
             (|t| sandbox(t).tools[0].group = None, ""),
@@ -1151,7 +1152,7 @@ mod tests {
             let says = format!("the metadata of //p:t: {says}");
             refused(target_meta_from_pb(Some(m), &at), &says);
         }
-        // The check is BUILD evaluation's, so its error stays typed.
+        // The same check as for a BUILD file refuses these, with its typed error.
         let invalid: [Break; 5] = [
             |m| m.attach[0].files.clear(),
             |m| m.attach[1].files = vec!["../a".to_owned()],
@@ -1169,7 +1170,8 @@ mod tests {
     }
 
     fn listed(f: Option<pb::ListedFacts>) -> anyhow::Result<ListedFacts> {
-        // As a list sends it, where an empty message is not an absent one.
+        // Inside a `ListedTarget`, as in a real list, because there an empty
+        // message differs from an absent one.
         let target = pb::ListedTarget {
             addr: addr_to_pb(&addr("p", "t", &[]))?.into(),
             facts: f.into(),
@@ -1178,7 +1180,7 @@ mod tests {
         listed_facts_from_pb(sent(&target).facts.into_option(), Arc::from)
     }
 
-    /// Each fact alone, as "none" where there is such a thing, and all of them.
+    /// Each fact alone, also as an empty list where it is a list, and all of them together.
     fn all_facts() -> Vec<ListedFacts> {
         let none = Vec::<String>::new;
         let unknown = || ListedFacts::UNKNOWN;
@@ -1203,7 +1205,7 @@ mod tests {
         ]
     }
 
-    /// So one that is not known never comes back as "none", or the reverse.
+    /// A fact that is not known must not come back as "none", nor "none" as not known.
     #[test]
     fn listed_facts_come_back_the_same() {
         for facts in all_facts() {
@@ -1225,7 +1227,7 @@ mod tests {
         };
         let nothing = listed(Some(pb::ListedFacts::default()));
         assert_eq!(nothing.expect("comes in"), ListedFacts::UNKNOWN);
-        // It is not kept for the rest of the list either.
+        // A driver's name that is too long is not shared with the rest of the list either.
         let long = driver("x".repeat(MAX_LISTED_DRIVER_LEN + 1));
         let long = listed_facts_from_pb(long, |name| panic!("{name} is shared"));
         let family = ListedFacts::UNKNOWN.with_family(false);
@@ -1233,7 +1235,8 @@ mod tests {
         refused(listed(driver(String::new())), "ListedFacts.driver is empty");
     }
 
-    /// What can't be read is no "unknown", which a query would believe: the whole page fails.
+    /// Facts that cannot be read must not read as "unknown", because a query would believe that. So
+    /// the whole page fails.
     #[test]
     fn a_page_with_facts_that_cannot_be_read_fails() {
         use buffa::Message as _;
@@ -1249,13 +1252,13 @@ mod tests {
             }],
             ..Default::default()
         };
-        // As a session reads it.
+        // Decodes with the options that a session uses.
         let read = |bytes: &[u8]| -> Result<pb::ListReply, _> {
             crate::limits::decode_options().decode_from_slice(bytes)
         };
         let mut bytes = page.encode_to_vec();
         assert_eq!(read(&bytes).expect("as it was sent"), page);
-        // The value of `has_codegen` goes on after the end of the message.
+        // 0xff says that another byte of the value of `has_codegen` follows, and the message ends.
         assert_eq!(bytes.pop(), Some(1));
         bytes.push(0xff);
         read(&bytes).expect_err("facts that break off");

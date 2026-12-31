@@ -1,9 +1,9 @@
 //! The plugin protocol, as `tools/protogen` writes it from `proto/protocol`. `gen` runs it, and
 //! `generated/` is in no commit; `build.rs` refuses one that is missing or out of date.
 //!
-//! - [`pb`] has the messages as the newest number has them, and `wire` every element there ever
-//!   was, for a peer at an older number. `wire` and `reshapes`, which has the way between the two,
-//!   are private: nothing outside this crate can name a retired element
+//! - [`pb`] has the messages as the newest number has them. `wire` has the elements of every number,
+//!   retired ones included, for a peer at an older number. `reshapes` converts between the two.
+//!   `wire` and `reshapes` are private: nothing outside this crate can name a retired element
 //!   (`tests/root/number_free_core_gate.rs`).
 //! - [`features`] lists the features, and [`checks`] holds each message to them.
 //! - [`ops`] has a module for each object: the handle that calls it, and the trait that serves it,

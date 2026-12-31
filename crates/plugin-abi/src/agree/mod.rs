@@ -67,7 +67,7 @@ pub struct Hello {
     pub refusal: String,
 }
 
-/// Why a hello cannot be used (rule 1).
+/// Why a hello is not well formed, and so cannot be used.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum Malformed {
     #[error("a hello of {len} bytes, over the limit of {HELLO_MAX_BYTES}")]
@@ -111,7 +111,8 @@ pub fn is_feature_name(name: &str) -> bool {
         })
 }
 
-/// Rule 1 for one list of names. Of several bad names it reports the first by
+/// Whether one list of names is well formed: not too long, and each name spelled
+/// as a feature's and there once. Of several bad names it reports the first by
 /// bytes, so that the order of the list does not reach the answer.
 pub(crate) fn check_names<S: AsRef<str>>(list: &'static str, names: &[S]) -> Result<(), Malformed> {
     if names.len() > NAMES_MAX {
@@ -136,7 +137,8 @@ pub(crate) fn check_names<S: AsRef<str>>(list: &'static str, names: &[S]) -> Res
 }
 
 impl Hello {
-    /// Rule 1. Total: any value is either well formed or refused by name.
+    /// Whether this hello is well formed. Any value is accepted, or refused with
+    /// the [`Malformed`] that says why.
     pub fn check(&self) -> Result<(), Malformed> {
         let Hello { min, max, .. } = *self;
         if min == 0 || min > max {
@@ -229,15 +231,15 @@ pub enum NoNumber {
 /// Why there is no connection. Both sides compute the same value.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Refusal {
-    /// Rule 1, for either hello or both.
+    /// One hello is not well formed, or both are not.
     Malformed {
         heph: Option<Malformed>,
         plugin: Option<Malformed>,
     },
-    /// Rule 2.
+    /// There is no number that both sides speak with equal digests.
     NoNumber(NoNumber),
-    /// Rule 4: names in a `needs` that are not a feature of the other side
-    /// that is on. Each list is sorted by bytes; one of them may be empty.
+    /// Names in a `needs` that are not a feature of the other side that is on.
+    /// Each list is sorted by bytes; one of them may be empty.
     Unmet {
         /// What the plugin needs and heph does not have on.
         of_heph: Vec<String>,
@@ -247,9 +249,16 @@ pub enum Refusal {
 }
 
 impl Refusal {
-    /// The rule that refused, as the vectors record it. The rules are tried in
-    /// order, so where several would refuse it is the first. Rule 3 only turns
-    /// features off.
+    /// The number of the rule that refused, as `agree.vectors` records it:
+    ///
+    /// 1. Both hellos are well formed.
+    /// 2. The number is the highest one that both sides speak with equal digests.
+    /// 3. A feature is on if its side lists it and it was there at that number.
+    ///    This rule never refuses.
+    /// 4. Every feature that a side needs is one of the other side's that is on.
+    ///
+    /// The rules are tried in order, so where several would refuse it is the
+    /// first.
     #[must_use]
     pub fn rule(&self) -> u8 {
         match self {
@@ -275,7 +284,7 @@ pub fn check_ranges(heph: (u32, u32), plugin: (u32, u32)) -> Result<(), NoNumber
     Ok(())
 }
 
-/// Rule 2: the highest number both speak and define the same way. A digest
+/// The highest number that both speak and define the same way. A digest
 /// covers every number before its own, so nothing below it needs a look.
 fn pick(heph: &Hello, plugin: &Hello) -> Result<u32, NoNumber> {
     check_ranges((heph.min, heph.max), (plugin.min, plugin.max))?;
@@ -285,8 +294,8 @@ fn pick(heph: &Hello, plugin: &Hello) -> Result<u32, NoNumber> {
         .ok_or(NoNumber::NothingShared)
 }
 
-/// Rule 3: the features of `side` that `hello` lists and that were there at
-/// `number`. Whatever else the list has is off.
+/// The features of `side` that are on: `hello` lists them, and they were there
+/// at `number`. Whatever else the list has is off.
 fn on(side: Side, number: u32, hello: &Hello, features: &[&Feature]) -> BTreeSet<String> {
     let listed: BTreeSet<&str> = hello.provides.iter().map(String::as_str).collect();
     features
@@ -296,7 +305,8 @@ fn on(side: Side, number: u32, hello: &Hello, features: &[&Feature]) -> BTreeSet
         .collect()
 }
 
-/// Rules 1 to 3: the number and what is on, whatever either side needs.
+/// The number and what is on. It checks the hellos, but not whether each side
+/// has what it needs.
 fn meet(heph: &Hello, plugin: &Hello, features: &[&Feature]) -> Result<Agreed, Refusal> {
     let malformed = (heph.check().err(), plugin.check().err());
     if let (heph, plugin) = malformed

@@ -1,4 +1,5 @@
-//! A started op is asked to stop. Its caller keeps polling, and gets the op's own end.
+//! The caller asks a started op to stop. It keeps polling, and gets the result that the op itself
+//! ends with.
 
 use super::ops::artifact;
 use super::ops::artifact::op::Read;
@@ -70,14 +71,14 @@ fn a_cancel_brings_its_reason() {
     }
 }
 
-/// Whatever is no reason that this side knows is a plain cancel, and never an error.
+/// A reason that this side cannot read or does not know counts as `Request`, and never as an error.
 #[test]
 fn unreadable_cancel_is_a_plain_one() {
     let (open, _content) = reader(stops);
     let whys: [(&[u8], Reason); 7] = [
         (&[], Reason::Request),
         (&[0xff], Reason::Request),
-        // Bytes where the enum has to be.
+        // Bytes in the field of the enum.
         (&[0x0a, 1, 2], Reason::Request),
         (&[8, 0], Reason::Request),
         (&[8, 99], Reason::Request),
@@ -97,7 +98,7 @@ fn unreadable_cancel_is_a_plain_one() {
     }
 }
 
-/// One that is done, or that does not look, answers as if nothing had been.
+/// An op that finishes its work in spite of the cancel, or is already done, still succeeds.
 #[test]
 fn a_cancelled_op_may_succeed() {
     let (_open, content) = reader(|cx| async move {
@@ -114,7 +115,8 @@ fn a_cancelled_op_may_succeed() {
     assert_eq!(block_on(read).expect("a success").as_ref(), b"at once");
 }
 
-/// The first one wakes the handler, and whenever it looks again it sees the newest reason.
+/// The first cancel wakes the handler. When the handler asks for the reason later, it gets the newest
+/// one.
 #[test]
 fn a_second_cancel_replaces_the_reason() {
     let (_open, content) = reader(|cx| async move {
@@ -147,7 +149,7 @@ fn a_cancel_after_the_end_is_nothing() {
     read.cancel(Reason::Request);
     drop(read);
 
-    // One that never left this side.
+    // An op that never left this side, because its payload is too long.
     let mut refused = content.write(&vec![0; plugin_abi::limits::RAW_MAX_BYTES + 1]);
     refused.cancel(Reason::Request);
     block_on(refused).expect_err("it says why");
@@ -158,7 +160,8 @@ fn a_cancel_after_the_end_is_nothing() {
     block_on(late).expect_err("the connection is closed");
 }
 
-/// Its handler's future is dropped. What the handler has handed on does not learn why.
+/// When the caller drops an op, the handler's future is dropped too. A `Cx` that the handler gave away
+/// sees no cancel and no reason.
 #[test]
 fn a_dropped_op_is_not_cancelled() {
     let kept = Arc::new(Mutex::new(None::<Cx>));
@@ -192,7 +195,7 @@ fn a_cancel_is_for_one_op() {
     assert!(poll(&mut other, Waker::noop()).is_pending());
 }
 
-/// An op that is answered from memory is over before anyone could cancel it.
+/// A call is answered before it returns, so nobody can cancel it.
 #[test]
 fn a_call_is_never_cancelled() {
     let root = line().serve(|arrived| {
@@ -277,8 +280,8 @@ impl Slot {
     }
 }
 
-/// The handler waits for the cancel on a thread of its own, as one with a runtime does, so the
-/// cancel arrives in the middle of a poll.
+/// The handler waits for the cancel on a thread of its own, as a handler with a runtime does. So the
+/// cancel can arrive in the middle of a poll.
 #[test]
 fn a_cancel_while_the_handler_is_polled() {
     let (_open, content) = reader(|cx| {

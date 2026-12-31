@@ -1,6 +1,6 @@
 //! Records files (`records.proto`): lists that are too long for a message, which heph writes to disk
-//! and a plugin reads during a run. A file is its records one after the other, each behind its length
-//! as a protobuf varint. There is no header and no count.
+//! and a plugin reads during a run. A file is its records one after the other, each preceded by its
+//! length as a protobuf varint. There is no header and no count.
 
 use crate::codec;
 use crate::convert::known;
@@ -60,7 +60,7 @@ impl<R: BufRead, M: Message + codec::Message> Records<R, M> {
             length <= MESSAGE_MAX_BYTES,
             "a record says that it has {length} bytes, and it may have {MESSAGE_MAX_BYTES}"
         );
-        // Grows with what is there, whatever the length says.
+        // Grows with the bytes that are there, so a wrong length cannot make it allocate too much.
         let mut bytes = Vec::new();
         let limit = u64::try_from(length).context("a record's length")?;
         let mut record = (&mut self.from).take(limit);
@@ -68,7 +68,7 @@ impl<R: BufRead, M: Message + codec::Message> Records<R, M> {
         let read = read.context("reading a record")?;
         ensure!(read == length, "the file ends inside a record");
         let record = M::decode_from_slice(&bytes).context("a record")?;
-        // Nothing in a file is of a feature, and what is unknown is an error.
+        // No field in a file belongs to a feature, and an unknown field is an error.
         let known = record.incoming(&Features::new(features::ALL, |_| None));
         known.map_err(anyhow::Error::new).context("a record")?;
         Ok(Some(record))
@@ -184,7 +184,8 @@ mod tests {
             .collect()
     }
 
-    /// Also one whose length takes two bytes, and names that a list with a path a line can't hold.
+    /// Covers a record whose length takes two bytes, and names that a list with one path per line
+    /// cannot hold.
     #[test]
     fn what_is_written_is_read() {
         let long = format!("/s/{}", "a".repeat(200));
@@ -200,8 +201,8 @@ mod tests {
         assert_eq!(read(&[]).expect("an empty file"), []);
     }
 
-    /// Files as a plugin of number 1 reads them, for as long as heph loads it: what they say, and that
-    /// they are written so, may never change.
+    /// Files as a plugin of protocol number 1 reads them. Their content and their encoding may never
+    /// change, since heph keeps loading such a plugin.
     #[test]
     fn golden_bytes() {
         use pb::EntryKind as Kind;

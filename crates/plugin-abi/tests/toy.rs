@@ -57,7 +57,7 @@ mod vectors;
 #[path = "toy/viewed.rs"]
 mod viewed;
 
-/// What the generated types have to do for the session to be right.
+/// What the session relies on the generated types to do.
 mod codec {
     use super::{pb, wire};
     use buffa::{EnumValue, Message, MessageView};
@@ -91,7 +91,8 @@ mod codec {
         }
     }
 
-    /// `iter_unique` is what a handler of a view reads a map with.
+    /// The handler of a view reads a map with `iter_unique`, which gives the last value of a
+    /// repeated key.
     #[test]
     fn a_view_keeps_a_repeated_key() {
         let mut bytes = addr().encode_to_vec();
@@ -107,7 +108,7 @@ mod codec {
         assert!(unique.iter().any(|(k, v)| (*k, *v) == ("os", "darwin")));
     }
 
-    /// A field one tree lacks is there as an unknown one, in owned types and in views.
+    /// A field that a type lacks is kept as an unknown field, in owned types and in views.
     #[test]
     fn unknown_fields_are_kept() {
         let old = wire::Def {
@@ -122,8 +123,8 @@ mod codec {
         assert!(!view.__buffa_unknown_fields.is_empty());
     }
 
-    /// Bare integers in one tree, `EnumValue` in the other, the same bytes, and a value that
-    /// nobody knows comes through both.
+    /// An enum is a bare integer in one tree and an `EnumValue` in the other. Both write the same
+    /// bytes, and both keep a value that nobody knows.
     #[test]
     fn enums_are_open() {
         for number in [2, 77, -1] {
@@ -145,7 +146,8 @@ mod codec {
     }
 }
 
-/// Numbers for a decision, not a test: `cargo test --release … -- --ignored --nocapture`.
+/// Prints timings for a person to read, and asserts nothing. Run it with
+/// `cargo test --release … -- --ignored --nocapture`.
 #[test]
 #[ignore = "prints timings"]
 fn timings() {

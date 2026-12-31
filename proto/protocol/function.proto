@@ -18,10 +18,10 @@ service Function {
   };
 
   // Calls the function. What it answers may depend on the request, the plugin's options, the system
-  // and architecture it runs on, and, if its `doc` says so, files of the workspace; on nothing else:
-  // no environment, clock, network or file outside the workspace, and not `request_id`. The answer
-  // ends up in cache keys, so it holds no absolute path. heph may use an answer again instead of
-  // calling. Nobody checks any of this, and a function that breaks it gives wrong or useless cache
+  // and architecture it runs on, and, if its `doc` says so, files of the workspace. It may depend on
+  // nothing else: no environment, clock, network or file outside the workspace, and not `request_id`.
+  // The answer ends up in cache keys, so it holds no absolute path. heph may use an answer again instead
+  // of calling. Nobody checks any of this, and a function that breaks it gives wrong or useless cache
   // entries.
   rpc Call(CallRequest) returns (CallReply) {
     option (heph.op) = {
@@ -74,7 +74,7 @@ message CallRequest {
 }
 
 // What a function answers. The targets and states become a part of the package, as if its BUILD file
-// had them in the place of the call, and are checked in the same way; if one is refused, none is
+// had them in the place of the call. They are checked in the same way, and if one is refused, none is
 // taken. A function that calls another one (`heph.call_function`) passes on here what that one
 // declared.
 message CallReply {
@@ -93,7 +93,7 @@ message DeclaredTarget {
   // The driver that runs it, by the name a BUILD file uses. Never empty. Absent: the default of the
   // package.
   string driver = 2;
-  // Their order and doubles mean nothing.
+  // Their order means nothing, and neither do duplicates.
   repeated string labels = 3;
   // What `target(transitive = …)` takes; heph reads both with the same code. Absent or null: nothing.
   Value transitive = 4;

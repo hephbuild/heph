@@ -18,8 +18,8 @@ service Driver {
   };
 
   // Reads a target's options. It depends on nothing but the request, and the same request gives the same
-  // def in every process: heph calls it to answer a query too, without running anything, and may not
-  // call it at all, before a run either, when it knows the def already.
+  // def in every process. heph calls it to answer a query too, without running anything. When heph knows
+  // the def already, it may leave out the call, even before a run.
   rpc Parse(ParseRequest) returns (ParseReply) {
     option (heph.op) = {
       id: 9
@@ -27,8 +27,8 @@ service Driver {
       feature: "driver"
     };
   }
-  // Adds to a def what the target's dependencies pass on. Only called when they pass on something. It is
-  // held to the same as `parse`.
+  // Adds to a def what the target's dependencies pass on. Only called when they pass on something. The
+  // same rules hold for it as for `parse`.
   rpc ApplyTransitive(ApplyTransitiveRequest) returns (ApplyTransitiveReply) {
     option (heph.op) = {
       id: 10

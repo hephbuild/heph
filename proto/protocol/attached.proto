@@ -14,9 +14,9 @@ service Run {
     exported_by: HEPH
   };
 
-  // The next bytes of the run's standard output, and of its standard error: the payload is the bytes
+  // The next bytes of the run's standard output, and of its standard error. The payload is the bytes
   // themselves. heph writes the target's log from them and takes secrets out of it, so a run writes no
-  // log file. The reply comes when heph has taken them: wait for it before sending more, and before
+  // log file. The reply comes when heph has taken the bytes. Wait for it before sending more, and before
   // answering `driver.run`, or the bytes may be lost. Only for a run that is `captured`.
   rpc Stdout(heph.Raw) returns (StdoutReply) {
     option (heph.op) = {
@@ -50,9 +50,10 @@ service Run {
   // Puts a command of the target into the environment of the target's runner. heph may start the
   // environment, which can take long. Asked before each start, and only for a target with a runner.
   //
-  // If it fails, the run fails: a command that is started without its runner runs somewhere else than
-  // the cache key says. heph cannot see a driver do that. One that declares a runner and still starts its
-  // command by itself is not caught, and its outputs are stored as if they came from the environment.
+  // If it fails, the run fails: a command that is started without its runner does not run in the
+  // environment that the cache key names. heph cannot see a driver do that. A driver that declares a
+  // runner and still starts its command by itself is not caught, and its outputs are stored as if they
+  // came from the environment.
   rpc PrepareExec(PrepareExecRequest) returns (PrepareExecReply) {
     option (heph.op) = {
       id: 44
@@ -81,47 +82,50 @@ message EventRequest {
     // follows when it is resumed. Only for a run on a `terminal`.
     Stopped stopped = 3;
     // The process that had the user's terminal is gone, and heph has it back. At most once, and only
-    // for a run that is `inherited` or on a `terminal`. Without it, the reply of `driver.run` says so.
+    // for a run that is `inherited` or on a `terminal`. If it is not sent, the reply of `driver.run`
+    // says so.
     Exited exited = 4;
   }
 }
 
 message PrepareExecRequest {
   // Which runner: the `Input.origin_id` of the input that stands for it. Only that input puts the
-  // environment into the target's key, so exactly one input of `RunRequest.target` has this id together
-  // with `ROLE_RUNNER`, or heph fails the call. It looks among the inputs as `driver.parse` and
-  // `driver.apply_transitive` returned them, before it put a transparent target's members in its place,
-  // and uses the `runner.json` that this run's key covers.
+  // environment into the target's key. So exactly one input of `RunRequest.target` has this id together
+  // with `ROLE_RUNNER`, or heph fails the call. heph looks among the inputs as `driver.parse` and
+  // `driver.apply_transitive` returned them, before it put a transparent target's members in its place.
+  // It uses the `runner.json` that this run's key covers.
   //
   // The error names the target, its driver, this id and the runner inputs that the def has, and says to
   // return the input from `driver.parse`.
   string runner_origin_id = 1;
   // What the plugin would start without a runner. The `PATH` in `env` begins with the target's own
-  // tools and has nothing of the machine's, which would hide what the runner's environment has:
-  // heph puts that behind it. What the plugin itself adds goes into the next two.
+  // tools. It has nothing of the machine's, which would hide what the runner's environment has: heph
+  // puts that environment's directories behind the target's. What the plugin itself adds goes into
+  // `path_suffix` and `path_fallback`.
   Command command = 2;
   // The three standard streams of the process will be one terminal, which the target may treat as its
   // own. False if one of them is something else.
   bool tty = 3;
   // What to put last in `PATH`, behind the target's tools and what the runner's environment has, in
-  // this order: tools that only fill a gap. Each is a directory, or several with `:` between them. One
-  // that is in `PATH` already is not added again. They are directories of the machine that heph runs
-  // on, so heph leaves them out for a runner that says `RunnerDecl.supplies_environment`.
+  // this order. They are for tools that are found nowhere before them. Each is a directory, or several
+  // with `:` between them. One that is in `PATH` already is not added again. They are directories of the
+  // machine that heph runs on, so heph leaves them out for a runner that says
+  // `RunnerDecl.supplies_environment`.
   //
-  // heph puts neither this nor the next one into a cache key: a driver whose outputs can depend on what
-  // is there covers it in `TargetDef.def_hash`. It hashes the version or the content of the tools, never
-  // the path: that is of this machine, and the tools behind it can change.
+  // heph puts neither this nor `path_fallback` into a cache key. A driver whose outputs can depend on
+  // what is there covers it in `TargetDef.def_hash`. It hashes the version or the content of the tools,
+  // never the path: the path is of this machine, and the tools behind it can change.
   repeated bytes path_suffix = 4;
-  // The `PATH` to begin with where `command` has none; what the runner sets and `path_suffix` go behind
+  // The `PATH` to begin with where `command` has none. What the runner sets and `path_suffix` go behind
   // it. Not used with a runner that brings an environment of its own, which has a `PATH`. Absent: there
-  // is none, and `PATH` may stay unset. Empty: `PATH` is set, to nothing.
+  // is none, and `PATH` may stay unset. Empty: `PATH` is set to an empty value.
   bytes path_fallback = 5;
 }
 
 message PrepareExecReply {
-  // What to start instead, once and as it is: the plugin adds nothing, not to `env` either, leaves
-  // nothing out and reads nothing from it. It gives the process the target's standard streams, and
-  // signals and waits for it as it would for the target's own.
+  // What to start instead, once and as it is. The plugin adds nothing to it, not to `env` either. It
+  // leaves nothing out and reads nothing from it. It gives the process the target's standard streams,
+  // and signals it and waits for it as it would for the target's own.
   Command command = 1;
 }
 
@@ -133,15 +137,15 @@ message NextInputReply {
 
   oneof input {
     // Bytes for the process's standard input, at least one and at most 4 MiB: heph sends more in
-    // pieces, one with each reply. Where one ends says nothing. Only for a `captured` run.
+    // pieces, one with each reply. Where a piece ends has no meaning. Only for a `captured` run.
     bytes stdin = 1;
-    // There is no more standard input. At once, for a run that has none. The plugin closes the
-    // process's end. Once.
+    // There is no more standard input. It comes at once for a run that has none, and it comes only
+    // once. The plugin closes the process's end.
     StdinEnd stdin_end = 2;
-    // A signal to pass on to the process: its number on the system heph runs on. One that comes before
-    // the process was started waits for it; one that comes after its end is dropped. Only for a run that
-    // is `inherited` or on a `terminal`. It is never how heph stops a run: that is a cancel of
-    // `driver.run`.
+    // A signal to pass on to the process: its number on the system heph runs on. A signal that comes
+    // before the process was started waits for the start. One that comes after the process has ended is
+    // dropped. Only for a run that is `inherited` or on a `terminal`. heph never stops a run this way:
+    // it cancels `driver.run`.
     int32 signal = 3;
     // heph has been resumed after `stopped`: continue the process and all of its group.
     Continue cont = 4;
@@ -160,24 +164,25 @@ message RunOptions {
   // The process gets a terminal that heph opened as descriptors 0, 1 and 2 and as its controlling
   // terminal, in a session of its own. Only where the def said `Entrypoint.offers_pty`.
   message Terminal {
-    // The terminal's device, for the plugin to open: without making it the plugin's own, and closed
-    // again once the process is started, or heph never sees the end of its output.
+    // The terminal's device, for the plugin to open. The plugin does not make it its own controlling
+    // terminal. It closes the device again once the process is started, or heph never sees the end of
+    // the process's output.
     //
     // The plugin opens it before its first `run.next_input` or `run.event`. heph keeps the terminal
-    // open until the first of either arrives, and at the latest until the reply of `driver.run`; from
-    // then on the path may name another terminal. While heph keeps it, it doesn't see the terminal's
-    // end, so a plugin that calls neither delays that until its reply.
+    // open until the first of either arrives, and at the latest until the reply of `driver.run`. From
+    // then on the path may name another terminal. While heph keeps the terminal open, it does not see
+    // the terminal's end. So a plugin that calls neither delays that until its reply.
     string path = 1;
     CallerProcess caller = 2;
   }
 
   // The directory to start the process in. Absent: the target's package in the sandbox.
   bytes cwd = 1;
-  // The environment below the target's own, which wins. Absent: the driver's usual one. Empty: an
-  // empty one.
+  // The environment below the target's own. Where both have a variable, the target's counts. Absent:
+  // the driver's usual one. Empty: an empty one.
   EnvList base_env = 2;
-  // The caller's arguments, to go after the command's own. Absent: the target takes none. Empty: it
-  // takes them, and there were none.
+  // The caller's arguments, to go after the command's own. Absent: the target takes none. Empty: the
+  // target takes arguments, and the caller gave none.
   ArgList args = 3;
   oneof stdio {
     Captured captured = 4;
@@ -186,7 +191,7 @@ message RunOptions {
   }
 }
 
-// What the process would have had, had the user started it without heph. The plugin sets it in the
+// What the process would have if the user had started it without heph. The plugin sets it in the
 // process before its program is loaded. Signal numbers are those of the system heph runs on.
 message CallerProcess {
   // The signals whose handling to set. A signal is there once. Any other is left as starting a process
@@ -210,7 +215,7 @@ enum SignalDisposition {
 }
 
 message EnvList {
-  // In the caller's order. Of two with one key, the later one holds.
+  // In the caller's order. If two have the same key, the later one counts.
   repeated EnvVar vars = 1;
 }
 

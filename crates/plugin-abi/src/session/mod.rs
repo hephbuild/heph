@@ -1,8 +1,8 @@
-//! Typed ops over a [`link`]: what the generated code sends and serves through.
+//! Typed ops over a [`link`]: the code through which the generated code sends and serves.
 //!
 //! The generated handles and `route` functions are written against [`op::Remote`] and
-//! [`op::Arrived`]. This module implements both over a connection, once for every schema: what a
-//! schema brings is its [`Schema`].
+//! [`op::Arrived`]. This module implements both over a connection, once for all schemas. What differs
+//! between schemas is in [`Schema`].
 //!
 //! | Generated code or its user wants | Here |
 //! |---|---|
@@ -18,8 +18,8 @@
 //!
 //! # References
 //!
-//! Whoever holds a [`Refs`], a [`Remote`] or an [`Own`] owns the references in it, and its drop ends
-//! them. Every step takes them by value, so whatever fails ends every one of them, once.
+//! A [`Refs`], a [`Remote`] or an [`Own`] owns the references in it, and its drop ends them. Every
+//! step takes them by value, so a step that fails ends each of them exactly once.
 
 mod call;
 pub mod cancel;
@@ -67,36 +67,39 @@ type WriteError = fn(&anyhow::Error, &Features) -> Vec<u8>;
 pub struct Schema {
     /// Every feature, by its index. Generated.
     pub features: &'static [&'static Feature],
-    /// The id of the op `create`, which opens a connection. No op of heph's has the same.
+    /// The id of the op `create`, which opens a connection. No op that heph serves has the same id.
     pub create: u32,
-    /// Whether a port with these functions has the one that the feature needs. Most need none.
+    /// Whether a port with these functions has the one that the feature needs. Most features need
+    /// none.
     pub carries: fn(&Feature, link::PortFns) -> bool,
-    /// Whether a `link` feature works between two sides that share this much. Only those are asked
-    /// about, and one that does not cross is never used: see [`Over`](crate::agree::Over).
+    /// Whether a `link` feature works between two sides that share this much. It is asked only about
+    /// `link` features. A feature that does not cross is never used: see
+    /// [`Over`](crate::agree::Over).
     pub crosses: Crosses,
-    /// Writes the protocol's `Error`, as a plugin fails. It cannot fail: what it cannot say it leaves
-    /// out.
+    /// Writes the protocol's `Error` for a failure of the plugin. It cannot fail: it leaves out what
+    /// the message cannot hold.
     pub write_error: WriteError,
-    /// The same as heph fails, whose errors may say less.
+    /// Writes the protocol's `Error` for a failure of heph, whose errors may say less.
     pub write_heph_error: WriteError,
-    /// Reads one. Bytes that are no `Error` become an error that says so.
+    /// Reads the protocol's `Error`. Bytes that are no `Error` become an error that says so.
     pub read_error: fn(&[u8], &Features) -> anyhow::Error,
     /// Writes the protocol's cancel message: [`cancel::write`].
     pub write_stop: fn(Reason) -> Vec<u8>,
-    /// Reads one, and nothing in it is an error: [`cancel::read`].
+    /// Reads the protocol's cancel message. It never fails: [`cancel::read`].
     pub read_stop: fn(&[u8]) -> Reason,
 }
 
-/// How much a side sends and takes. A side may be stricter than the protocol, not laxer.
+/// How much a side sends and takes. A side may be stricter than the protocol, but not less strict.
 #[derive(Debug, Clone)]
 pub struct Limits {
-    /// How deep a message is that is taken. How long it is says `message`, for both ways.
+    /// How deep a message that this side takes may be. `message` limits its length, in both
+    /// directions.
     pub decode: buffa::DecodeOptions,
-    /// Bytes of a message.
+    /// The most bytes of a message.
     pub message: usize,
-    /// Bytes of a payload that is no message.
+    /// The most bytes of a payload that is no message.
     pub raw: usize,
-    /// References of one message.
+    /// The most references of one message.
     pub references: usize,
 }
 
@@ -123,17 +126,19 @@ impl Limits {
     }
 }
 
-/// What the ops of a connection, or of one component of it, hold to. A clone is the same one.
+/// The terms and the state that the ops of a connection, or of one component of it, follow. A clone
+/// is the same line.
 #[derive(Clone)]
 pub struct Line(Arc<Shared>);
 
 struct Shared {
     whole: Arc<Whole>,
-    /// Of what this side sends.
+    /// The terms of what this side sends.
     sending: Terms,
-    /// Of what it gets. The other side may send what this one must not, over a link that lacks it.
+    /// The terms of what this side receives. Over a link that lacks a feature, the other side may
+    /// send what this side must not.
     receiving: Terms,
-    /// Of a guest's object, on heph's side: the guest's root ([`Line::holding_root`]).
+    /// For an object of a guest, on heph's side: the guest's root ([`Line::holding_root`]).
     root: Option<Arc<link::Remote>>,
 }
 
@@ -141,7 +146,7 @@ struct Shared {
 struct Whole {
     schema: &'static Schema,
     side: Side,
-    /// The schema's, for this side.
+    /// The function of the schema that writes the errors of this side.
     write_error: WriteError,
     references: usize,
     unsent: AtomicU64,
@@ -149,7 +154,7 @@ struct Whole {
     state: create::State,
     /// The digest of what this side agreed on.
     agreed: [u8; 16],
-    /// Of a guest's session: the other side's root, which is not the link's.
+    /// For the session of a guest: the other side's root, which is not the root of the link.
     guest: Option<Weak<link::Remote>>,
 }
 
@@ -180,10 +185,11 @@ impl Whole {
 }
 
 impl Line {
-    /// One that is open from the start, with no handshake behind it: for a link that a test opened
-    /// itself. A connection's comes from [`connect`] or [`accept`].
+    /// A line that is open from the start, without a handshake. It is for a link that a test opened
+    /// itself. The line of a real connection comes from [`connect`] or [`accept`].
     ///
-    /// `number` is the protocol number that both sides agreed on. Errors go out as a plugin's do.
+    /// `number` is the protocol number that both sides agreed on. Errors are written as a plugin
+    /// writes them.
     pub fn new(
         schema: &'static Schema,
         number: u32,
@@ -210,16 +216,17 @@ impl Line {
         }))
     }
 
-    /// The id that the agreed number has for an op. Never `O::ID`, which is only the newest number's:
-    /// an older peer knows the op that stood in its place.
+    /// The id that the agreed number has for an op. Do not use `O::ID` instead: it is the id at the
+    /// newest number, and an older peer knows the op that stood in its place.
     fn id_of<O: op::Op<Session>>(&self) -> u32 {
         O::id(self.sending().number)
     }
 
-    /// Before an op of this side is written.
+    /// Checks that this side may send the op. Call it before the op is written.
     fn check_sends<O: op::Op<Session>>(&self) -> anyhow::Result<()> {
         let Whole { schema, state, .. } = &*self.0.whole;
-        // Its reply holds what has to be compared, which only `Handshake::create` does.
+        // The reply to `create` holds the digest that has to be compared, and only
+        // `Handshake::create` compares it.
         ensure!(
             self.id_of::<O>() != schema.create,
             "`{}` is only sent to open a connection",
@@ -228,25 +235,27 @@ impl Line {
         state.check_sends()
     }
 
-    /// The other side's root object. `peer` is the link's, which for a guest's session is another's.
+    /// The other side's root object. `peer` is the root of the link. In the session of a guest, that
+    /// is not the root that this returns.
     pub fn root(&self, peer: link::Peer) -> Remote {
         Remote::root(peer, self.clone())
     }
 
-    /// Of a guest's session: the other side's root, unless it has ended. The outer `None` is for any
-    /// other session, whose root is the link's.
+    /// For the session of a guest: the other side's root, or an inner `None` if it has ended. The
+    /// outer `None` is for any other session, whose root is the root of the link.
     fn guests_root(&self) -> Option<Option<Arc<link::Remote>>> {
         self.0.whole.guest.as_ref().map(Weak::upgrade)
     }
 
-    /// The line for an object of the other side. On heph's side one of a guest's holds the guest's root,
-    /// so that heph ends the root after every other object of the guest: a [`Remote`] drops its line
-    /// last. What comes in over such a line gets the same one.
+    /// The line for an object of the other side. On heph's side, the line for an object of a guest
+    /// holds the guest's root. A [`Remote`] drops its line last, so heph ends the root after every
+    /// other object of the guest. An object that comes in over such a line gets the same line.
     ///
-    /// Nothing is served with it: the guest would hold its own root by an object of heph's. A plugin's
-    /// line holds nothing, since a task of its own that kept an object would keep heph's root.
+    /// Do not serve an object with this line: the guest would then hold its own root through an object
+    /// of heph's. On a plugin's side the line does not hold the root. Otherwise a task of the plugin
+    /// that kept an object would also keep heph's root.
     ///
-    /// It is no field of `Remote`, which every call of every plugin would pay for.
+    /// The root is not a field of `Remote`, because every call of every plugin would pay for it.
     fn holding_root(self) -> anyhow::Result<Self> {
         let Shared {
             whole,
@@ -271,9 +280,9 @@ impl Line {
         serve::own(self.clone(), route)
     }
 
-    /// How many one-way ops could not be sent. Their senders were told, and mostly do not look. One
-    /// that is sent after the close is not counted: like one that is on its way then, it is lost
-    /// without a word.
+    /// How many one-way ops could not be sent. Their senders got the error, but most of them ignore
+    /// it. An op that is sent after the close is not counted. It is lost without an error, like an op
+    /// that is on its way during the close.
     pub fn unsent(&self) -> u64 {
         self.0.whole.unsent.load(Ordering::Relaxed)
     }
@@ -292,7 +301,7 @@ impl Line {
         self.0.whole.unserved.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// What may be in a message that arrives, for one whose converter asks.
+    /// The features that a message from the other side may use, for the code that converts it.
     pub fn features(&self) -> &Features {
         &self.receiving().features
     }
@@ -301,7 +310,8 @@ impl Line {
         &self.0.sending
     }
 
-    /// What the other side's messages are held to: to read one with that came inside of a reply.
+    /// The terms for the messages of the other side. Use them to read a message that came inside a
+    /// reply.
     pub fn receiving(&self) -> &Terms {
         &self.0.receiving
     }

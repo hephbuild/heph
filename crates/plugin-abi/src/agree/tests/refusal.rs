@@ -607,7 +607,6 @@ fn renders_what_is_known() {
     );
 }
 
-/// Nothing a manifest, a library or a peer wrote reaches the terminal as it is.
 #[test]
 fn a_guest_is_named_with_its_host() {
     let id = |answers| PluginId {
@@ -674,6 +673,7 @@ fn a_guest_is_named_with_its_host() {
     }
 }
 
+/// Nothing a manifest, a library or a peer wrote reaches the terminal as it is.
 #[test]
 fn renders_no_text_of_a_peer_unescaped() {
     let evil = "\u{1b}[2J\r\n\u{202e}";

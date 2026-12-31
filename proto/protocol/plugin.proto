@@ -73,7 +73,7 @@ message CreateReply {
 
 message CreateConfig {
   // The name the plugin was loaded under. Its components are reached by it, and the addresses of
-  // the plugin's files are made of it. The plugin has no say in it.
+  // the plugin's files are made of it. The plugin cannot choose it.
   string name = 1;
   // SECRET, the values, since a user may write one there. The plugin's `options:` in the workspace's
   // configuration, as written. Only the plugin knows which are valid: it fails the call for one it
@@ -85,7 +85,7 @@ message CreateConfig {
   string workspace_root = 3;
   // A directory of the plugin's own that exists already and that heph never cleans. Every version
   // of the plugin, and every heph process at work in the workspace, has the same one at the same
-  // time, so what is written there has to bear that.
+  // time, so what a plugin writes there has to be safe for all of them.
   string state_dir = 4;
   // Directories that a walk of the workspace does not enter.
   repeated string skip_dirs = 5;
@@ -102,8 +102,8 @@ message CreateConfig {
   // - `*`: any number of characters, also none, but no `/`: `*.go` matches `.go`;
   // - `**`, as a whole name: any number of names, also none. `a/**/b` matches `a/b` too, and `a/**`
   //   matches `a` and all below it;
-  // - `[ab]`, `[a-z]`: one of these characters. `[!ab]`: one that is none of them, and not `/`. `[^ab]` is
-  //   no such thing: it is one of the three. A `*`, `?` or `{` in a class stands for itself: `[*]`;
+  // - `[ab]`, `[a-z]`: one of these characters. `[!ab]`: one that is none of them, and not `/`. `[^ab]` does
+  //   not negate: it is one of the three characters. A `*`, `?` or `{` in a class stands for itself: `[*]`;
   // - `{a,b/*.go}`: one of the alternatives. Each is a pattern of these parts, `{…}` included.
   //
   // A user can write more, which heph reads as Rust's `wax` does and passes on as it is: a `\` before a

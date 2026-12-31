@@ -79,8 +79,8 @@ impl Future for ReplyFuture {
             }
             Reply::Failed(_) | Reply::Done => None,
         };
-        // After a non-pending poll only `drop` is called, and nothing speaks
-        // for waiting with it.
+        // After a non-pending poll only `drop` may be called, and there is no
+        // reason to delay it. So the peer's future is dropped here.
         let state = std::mem::replace(&mut self.state, Reply::Done);
         Poll::Ready(match (answer, state) {
             (Some(answer), _) => answer,
@@ -132,7 +132,8 @@ struct CancelState {
 
 impl Cancel {
     fn lock(&self) -> MutexGuard<'_, CancelState> {
-        // No foreign code runs under it.
+        // No foreign code runs under this lock, so a poisoned one still holds a
+        // valid state.
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -141,8 +142,8 @@ impl Cancel {
         self.lock().why.clone()
     }
 
-    /// Resolves once the caller has cancelled, with its reason. Never, if it
-    /// does not.
+    /// Resolves with the caller's reason once the caller has cancelled. If the
+    /// caller does not cancel, it never resolves.
     pub fn cancelled(&self) -> Cancelled {
         Cancelled {
             cancel: self.clone(),
@@ -218,8 +219,8 @@ impl Drop for Cancelled {
     }
 }
 
-/// A future this side runs for its peer. The link calls its methods one at a
-/// time, from any thread, which `&mut self` makes sure of.
+/// A future this side runs for its peer. The link may call its methods from any
+/// thread, but only one at a time, which `&mut self` ensures.
 pub struct ServedFuture {
     conn: &'static Conn,
     /// `None` once it has answered.
@@ -242,8 +243,8 @@ impl ServedFuture {
     /// Runs it. After a reply only `drop` may follow; another poll is answered
     /// with `HEPH_GONE`.
     ///
-    /// A pending future is also woken by the close of the connection, whatever
-    /// it waits for itself.
+    /// The close of the connection also wakes a pending future, whatever the
+    /// future itself waits for.
     pub fn poll(&mut self, waker: &Waker) -> Poll<RawReply> {
         let _scope = Scope::Poll.enter(self.conn);
         let done = match guarded(|| self.step(waker)) {
@@ -270,19 +271,22 @@ impl ServedFuture {
                 };
                 let polled = future.as_mut().poll(&mut Context::from_waker(waker));
                 let Poll::Ready(outcome) = polled else {
-                    // Parking tests for a close under the lock that a close
-                    // takes, so one of the two sees the other.
+                    // `park` checks for a close under the lock that a close
+                    // takes. So either `park` sees the close, or the close
+                    // sees this future and wakes it.
                     let parked = self.conn.table.park(&mut self.parked, waker.clone());
                     return if parked.is_ok() { Poll::Pending } else { gone };
                 };
                 outcome
             }
         };
-        // Only now do the reply's references pass: `poll` returns it.
+        // The reply's references pass to the caller only here, because `poll`
+        // returns this reply.
         Poll::Ready(self.conn.answer(outcome))
     }
 
-    /// Drops what is left. Nobody can be told of a panic in there.
+    /// Drops what is left. A panic in a drop is discarded, because there is
+    /// nobody left to report it to.
     fn end(&mut self) {
         if self.work.is_none() && self.cancel.is_none() && self.parked.is_none() {
             return;
@@ -298,7 +302,7 @@ impl ServedFuture {
     pub fn cancel(&mut self, why: &[u8]) {
         let _scope = Scope::Short.enter(self.conn);
         if let Some(cancel) = &self.cancel {
-            // A waker that panics has had its wake.
+            // A panic in a waker is discarded: that waker has had its wake.
             drop(guarded(|| cancel.set(why)));
         }
     }

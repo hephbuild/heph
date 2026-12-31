@@ -1,9 +1,9 @@
 //! A plugin's assets (`AssetRequest` and `AssetReply` in `heph.proto`).
 //!
-//! The types here say what the messages say. Today's `HostAssetTree` doesn't
-//! say whether an asset is a file or a directory: its one file has the asset's
-//! name, and so can the one file in a directory. Whoever reads the asset for
-//! heph knows, and makes an [`Asset`].
+//! The types here say what the messages say. `HostAssetTree` does not say
+//! whether an asset is a file or a directory: the one file of a file asset has
+//! the asset's name, and so can the one file in a directory. The code that reads
+//! the asset for heph knows which it is, and makes an [`Asset`].
 
 use super::{check_relative, each, required, required_msg};
 use crate::protocol::pb;

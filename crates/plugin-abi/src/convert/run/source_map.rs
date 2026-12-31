@@ -10,8 +10,8 @@ use std::ffi::OsString;
 use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 use std::path::{Path, PathBuf};
 
-/// `path` is below the sandbox's workspace, and any bytes that a file system
-/// takes.
+/// `path` is relative to the sandbox's workspace. It can hold any bytes that a
+/// file system accepts.
 pub fn source_map_entry_to_pb(path: &Path, addr: &Addr) -> anyhow::Result<pb::SourceMapEntry> {
     check_path(path)?;
     Ok(pb::SourceMapEntry {
@@ -33,8 +33,8 @@ pub fn source_map_entry_from_pb(entry: pb::SourceMapEntry) -> anyhow::Result<(Pa
     Ok((path, addr_from_pb(addr).context("SourceMapEntry.addr")?))
 }
 
-/// The path is the one that the target which made the file declared, and so as
-/// free as that one.
+/// The target that made the file declared this path, so the rule for a declared
+/// path applies.
 fn check_path(path: &Path) -> anyhow::Result<()> {
     check_inside(path.as_os_str().as_bytes(), "SourceMapEntry.path")
 }
@@ -59,7 +59,7 @@ mod tests {
             let path = PathBuf::from(OsString::from_vec(path.to_vec()));
             let entry = source_map_entry_to_pb(&path, &addr).expect("a record");
             let got = source_map_entry_from_pb(entry).expect("an entry");
-            // The text: two `Path`s are equal without their `.`.
+            // This compares the text, because two `Path`s that differ only in a `.` are equal.
             assert_eq!(got.0.as_os_str(), path.as_os_str());
             assert_eq!(got.1, addr);
         }

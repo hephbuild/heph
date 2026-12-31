@@ -1,8 +1,9 @@
-//! Writes what converters do into their vectors files, and holds them to it.
+//! Writes what converters do into their vectors files, and checks that they still do it.
 //!
-//! Whoever writes a converter gives messages for each of its functions, and [`hold`] runs them
-//! through it. Each runs as on a connection at the number before, with every feature that number
-//! has. `protogen` refuses a function without a record, and hashes the file into its number's digest.
+//! The author of a converter gives example messages for each of its functions, and [`hold`] runs the
+//! converter on them. Each example runs as on a connection at the number before, with every feature
+//! that number has. `protogen` refuses a function without a record, and hashes the file into the
+//! digest of its number.
 
 use super::{Call, End, File, Function, HEADER, Record, Refuse as Word};
 use crate::codec::Past;
@@ -13,10 +14,10 @@ use buffa::{DecodeOptions, Message, MessageName};
 use std::collections::BTreeSet;
 use std::path::Path;
 
-/// Set, [`hold`]'s tests write the files.
+/// If this environment variable is set, the tests that call [`hold`] write the files.
 pub const UPDATE: &str = "HEPH_VECTORS_UPDATE";
 
-/// A number with a converter, and what gives its examples.
+/// A number with a converter, and the function that gives its examples.
 pub type Converter = (u32, fn(&mut Recording));
 
 /// What a converter's functions did with its examples, in the order they were given.
@@ -25,7 +26,7 @@ pub struct Recording {
     number: u32,
     terms: Terms,
     records: Vec<Record>,
-    /// Examples that no peer sends, and results that none may get.
+    /// Examples that no peer can send, and results that no peer may get.
     wrong: Vec<String>,
 }
 
@@ -67,8 +68,8 @@ impl Recording {
         }
     }
 
-    /// `up` and `down` of a message, everything inside it converted too. `older` are messages of
-    /// the number before, `newer` of this one.
+    /// Records `up` and `down` of a message, with everything inside it converted too. `older` are
+    /// messages of the number before, and `newer` are messages of this number.
     pub fn message<M>(&mut self, older: Vec<M>, newer: Vec<M>)
     where
         M: Reshaped + Message + MessageName,
@@ -92,9 +93,9 @@ impl Recording {
         }
     }
 
-    /// A peer at the number before calls `op`, and this side has `new` in its place: each example is
-    /// a request that comes in, and the reply that `new` gives. Both functions are the converter's
-    /// own, whose messages are all at this number.
+    /// A peer at the number before calls `op`, and this side has `new` in its place. Each example is
+    /// a request that comes in, and the reply that `new` gives. `request` and `reply` are functions of
+    /// the converter, and all their messages are at this number.
     pub fn inbound<Q: Payload, R: Payload, Request: Payload, Reply: Payload>(
         &mut self,
         (op, new): (u32, u32),
@@ -147,7 +148,7 @@ impl Recording {
         }
     }
 
-    /// A peer at the number before calls `op`, which this number has no more.
+    /// A peer at the number before calls `op`, which this number does not have.
     pub fn removed<Q: Payload, Reply: Payload>(
         &mut self,
         op: u32,
@@ -196,7 +197,7 @@ impl Recording {
     }
 }
 
-/// The first line of its records.
+/// The first line of the records of a function.
 fn head(function: &Function) -> String {
     match function {
         Function::Up(message) => format!("up {message}"),
@@ -206,9 +207,9 @@ fn head(function: &Function) -> String {
     }
 }
 
-/// Fails with all that differs unless each of `converters` gives for its examples what its file in
-/// `dir` has, and every vectors file there is one's. With `update` the files are written instead.
-/// `features` is the protocol's generated list.
+/// Checks that each of `converters` gives for its examples what its file in `dir` has. Every vectors
+/// file in `dir` must belong to one of them. The error lists everything that differs. With `update`
+/// the files are written instead. `features` is the generated list of the protocol.
 pub fn hold(
     dir: &Path,
     features: &'static [&'static Feature],
@@ -263,7 +264,7 @@ fn same(was: &str, now: &str) -> Result<(), String> {
         return Ok(());
     }
     let (mut old, mut new) = (was.lines(), now.lines());
-    // What a line belongs to stands behind the last empty one.
+    // The first line after an empty one names the record that the lines after it belong to.
     let (mut line, mut of, mut starts) = (0_usize, HEADER, false);
     let (was, now) = loop {
         line = line.saturating_add(1);
@@ -272,7 +273,7 @@ fn same(was: &str, now: &str) -> Result<(), String> {
             of = now.or(was).unwrap_or(of);
         }
         starts = now == Some("");
-        // Without a difference in a line, it is in how the last one ends.
+        // If no line differs, the difference is in how the last line ends.
         if was != now || was.is_none() {
             break (was.unwrap_or("nothing"), now.unwrap_or("nothing"));
         }

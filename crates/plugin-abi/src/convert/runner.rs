@@ -67,8 +67,8 @@ pub fn runner_decl_from_pb(d: pb::RunnerDecl) -> Declared {
 
 // ---- A command ----
 
-/// Fails for what no process can be started from, which today is found out at
-/// the start.
+/// Fails for a command that no process can be started from. heph's own type
+/// allows one, and only the start of the process finds it.
 pub fn command_to_pb(c: SpecRewrite) -> anyhow::Result<pb::Command> {
     take_apart!(let SpecRewrite {
         program,
@@ -114,8 +114,8 @@ fn check_command(program: &Path, cwd: &Path) -> anyhow::Result<()> {
     check_absolute_bytes(cwd.as_os_str().as_bytes(), "Command.cwd")
 }
 
-/// Of two with one key the later one holds, as when a process is started. A
-/// receiver never has to know, whichever of them it would look at.
+/// Of two variables with one key the later one holds, as when a process is
+/// started. The receiver gets one, so it does not need to know this rule.
 fn once_each(env: Vec<(OsString, OsString)>) -> BTreeMap<OsString, OsString> {
     env.into_iter().collect()
 }
@@ -141,7 +141,7 @@ impl Environment {
             fingerprint,
             config,
             visible_dirs,
-            // What belongs to one call, and not to the environment.
+            // These belong to one call, not to the environment.
             request_id: _,
             ctoken: _,
             tty: _,
@@ -156,9 +156,10 @@ impl Environment {
     }
 }
 
-/// Takes out of `env` what no process can be given: it would fail the whole
-/// command, and a target may have it from heph's own environment
-/// (`pass_env = ["*"]`), where today's spawn leaves it out.
+/// Removes from `env` each variable whose name no process can be given. One such
+/// variable would fail the conversion of the whole command. A target can get one
+/// from heph's own environment (`pass_env = ["*"]`), and heph's own spawn leaves
+/// it out.
 pub fn drop_unnameable(env: &mut Vec<(OsString, OsString)>) {
     env.retain(|(key, _)| {
         let key = key.as_bytes();
@@ -181,7 +182,8 @@ fn visible_dirs_to_pb(dirs: &[PathBuf], field: &'static str) -> anyhow::Result<V
     Ok(dirs)
 }
 
-/// Another order would make one environment two.
+/// Refuses directories that are not sorted, or are there twice. Otherwise one
+/// environment could arrive in two forms and count as two.
 fn visible_dirs_from_pb(dirs: Vec<String>, field: &'static str) -> anyhow::Result<Vec<PathBuf>> {
     for (dir, next) in dirs.iter().zip(dirs.iter().skip(1)) {
         if dir >= next {
@@ -382,7 +384,7 @@ fn endpoint_from_pb(e: pb::HostEndpoint) -> anyhow::Result<ClientEndpoint> {
 
 const LOOPBACK_IP: Ipv4Addr = Ipv4Addr::LOCALHOST;
 
-/// heph's type can hold any address, and the message has one.
+/// heph's type can hold any IP address, and the message allows only one.
 pub(super) fn loopback_to_pb(at: SocketAddr) -> anyhow::Result<pb::Loopback> {
     if at.ip() != IpAddr::V4(LOOPBACK_IP) {
         bail!("Loopback.ip is {}, and it is {LOOPBACK_IP}", at.ip());
@@ -414,8 +416,8 @@ pub(super) fn loopback_from_pb(l: pb::Loopback) -> anyhow::Result<SocketAddr> {
     }
 }
 
-/// An answer that does not cross fails the call, which heph takes for
-/// "unreachable".
+/// An answer that does not cross fails the call, and heph treats a failed call
+/// as "unreachable".
 pub fn host_route_reply_to_pb(r: ClientRoute) -> anyhow::Result<pb::HostRouteReply> {
     use pb::host_route_reply::{Direct, Route, Unreachable};
     let route = match r {
@@ -423,7 +425,8 @@ pub fn host_route_reply_to_pb(r: ClientRoute) -> anyhow::Result<pb::HostRouteRep
             __buffa_unknown_fields: Default::default(),
         }),
         variant!(ClientRoute::Unreachable { reason }) => Route::from(Unreachable {
-            // As the runner said it: a call that failed would say that instead.
+            // In the runner's own words. Failing the call instead would replace
+            // them with the error of the call.
             reason: Some(reason),
             __buffa_unknown_fields: Default::default(),
         }),
@@ -463,8 +466,8 @@ pub fn host_route_reply_from_pb(r: pb::HostRouteReply) -> anyhow::Result<ClientR
 /// What a run asks heph: its command, in the environment of its runner.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrepareExec {
-    /// The origin of the input that stands for the runner. Today a driver
-    /// names the runner's address, and heph takes any.
+    /// The origin of the input that stands for the runner. It is not the
+    /// runner's address: heph takes only a runner input of the target's def.
     pub runner_origin_id: String,
     /// Its `PATH` starts with the driver's [`PathPolicy::prefix`](hexecrunner::PathPolicy::prefix).
     pub command: SpecRewrite,
@@ -538,9 +541,9 @@ pub fn prepare_exec_from_pb(p: pb::PrepareExecRequest) -> anyhow::Result<Prepare
     })
 }
 
-/// `command` is final, its `PATH` put together: `supplies_environment` of
-/// heph's own [`PrepareOutcome`](hexecrunner::PrepareOutcome) has done its
-/// work by then, and does not cross.
+/// `command` is final, and its `PATH` is complete. heph has already used the
+/// `supplies_environment` of its own [`PrepareOutcome`](hexecrunner::PrepareOutcome)
+/// to build that `PATH`, so the field does not cross.
 pub fn prepare_exec_reply_to_pb(command: SpecRewrite) -> anyhow::Result<pb::PrepareExecReply> {
     Ok(pb::PrepareExecReply {
         command: command_to_pb(command)

@@ -11,9 +11,9 @@
 //! impl driver::Preflight for Compile { … }
 //! ```
 //!
-//! The list and the `impl`s are held to each other by the compiler, in both directions, so neither
-//! can be forgotten (`ability_refusals_tests.rs` has each mistake). heph is told only what is listed, and
-//! never calls the rest.
+//! The compiler checks the list against the `impl`s, in both directions, so neither can be forgotten
+//! (`ability_refusals_tests.rs` has each mistake). heph is told only what is listed, and never calls
+//! the rest.
 
 use crate::feature::{Feature, Features};
 use std::marker::PhantomData;

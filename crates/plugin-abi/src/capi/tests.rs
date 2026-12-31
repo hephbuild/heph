@@ -797,8 +797,8 @@ fn future_functions_are_called_as_the_rules_say() {
     assert_eq!(raw.log(), ["dropped"], "abandoned before the first poll");
 }
 
-/// A future of heph that the plugin still holds is woken by the close and says
-/// `GONE`; so does one that is polled for the first time after it.
+/// The close wakes a future of heph that the plugin still holds, and the future
+/// says `GONE`. One that is polled for the first time after the close says it too.
 #[test]
 fn future_pending_wakes_at_close() {
     let (connection, _host, plugin) = pair();
@@ -1027,7 +1027,7 @@ fn connection_with_a_broken_table_is_refused() {
         table[slot] = bad;
         assert!(!check(&table), "slot {slot} is {bad}");
     }
-    // The plugin's side says so in its hello, and does not open one.
+    // The plugin's side refuses the host's port in its hello, and gives none back.
     let greeting = HephMsg::EMPTY;
     let mut reply = HephMsg::EMPTY;
     let mut plugin = HephPort {
@@ -1062,7 +1062,7 @@ fn use_all_of(peer: Peer) {
     drop(kept);
 }
 
-/// The error of an op that called when it may not.
+/// `answer` is the error of an op that made a call where none is allowed.
 fn assert_told(what: &str, answer: Result<Message, Failure>) {
     let error = text(answer);
     let told = error.contains("hand the work over first, then call");

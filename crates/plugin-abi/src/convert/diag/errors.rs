@@ -21,14 +21,14 @@ use hplugin::error::{
 use pb::error::Typed;
 use std::error::Error as StdError;
 
-/// A call of the other side that needed a feature which one side lacks.
+/// The other side made a call that needed a feature which one side lacks.
 ///
-/// [`feature::Absent`] is the same where the call was refused. This one has the feature by its name,
-/// because the side that reads it may be older than the feature.
+/// [`feature::Absent`] is the same error on the side that refused the call. This type names the
+/// feature by a string, because the side that reads it may be older than the feature.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MissingFeature {
     pub feature: String,
-    /// `None`: what is between the two sides does not carry it.
+    /// `None`: the connection between the two sides cannot carry the feature.
     pub lacks: Option<Side>,
     /// What does not work without it, in the words of the side that knows it.
     pub message: Option<String>,
@@ -69,13 +69,13 @@ static UNNAMED: CycleError = CycleError::new(Vec::new());
 impl ErrorMessage for pb::Error {
     type Typed = Typed;
 
-    /// In the order that the schema says.
+    /// In the order that the schema gives.
     const ARMS: &'static [Arm<Typed>] = &[
         cycle,
         cancelled,
         missing_feature,
         diagnostic,
-        // An exit that is known, before a failure that says none.
+        // A failure with a known exit comes before a failure without one.
         process_failed_with_exit,
         any_process_failed,
     ];
@@ -138,7 +138,7 @@ impl ErrorMessage for pb::Error {
                 } = &**c;
                 let bytes: usize = path.iter().map(addr_bytes).sum();
                 Words {
-                    // One that is longer goes, and leaves its room to the others.
+                    // A path that is too long is dropped, so it takes no room from the other texts.
                     whole: if bytes > ERROR_TEXT_MAX_BYTES {
                         0
                     } else {
@@ -175,11 +175,11 @@ impl ErrorMessage for pb::Error {
         }
     }
 
-    /// heph's own walk, which goes into an error that a memoizer shares.
+    /// Uses [`frames`], which also walks into an error that a memoizer shares.
     ///
-    /// It takes an aggregate as one error. Its members are failures beside each other and no chain,
-    /// and its text has them all. Where they are all a stop, or all a cycle, so is the aggregate:
-    /// that follows it as a link of its own.
+    /// An aggregate is one link. Its members are separate failures and not a chain, and its text
+    /// has them all. When every member is a cancellation, or every member is a cycle, the aggregate
+    /// counts as one too, and an extra link after it says so.
     fn links(error: &anyhow::Error) -> Vec<Link<'_>> {
         let walked = frames(error);
         let mut links: Vec<_> = walked
@@ -206,11 +206,12 @@ const FROM_HEPH: &[Arm<Typed>] = &[
     any_process_failed,
 ];
 
-/// `error`, which heph answers a plugin's call with. Its diagnostic is text: typed, the plugin's own
-/// failure would carry it back to heph, which would show it as the plugin's.
+/// The message for `error`, when heph answers a plugin's call with it. A diagnostic in it is sent as
+/// text. If it were typed, the plugin's own failure would carry it back, and heph would show it as
+/// the plugin's.
 ///
-/// `blank` takes out what this plugin must not read. The name of a feature stays: heph and the plugin
-/// decide by it.
+/// `blank` removes what this plugin must not read. The name of a feature stays, because heph and the
+/// plugin act on it.
 pub fn error_from_heph(
     error: &anyhow::Error,
     features: &Features,
@@ -227,12 +228,12 @@ pub fn error_from_heph(
     to_message_with(error, features, FROM_HEPH, Some(&but_names))
 }
 
-/// The same as bytes: what heph's end of a session writes its errors with.
+/// [`error_from_heph`] as bytes. heph's end of a session writes its errors with this.
 pub fn write_from_heph(error: &anyhow::Error, features: &Features) -> Vec<u8> {
     error_from_heph(error, features, None).encode_to_vec()
 }
 
-/// `error` over `causes`, and itself if there are none.
+/// `error` as the context of `causes`, or `error` alone if there are none.
 fn over<E: StdError + Send + Sync + 'static>(
     causes: Option<anyhow::Error>,
     error: E,
@@ -243,7 +244,8 @@ fn over<E: StdError + Send + Sync + 'static>(
     }
 }
 
-/// What an error is that holds other failures and isn't that itself.
+/// For an error that holds other failures: the cycle or the cancellation that it amounts to, if any.
+/// The error's own type does not say so.
 fn sums_up<'e>(link: &Link<'e>) -> Option<&'e (dyn StdError + 'static)> {
     if let Some(failure) = link.downcast_ref::<TargetFailure>() {
         return failure.record.cancelled.then_some(&CancelledError as _);
@@ -279,7 +281,7 @@ fn cycle(link: &Link<'_>) -> Option<Typed> {
     let path = link
         .downcast_ref()
         .map_or(&[][..], |c: &CycleError| &c.path);
-    // An error is never refused, so an address that can't be sent is one that the path has not.
+    // Sending an error must not fail, so an address that can't be sent is left out of the path.
     let right = path.iter().filter(|a| addr_to_pb(a).is_ok()).cloned();
     let cycle = pb::error::Cycle {
         path: cut_path(path.len(), right)
@@ -295,9 +297,9 @@ fn cancelled(link: &Link<'_>) -> Option<Typed> {
     is_cancel(link).then(|| pb::error::Cancelled::default().into())
 }
 
-/// The feature that a failed call needed and that is off: the call was refused, or the other side
-/// said so. `None` for what another target or another plugin failed for, and for what is a
-/// [`TargetLacks`] already: neither is this plugin's.
+/// The feature that a failed call needed and that is off. Either the call was refused, or the other
+/// side said so. `None` for a failure of another target or another plugin, and for an error that has
+/// a [`TargetLacks`] already, because neither is about this plugin.
 #[must_use]
 pub fn lacking(error: &anyhow::Error) -> Option<Lacking> {
     if find::<TargetFailure>(error).is_some() || find::<TargetLacks>(error).is_some() {
@@ -319,10 +321,10 @@ pub fn lacking(error: &anyhow::Error) -> Option<Lacking> {
     })
 }
 
-/// `error` without the link whose text [`lacking`] gave, for whoever says that text above the rest.
-/// `None`: it said nothing else.
+/// `error` without the link whose text [`lacking`] gave. It is for a caller that shows that text
+/// above the rest. `None`: the error has no other link.
 ///
-/// The link is found by its type. An error with the feature in one of several failures that it holds
+/// The link is found by its type. An aggregate that has the missing feature in one of its failures
 /// stays as it is.
 #[must_use]
 pub fn without_missing(error: anyhow::Error) -> Option<anyhow::Error> {
@@ -344,7 +346,7 @@ pub fn without_missing(error: anyhow::Error) -> Option<anyhow::Error> {
     Some(rebuild_chain(None, chain, Rebuild { bound: false, exit }))
 }
 
-/// The same of a use that heph has refused already, for a target.
+/// The missing feature of a [`TargetLacks`], which heph has already refused a target for.
 fn refused(link: &Link<'_>) -> Option<MissingFeature> {
     let refused = link.downcast_ref::<TargetLacks>()?;
     let lacks = match refused.reason {
@@ -369,7 +371,8 @@ fn missing_feature(link: &Link<'_>) -> Option<Typed> {
                 Why::Predates | Why::LeftOut => Some(absent.feature.side),
                 Why::OtherPredates => Some(absent.feature.side.other()),
                 Why::HostCannotCarry => None,
-                // Not older, so "upgrade it" is wrong, and the arm can't say so. Its text does.
+                // Neither side is too old, so the advice to upgrade would be wrong. The typed arm
+                // can't say that, but the error's text does.
                 Why::Differs | Why::Switch(_) | Why::NotImplemented => return None,
             };
             MissingFeature {
@@ -397,7 +400,7 @@ fn missing_feature(link: &Link<'_>) -> Option<Typed> {
     Some(absent.into())
 }
 
-/// Without a feature's name it is only what it says.
+/// Without a feature's name, only the message is left, as a plain error.
 fn raise_absent(absent: pb::error::Absent, causes: Option<anyhow::Error>) -> Option<anyhow::Error> {
     let pb::error::Absent {
         feature,
@@ -427,7 +430,7 @@ fn raise_absent(absent: pb::error::Absent, causes: Option<anyhow::Error>) -> Opt
 
 fn diagnostic(link: &Link<'_>) -> Option<Typed> {
     let d = link.downcast_ref::<Diagnostic>()?;
-    // The other side drops one without a message, and its text with it.
+    // The other side drops a diagnostic without a message, and the link's text would go with it.
     let says = !d.message.trim().is_empty();
     says.then(|| diagnostic_to_pb(d).into())
 }
@@ -449,7 +452,7 @@ fn process_failed(link: &Link<'_>) -> Option<pb::error::ProcessFailed> {
         take_apart!(let RemoteProcessFailed { message, exit } = failed);
         (None, Some(*exit), Some(message.clone()))
     } else {
-        // An aggregate answers with the exit of its first member that has one.
+        // The exit of an aggregate is the exit of its first member that has one.
         let multi = link.downcast_ref::<MultiError>()?;
         let exit = multi.0.iter().find_map(process_exit)?;
         (None, Some(exit), Some(multi.to_string()))
@@ -475,7 +478,7 @@ fn raise_process_failed(
     let exit = exit.into_option().and_then(exit_from_pb);
     match (message, exit) {
         (Some(message), Some(exit)) => over(causes, RemoteProcessFailed::new(message, exit)),
-        // heph has no error of a process that words itself and knows no exit.
+        // heph has no error type for a process failure with its own message and no known exit.
         (Some(message), None) => crate::session::error::over(causes, message),
         (None, exit) => over(causes, ProcessFailed::new(status.unwrap_or_default(), exit)),
     }
@@ -492,7 +495,7 @@ pub fn exit_to_pb(exit: Exit) -> pb::ExitStatus {
     }
 }
 
-/// `None`: it doesn't say how the process ended.
+/// `None`: the message doesn't say how the process ended.
 pub fn exit_from_pb(exit: pb::ExitStatus) -> Option<Exit> {
     use pb::exit_status::Status;
     let pb::ExitStatus {
@@ -505,12 +508,13 @@ pub fn exit_from_pb(exit: pb::ExitStatus) -> Option<Exit> {
     })
 }
 
-/// `error`, which `plugin` failed a call with that heph made at `stage`, about `addr` if about one
-/// target. Every such error goes through here before anything else sees it.
+/// Corrects `error`, with which `plugin` failed a call that heph made at `stage`. `addr` is the
+/// target of the call, if it was about one target. Every such error goes through here before
+/// anything else sees it.
 ///
-/// A diagnostic says that stage and that plugin, whatever was written there, so that no plugin passes
-/// its failure off as another's. A cycle that names no target runs through `addr`, for all that is
-/// known.
+/// A diagnostic gets that stage and that plugin, whatever the plugin wrote there, so no plugin can
+/// present its failure as another's. A cycle that names no target gets `addr` as its path, because
+/// nothing more is known.
 pub fn failed_call(
     mut error: anyhow::Error,
     stage: Stage,
@@ -529,7 +533,7 @@ pub fn failed_call(
     error
 }
 
-/// One sentence, escaped and cut as a diagnostic's message is.
+/// `text`, escaped and cut in the same way as a diagnostic's message.
 fn shown(text: &str) -> String {
     bound_text(text, MESSAGE_CAP, &mut false)
 }
@@ -540,8 +544,8 @@ fn path_from_pb(path: Vec<pb::Addr>) -> Vec<Addr> {
     cut_path(sent, right)
 }
 
-/// A path of `sent` addresses, of which `right` can be read. A path with a gap would name edges that
-/// aren't there. So one that can't be kept whole is a cycle through the first address that can.
+/// A path of `sent` addresses, of which `right` are the valid ones. A path with a gap would name
+/// edges that aren't there. So a path that can't be kept whole becomes its first valid address.
 fn cut_path(sent: usize, right: impl Iterator<Item = Addr>) -> Vec<Addr> {
     let mut path: Vec<Addr> = right.take(ERROR_CYCLE_MAX).filter(can_be_shown).collect();
     let bytes: usize = path.iter().map(text_bytes).sum();
@@ -573,7 +577,8 @@ fn text_bytes(a: &Addr) -> usize {
     texts(a).map(str::len).sum()
 }
 
-/// An address goes to a terminal as it is, and is one that a user can type.
+/// An address is printed to a terminal unescaped, so it must hold no control characters. It must
+/// also be one that a user can type.
 fn can_be_shown(a: &Addr) -> bool {
     let acts = |c: char| c.is_control() || is_terminal_control(c);
     text_bytes(a) <= MESSAGE_CAP

@@ -4,9 +4,9 @@ edition = "2024";
 //
 // A cache key holds the driver's name, `TargetDef.def_hash`, the references in the target's options,
 // the declared outputs and support files, and one record for each hashed input. Whatever else a run can
-// see and its output can depend on has to be in `def_hash`, and that is the driver's job: a fact missing
-// there is a stale result served as a fresh one. A comment below says so where a field is not in the
-// key.
+// see and its output can depend on has to be in `def_hash`, and that is the driver's job: if a fact is
+// missing there, heph serves a stale result as a fresh one. A comment below says so where a field is not
+// in the key.
 //
 // "Absent in a run": heph leaves the field out of `RunRequest.target`, since no key holds it. That says
 // nothing about the target. A list or a map is then empty, and a field that is required elsewhere is
@@ -25,10 +25,10 @@ message TargetDef {
   repeated string labels = 2;
   // The driver's own form of the target, given back to it byte for byte in `driver.apply_transitive`
   // and `driver.run`. heph never reads it; where it is JSON, `heph inspect def` shows it. Not in the
-  // key: `def_hash` has to cover what counts of it.
+  // key: `def_hash` has to cover every part of it that can change the output.
   bytes raw_def = 3;
   // What it depends on. Their order reaches no key. heph adds inputs of its own after `parse`, for
-  // the references in the options, so the driver finds more here later than it sent, and has to give
+  // the references in the options. So the driver finds more here later than it sent, and has to give
   // those back unchanged.
   repeated Input inputs = 4;
   // No two have one group: all paths of a group are in one `Output`.
@@ -66,7 +66,7 @@ message TargetDef {
   // so an output may not depend on it. Absent in a run, which finds what it got in
   // `RunRequest.allotment`.
   map<string, string> resources = 11;
-  // How long the run may take, in milliseconds; 0 is refused. heph holds the run to it, not the
+  // How long the run may take, in milliseconds; 0 is refused. heph enforces it, not the
   // driver. Absent: no limit. Not in the key, and absent in a run, whether there is a limit or not.
   uint64 timeout_ms = 12;
   // What to keep for the user of a run that failed because its process did. heph collects it from the
@@ -94,9 +94,9 @@ message Input {
   // - An input that came from a dependency's `transitive` gets an id distinct from all of the
   //   target's own.
   string origin_id = 3;
-  // Notes of the driver's to itself, given back in `RunInput.annotations`. In the key. heph reads
-  // none of them, and refuses the names it once did: `read_only`, `stage_per_file`, `unpack_root`,
-  // `source_map`, `tool_hint`, `scratch`, `credential`, `heph.deferred.src`.
+  // Notes that the driver writes for itself, given back in `RunInput.annotations`. In the key. heph reads
+  // none of them, and refuses the names that an older heph did read: `read_only`, `stage_per_file`,
+  // `unpack_root`, `source_map`, `tool_hint`, `scratch`, `credential`, `heph.deferred.src`.
   map<string, string> annotations = 4;
   // Whether the key covers the content. False only where the output cannot depend on it.
   bool hashed = 5;
@@ -125,10 +125,10 @@ message Input {
   InputDeclared declared = 12;
   // The name that the target's author gave this dependency (`lib` of `deps = {"lib": …}`), or that of
   // the driver's own option it is in. Never empty; several inputs may share one. Absent: it has none.
-  // heph asks by it twice: `Approval.notice` calls the input so, and of a transparent target `//p:t|lib`
-  // takes the inputs named `lib`, so there either every input has a name or none has. The target's own
-  // key does not hold it, and one that takes `//p:t|lib` holds the contents that it took. Absent in a run:
-  // where that reads the input is `origin_id`'s to say.
+  // heph uses it in two places. `Approval.notice` calls the input by it. Of a transparent target,
+  // `//p:t|lib` takes the inputs named `lib`, so there either every input has a name or none has. The
+  // target's own key does not hold it, and the key of one that takes `//p:t|lib` holds the contents that it
+  // took. Absent in a run: `origin_id` says where the run reads the input.
   string dep_name = 13;
 }
 
@@ -164,7 +164,7 @@ enum Role {
   ROLE_RUNTIME_READ = 5;
   // A `${src://…}`; heph makes this input. Hashed and staged.
   ROLE_SRC = 6;
-  // The driver adds it itself, and no option names it. Left unhashed, it is the driver's word that the
+  // The driver adds it itself, and no option names it. By leaving it unhashed, the driver declares that the
   // output does not depend on it.
   ROLE_DRIVER = 7;
 }
@@ -194,10 +194,10 @@ message Path {
     // Everything below it.
     string dir_path = 2;
     // A pattern: `?` and `*` within one name, `**` as a whole name for any number of directories,
-    // `[ab]`, `[a-z]` and `[!ab]` for one character. `[^ab]` does not negate: it is one of the three. A
-    // `*`, `?` or `[` that stands for itself is a class: `[*]`, `[[]`. Every other character stands for
-    // itself, also `{`, `(` and a backslash. What heph accepts, every later heph accepts, with the same
-    // meaning.
+    // `[ab]`, `[a-z]` and `[!ab]` for one character. `[^ab]` does not negate: it is one of the three
+    // characters. A `*`, `?` or `[` that stands for itself is a class: `[*]`, `[[]`. Every other character
+    // stands for itself, also `{`, `(` and a backslash. What heph accepts, every later heph accepts, with
+    // the same meaning.
     string glob = 3;
   }
   // Not in the key. Absent in a run, and required everywhere else.
@@ -239,7 +239,7 @@ message CacheConfig {
 enum DependentsKey {
   DEPENDENTS_KEY_UNSPECIFIED = 0;
   // Its own key, so that theirs is known without running it. heph puts the operating system and the
-  // architecture with it, and the target's output paths. The driver gives its word that the output
+  // architecture with it, and the target's output paths. The driver declares that the output
   // follows from these alone. heph refuses it with `enabled` off, with `max_age_local_ms`,
   // with an output for the source tree, and with an unhashed input whose role is not DRIVER.
   DEPENDENTS_KEY_HASHIN = 1;

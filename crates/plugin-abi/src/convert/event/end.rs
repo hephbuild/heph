@@ -1,12 +1,11 @@
 //! How a target ended, and what failed: `TargetEnd`, `FileFailed`, `Failure`.
 //!
-//! heph's end has an `error` and flags beside it, which readers take in one
-//! order; the schema has one `outcome`. Nothing is read out of `error`: its
-//! words are sent for a target that failed or was stopped, and for no other.
+//! heph's end has an `error` and flags beside it, which readers check in one
+//! order. The schema has one `outcome` instead. No fact is read from the text of
+//! `error`. That text is sent only for a target that failed or was stopped.
 //!
-//! Of a [`FailureRecord`], what the schema has no place for stays behind, and
-//! a reader finds it as in a record that never had it. [`failure_to_pb`] lists
-//! it field by field.
+//! The schema has no place for some fields of a [`FailureRecord`]. They are not
+//! sent, and a reader gets their empty values. [`failure_to_pb`] lists them.
 
 use super::{Event, addr, fields, msg, read_addr, text, texts, typed, word};
 use crate::convert::diag::errors::{exit_from_pb, exit_to_pb};
@@ -20,7 +19,7 @@ use hmodel::htaddr::Addr;
 use hplugin::diagnostic::{Diagnostic, Stage};
 use pb::target_end::{self as m, outcome::Kind as Outcome};
 
-/// The words for an end whose own the schema doesn't carry.
+/// The texts for an end whose own text the schema doesn't carry.
 const FAILED: &str = "failed";
 const FAILED_AGAIN: &str = "failed, as was already said";
 const CANCELLED: &str = "cancelled";
@@ -51,7 +50,8 @@ pub(super) fn target_end_to_pb(kind: &Event) -> Option<pb::TargetEnd> {
     let outcome = match error {
         None => Some(Outcome::from(msg!(m::Succeeded {}))),
         Some(_) if *cancelled && *duplicate => Some(Outcome::from(msg!(m::NotBuilt {}))),
-        // A culprit that can't be named and an `upstream_file` go untold: it is a stop all the same.
+        // A culprit that can't be named is left out, and so is `upstream_file`. The target was
+        // stopped in any case.
         Some(error) if *cancelled => Some(Outcome::from(msg!(m::Cancelled {
             culprit: upstream_of
                 .as_deref()
@@ -81,8 +81,8 @@ pub(super) fn target_end_to_pb(kind: &Event) -> Option<pb::TargetEnd> {
     }))
 }
 
-/// `None` where the culprit can't be named: without it, the message would say
-/// that this target is one of `file`.
+/// `None` when there is a culprit that can't be named. A message without it would
+/// say that this target is one of `file`.
 fn skipped_to_pb(culprit: Option<&str>, file: Option<&str>) -> Option<Outcome> {
     Some(Outcome::from(msg!(m::Skipped {
         culprit: match culprit {
@@ -93,9 +93,9 @@ fn skipped_to_pb(culprit: Option<&str>, file: Option<&str>) -> Option<Outcome> {
     })))
 }
 
-/// An end of which `outcome` says nothing that this build knows is an error
-/// that nobody counts: it is not known to be a success, and a failure is told
-/// by another event or has no word here.
+/// An end without an `outcome` that this build knows becomes an error that is
+/// not counted. It must not look like a success, and nothing here can say that
+/// it is a new failure.
 pub(super) fn target_end_from_pb(e: pb::TargetEnd) -> Option<Event> {
     let fields!(pb::TargetEnd { addr, outcome }) = e;
     let end = End::new(typed(addr)?);
@@ -117,7 +117,7 @@ pub(super) fn target_end_from_pb(e: pb::TargetEnd) -> Option<Event> {
                 exit_status: failure.exit.as_ref().and_then(|e| unless_empty(&e.status)),
                 exit_code: failure.exit.as_ref().and_then(|e| e.code),
                 timed_out: failure.timed_out.clone(),
-                // The end's own names the run too; a record's has it in `log`.
+                // Here `left_behind` also names the run. In a record, `log` does.
                 left_behind: failure.left_behind.clone().map(|left| {
                     Box::new(LeftBehindData {
                         log_fill_id: fill_id,
@@ -134,7 +134,7 @@ pub(super) fn target_end_from_pb(e: pb::TargetEnd) -> Option<Event> {
         }
         Outcome::Skipped(skipped) => {
             let fields!(m::Skipped { culprit, file }) = *skipped;
-            // There, and not one that can be read.
+            // With no `culprit` after the next line, this means a culprit that can't be read.
             let unread = culprit.is_set();
             let culprit = text(culprit);
             let error = match (&culprit, &file) {
@@ -145,8 +145,8 @@ pub(super) fn target_end_from_pb(e: pb::TargetEnd) -> Option<Event> {
             };
             End {
                 error: Some(error),
-                // heph's own way to tell a target of the file from one that
-                // needs something in it.
+                // heph marks a target of the file itself with this flag. A target
+                // that only needs something in the file does not have it.
                 duplicate: culprit.is_none(),
                 upstream_of: culprit,
                 upstream_file: file,
@@ -208,7 +208,7 @@ pub(super) fn file_failed_from_pb(e: pb::FileFailed) -> Option<Event> {
     }) = e;
     let (file, entry) = (file?, typed(entry)?);
     let mut failure = failure_from_pb(failure.into_option().unwrap_or_default(), &entry);
-    // The culprit is the file: the entry only led to it.
+    // The culprit is the file. The entry is only the target through which it was read.
     failure.diagnostic.addr = None;
     failure.file = Some(file.clone());
     Some(Event::FileFailed {
@@ -220,7 +220,7 @@ pub(super) fn file_failed_from_pb(e: pb::FileFailed) -> Option<Event> {
     })
 }
 
-/// A `ResultEnd` being made: a success until something else is said.
+/// Builds a `ResultEnd`. It starts as a success.
 struct End {
     addr: Addr,
     error: Option<String>,
@@ -254,7 +254,7 @@ impl End {
         }
     }
 
-    /// Not built, and not one more failure.
+    /// The target was not built, but it does not count as another failure.
     fn again(self, why: &str) -> Event {
         Self {
             error: Some(why.to_owned()),
@@ -297,8 +297,9 @@ impl End {
     }
 }
 
-/// What heph's event says of a failure: the record, and beside it the fields
-/// that were there before the record was. The record wins where it has a fact.
+/// What heph's event holds about a failure: the record, and the event's own
+/// fields beside it. An event can lack the record. A fact in the record wins
+/// over the field beside it.
 struct Told<'a> {
     error: &'a str,
     path: &'a [String],
@@ -322,7 +323,7 @@ fn failure_to_pb(t: Told<'_>) -> pb::Failure {
     let beside = Files::of(left_behind, None);
     let exit = exit_code.map(|code| exit_to_pb(Exit::Code(code)));
     let Some(record) = record else {
-        // A stage would be a guess.
+        // Nobody knows the stage without the record, so none is sent.
         let mut diagnostic = diagnostic_to_pb(&Diagnostic::new(Stage::Run, error));
         diagnostic.stage = None;
         return msg!(pb::Failure {
@@ -339,7 +340,7 @@ fn failure_to_pb(t: Told<'_>) -> pb::Failure {
         });
     };
     let FailureRecord {
-        // The event says these three.
+        // The event itself has these three.
         addr: _,
         file: _,
         entry: _,
@@ -354,7 +355,7 @@ fn failure_to_pb(t: Told<'_>) -> pb::Failure {
         message_is_end: _,
         message_without_end: _,
         frozen_diff: _,
-        // The end says it, and is no failure then.
+        // A cancelled target has its own outcome, which is not a failure.
         cancelled: _,
         surface_top: _,
         left_behind: own_left_behind,
@@ -409,7 +410,7 @@ pub(super) fn failure_from_pb(f: pb::Failure, culprit: &Addr) -> FailureRecord {
     }) = f;
     let log = log.into_option().and_then(|log| {
         let fields!(pb::FailureLog { path, fill_id }) = log;
-        // An id alone names nothing that can be read.
+        // An id without a path is useless: there is no file to read.
         path.is_some().then(|| LogRef {
             path,
             fill_id,
@@ -461,7 +462,7 @@ struct Files {
 
 impl Files {
     fn of(left_behind: Option<&LeftBehindData>, log: Option<&LogRef>) -> Self {
-        // Only a log that is there has an id.
+        // An id is sent only together with the path of a log.
         let log_to_pb = |path: &Option<String>, fill_id: &Option<String>| {
             path.is_some().then(|| {
                 msg!(pb::FailureLog {
@@ -489,7 +490,7 @@ impl Files {
                 path,
                 fill_id,
                 lines: _,
-                // A credential's own text can be in it: it never leaves heph.
+                // It can hold a credential's own text, so it never leaves heph.
                 memory_tail: _,
             } = log;
             log_to_pb(path, fill_id)
@@ -501,8 +502,8 @@ impl Files {
     }
 }
 
-/// Without a gap, which would name steps that aren't there: a path is whole or
-/// not known.
+/// The whole path, or none if one address can't be read. A path with a gap would
+/// name steps that aren't there.
 fn path_to_pb(path: &[String]) -> Vec<pb::Addr> {
     let path: Option<_> = path.iter().map(|a| read_addr(a)).collect();
     path.unwrap_or_default()
@@ -554,8 +555,8 @@ fn phase_to_pb(failed_in: FailedIn) -> pb::FailurePhase {
     }
 }
 
-/// One that isn't known reads as [`FailedIn`] itself reads one: nothing hides
-/// a failure after the run.
+/// An unknown phase is read as `AfterRun`, as [`FailedIn`] itself reads one,
+/// because nothing hides a failure after the run.
 fn phase_from_pb(phase: Option<pb::FailurePhase>) -> FailedIn {
     match phase {
         Some(pb::FailurePhase::BeforeRun) => FailedIn::BeforeRun,

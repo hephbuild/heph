@@ -1,7 +1,7 @@
 //! Opening a connection: both hellos, and what they agree on.
 //!
-//! Whoever finds that the two sides do not fit refuses. heph says it in its own words where it sees
-//! the reason, and in the plugin's where only the plugin does.
+//! The side that finds that the two do not fit refuses. heph reports the reason in its own words when
+//! it sees the reason itself, and in the plugin's words when only the plugin sees it.
 
 use super::serve::{called, started};
 use super::{Answer, Arrived, Connected, Connection, Limits, Line, OpenError, Remote, Schema};
@@ -16,7 +16,8 @@ use crate::link::{
 };
 use std::sync::{Arc, OnceLock, Weak};
 
-/// A protocol, as a type: a link takes plain functions, which have no other way to its [`Schema`].
+/// A protocol, as a type. A link takes plain functions, and those can reach the [`Schema`] only
+/// through a type.
 pub trait Protocol: 'static {
     const SCHEMA: &'static Schema;
 
@@ -33,20 +34,21 @@ pub fn encode_error<P: Protocol>(text: &str) -> Vec<u8> {
     (P::SCHEMA.write_error)(&anyhow::Error::msg(text.to_owned()), &nothing)
 }
 
-/// The longest reason that a plugin gives. Its hello has a limit, and a longer one would hide it.
+/// The longest reason that a plugin gives. The hello has a size limit, and a hello above it would be
+/// refused without showing the reason.
 const REASON_MAX_BYTES: usize = 4 << 10;
 
 /// The hello of a plugin that refuses. For [`link::Plugin::refuse`], with the plugin's `own` hello.
 ///
-/// It is the whole hello, since heph would take one with nothing but the reason for a wrong one.
+/// It is the whole hello, because heph treats a hello that holds only the reason as malformed.
 pub fn refuse(own: &Hello, why: &str) -> Vec<u8> {
     let refusal = shown(why, REASON_MAX_BYTES);
     let own = own.clone();
     Hello { refusal, ..own }.encode()
 }
 
-/// A connection whose two sides found the same agreement, each for itself. Whether it *is* the same
-/// one is what `create` tells.
+/// A connection whose two sides have each worked out the agreement. Only `create` tells whether both
+/// found the same one.
 #[derive(Debug)]
 pub struct Handshake {
     pub(super) id: PluginId,
@@ -77,7 +79,7 @@ impl From<Refused> for NotConnected {
     }
 }
 
-/// Either is found in it by a downcast.
+/// A downcast of the result finds the inner error of either variant.
 impl From<NotConnected> for anyhow::Error {
     fn from(why: NotConnected) -> Self {
         match why {
@@ -87,9 +89,11 @@ impl From<NotConnected> for anyhow::Error {
     }
 }
 
-/// heph opens a connection, with `open` of whichever link it is, or of a host ([`Connected::guest`]).
+/// heph opens a connection. `open` is the function of the link, or of a host
+/// ([`Connected::guest`]).
 ///
-/// `route` is the generated function of heph's root object. It serves nothing yet.
+/// `route` is the generated function of heph's root object. It serves nothing until
+/// [`Handshake::create`].
 pub fn connect<P: Protocol, C: Into<Connected>, E: Into<OpenError>>(
     id: &PluginId,
     offer: &Offer<'_>,
@@ -131,8 +135,8 @@ pub fn connect<P: Protocol, C: Into<Connected>, E: Into<OpenError>>(
     };
     let hello = Hello::decode(&hello).map_err(undecodable)?;
     let agreement = offer.settle(&hello).map_err(|no| id.no_connection(&no))?;
-    // Not of all that they agreed on: the plugin's port lacks what the link does not carry, and that
-    // is no fault of the plugin's.
+    // This does not check every feature that they agreed on. The plugin's port lacks what the link
+    // does not carry, and that is no fault of the plugin.
     let used = |feature: &Feature| agreement.usable(feature.side, feature.name);
     let functions = connection.functions();
     if let Some(what) = lacks_function(schema, Side::Plugin, functions, used) {
@@ -155,7 +159,7 @@ pub fn connect<P: Protocol, C: Into<Connected>, E: Into<OpenError>>(
     })
 }
 
-/// The plugin answers heph's hello, for [`link::Plugin::accept`]. `own` is its own.
+/// The plugin answers heph's hello, for [`link::Plugin::accept`]. `own` is the plugin's hello.
 ///
 /// `route` is the generated function of the plugin's root object, for this one connection.
 pub fn accept<P: Protocol>(
@@ -170,7 +174,8 @@ pub fn accept<P: Protocol>(
 }
 
 /// [`accept`] for a guest whose host is in this process and answers for it. `heph` is heph's root for
-/// the guest, as it came with the request to open it. It ends with the root that is in the answer.
+/// the guest, as it came with the request to open the guest. Its reference ends together with the
+/// root that is in the answer.
 pub fn accept_guest<P: Protocol>(
     own: &Hello,
     id: &PluginId,
@@ -215,7 +220,7 @@ fn accepted<P: Protocol>(
     }
 }
 
-/// The plugin's half of the agreement, or its words for heph.
+/// The agreement as the plugin works it out, or the reason for its refusal, as text for heph.
 fn settle(
     schema: &'static Schema,
     own: &Hello,
@@ -223,12 +228,13 @@ fn settle(
     hello: &[u8],
     functions: PortFns,
 ) -> Result<agree::Connection, String> {
-    // Only these two may be the plugin's alone to see. heph finds every other reason itself.
+    // Only the two reasons that use `broken` can be visible to the plugin alone. heph finds every
+    // other reason itself.
     let broken = |what: &str| format!("this heph is broken: {what}");
     let wrong = |wrong: Malformed| broken(&format!("its hello is wrong: {wrong}"));
     let heph = Hello::decode(hello).map_err(wrong)?;
-    // heph's own code with both hellos as they are: no variables. What the link lacks heph has left
-    // out of its own already.
+    // This is the code that heph runs, on both hellos as they are, without the environment variables
+    // of `Switches`. heph has already left out of its hello what the link lacks.
     let offer = Offer {
         full: &heph,
         features: schema.features,
@@ -251,7 +257,7 @@ fn agreed(agreement: &agree::Connection) -> impl Fn(&Feature) -> bool {
     }
 }
 
-/// A line that neither serves nor sends yet, for the `side` that sends what it `used`.
+/// A line that neither serves nor sends yet. `used` says which features this `side` sends with.
 fn line(
     schema: &'static Schema,
     side: Side,
@@ -268,7 +274,7 @@ fn line(
     Line::of(whole, both.number(), (sending, receiving), limits)
 }
 
-/// Those for which `on` holds, and why not the others.
+/// The features for which `on` holds, and for each other one the reason why it is off.
 fn features(
     schema: &Schema,
     agreement: &agree::Connection,
@@ -283,11 +289,12 @@ fn features(
                 Some(OffReason::Differs { .. }) => Why::Differs,
                 Some(&OffReason::Switch(switch)) => Why::Switch(switch),
                 Some(OffReason::LeftOut) if feature.side == Side::Plugin => Why::LeftOut,
-                // `LeftOut` is the plugin's view of `Host`: heph's own builds have every feature of
-                // their number, so one that heph leaves out is not too new for it. An upgrade would
-                // not help.
+                // The plugin sees `LeftOut` where heph sees `Host`. heph's own builds have every
+                // feature of their number, so a feature that heph leaves out is not too new for it.
+                // An upgrade would not help.
                 Some(OffReason::LeftOut | OffReason::Host)
-                // Neither is ever there for a feature of the schema. This blames nobody's age.
+                // Neither of these happens for a feature of the schema. This answer does not say that
+                // a side is too old.
                 | Some(OffReason::Undefined)
                 | None => Why::HostCannotCarry,
             }
@@ -311,7 +318,7 @@ fn lacks_function(
     ))
 }
 
-/// heph's root object. The link wants it before there is an agreement to serve by.
+/// heph's root object. The link needs it before there is an agreement, so `line` is set later.
 struct Root<Route> {
     line: OnceLock<Line>,
     error: ErrorEncoder,

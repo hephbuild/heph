@@ -92,8 +92,8 @@ message MatcherList {
 
 // The type of a function's argument or of an option.
 //
-// No arm: any value. A sender whose peer does not know a type leaves the arm out, so that a newer
-// type is not checked there rather than refused.
+// No arm: any value. A sender whose peer does not know a type leaves the arm out. So the peer does not
+// check a newer type, instead of refusing it.
 message ParamType {
   option (heph.unset) = true;
 
@@ -173,8 +173,8 @@ enum LogLevel {
 }
 
 // Which log events heph wants. It only saves work: heph filters what it receives once more, so a
-// plugin that sends everything is right and slow. Where heph's own filter cannot be said this way,
-// this one admits more, never less.
+// plugin that sends everything is correct but slow. Where heph's own filter cannot be written this
+// way, this one admits more, never less.
 //
 // An event is wanted when its level is admitted by the directive with the longest `target_prefix`
 // that the event's target starts with, or by `default_level` when there is none. The comparison is
@@ -187,6 +187,6 @@ message LogFilter {
   }
 
   LogLevel default_level = 1;
-  // Their order means nothing. Of two with one prefix, the more verbose holds.
+  // Their order means nothing. If two have the same prefix, the more verbose one counts.
   repeated Directive directives = 2;
 }

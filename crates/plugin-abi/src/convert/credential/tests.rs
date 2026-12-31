@@ -77,7 +77,7 @@ fn full_decl() -> PresenterDecl {
             field("number", HelperFieldType::Int),
             field("texts", HelperFieldType::Strings),
             field("one", HelperFieldType::OneOf(strings(&["a"]))),
-            // Neither sorted nor made unique on the way.
+            // The conversion neither sorts the values nor removes duplicates.
             field("some", HelperFieldType::OneOf(strings(&["b", "a", "b"]))),
         ],
         listener: Some(ListenerDecl {
@@ -88,7 +88,7 @@ fn full_decl() -> PresenterDecl {
     }
 }
 
-/// Nothing but what each optional part needs to be there.
+/// Every optional part is there, with only what it needs.
 fn sparse_decl() -> PresenterDecl {
     PresenterDecl {
         merges: true,
@@ -103,12 +103,12 @@ fn sparse_decl() -> PresenterDecl {
     }
 }
 
-/// `v` as a plugin gets it today: heph's own JSON.
+/// `v` after a round trip through heph's own JSON.
 fn today<T: serde::Serialize + serde::de::DeserializeOwned>(v: &T) -> T {
     serde_json::from_value(serde_json::to_value(v).expect("json")).expect("json")
 }
 
-/// Everything a plugin's presenter can declare arrives as it does today.
+/// Everything a plugin's presenter can declare arrives unchanged.
 #[test]
 fn a_declaration_crosses() {
     for decl in [full_decl(), sparse_decl(), PresenterDecl::default()] {
@@ -119,8 +119,8 @@ fn a_declaration_crosses() {
     }
 }
 
-/// Settings say nothing of an ability: a presenter with only a listener has
-/// them, and one with none does too.
+/// Settings do not imply any ability. A presenter with only a listener can have
+/// them, and so can one with no ability.
 #[test]
 fn settings_go_with_no_ability() {
     for listener in [Some(ListenerDecl::default()), None] {
@@ -136,8 +136,8 @@ fn settings_go_with_no_ability() {
     }
 }
 
-/// An ability is there exactly when its message is, and each of the two lists
-/// says by itself that a presenter merges.
+/// An ability is there exactly when its message is. Either of the two lists,
+/// `config_keys` and `merged_files`, is enough to say that a presenter merges.
 #[test]
 fn an_ability_is_its_message() {
     let m = presenter_decl_to_pb(PresenterDecl::default()).expect("out");
@@ -158,7 +158,7 @@ fn an_ability_is_its_message() {
         let m = presenter_decl_to_pb(decl.clone()).expect("out");
         assert!(m.merge.is_set());
         assert_eq!(presenter_decl_from_pb(m).expect("back"), decl);
-        // Said twice, it is the same declaration.
+        // `merges` beside the list adds nothing: the declaration is the same.
         let twice = PresenterDecl {
             merges: true,
             ..decl.clone()
@@ -168,7 +168,8 @@ fn an_ability_is_its_message() {
     }
 }
 
-/// What heph's type can say and the schema has no place for.
+/// heph's type can hold these declarations, but the schema has no place for
+/// them.
 #[test]
 fn a_declaration_that_has_no_place_is_refused() {
     let decl = PresenterDecl::default;
@@ -272,8 +273,8 @@ fn a_declaration_that_lacks_something_is_refused() {
     );
 }
 
-/// A field of a helper has one of heph's five types, whatever else a
-/// `ParamType` can say. The plugin's type is quoted as a BUILD file has it.
+/// A field of a helper has one of heph's five types, although a `ParamType` can
+/// hold others. The error quotes the plugin's type as a BUILD file writes it.
 #[test]
 fn a_helpers_field_of_another_type_is_refused() {
     let read = |ty: &ParamType| {
@@ -308,8 +309,8 @@ fn a_helpers_field_of_another_type_is_refused() {
     );
 }
 
-/// A kind's required fields are together in heph's type, wherever a plugin
-/// put them. The order among them is the plugin's.
+/// heph's type keeps a kind's required fields together, wherever a plugin put
+/// them in its list. They keep the plugin's order among themselves.
 #[test]
 fn a_kinds_fields_are_told_apart() {
     let mut m = material_kind_to_pb(&kind()).expect("out");
@@ -373,15 +374,14 @@ pub(super) fn material() -> Material {
     }
 }
 
-/// [`Material`] can't be compared: its JSON can.
+/// [`Material`] can't be compared, but its JSON can.
 #[track_caller]
 pub(super) fn same_material(a: &Material, b: &Material) {
     let json = |m| serde_json::to_value(m).expect("json");
     assert_eq!(json(a), json(b));
 }
 
-/// Neither `shown`, a message in debug output, nor heph's type shows the
-/// secret, and the message still says that something is there.
+/// The debug output of `shown` has the secret neither as text nor as bytes.
 #[track_caller]
 pub(super) fn hides(shown: &dyn std::fmt::Debug) {
     let text = format!("{shown:?}");
@@ -391,8 +391,8 @@ pub(super) fn hides(shown: &dyn std::fmt::Debug) {
     assert!(!text.contains(bytes), "{text}");
 }
 
-/// Different from today on purpose: what a source said about where its
-/// material came from stays with heph.
+/// heph's type also holds what a source said about where its material came from.
+/// That part stays with heph and does not cross.
 #[test]
 fn material_crosses_without_its_origin() {
     for m in [material(), Material::default()] {
@@ -424,19 +424,20 @@ fn a_path_that_is_no_text_is_refused() {
     );
 }
 
-/// `config` in the place it has in a message.
+/// `config` as a field of a message.
 fn field(config: Option<pb::Value>) -> MessageField<pb::Value> {
     config.into()
 }
 
-/// What a config of heph's comes back as, and what was sent for it.
+/// The message that is sent for `config`, and the JSON that comes back from it.
 fn config_through(config: &serde_json::Value, templates: Templates) -> (pb::Value, String) {
     let m = config_to_pb(config, "config", templates).expect("out");
     let back = config_from_pb(field(Some(sent(&m))), "config", templates).expect("back");
     (m, back.to_string())
 }
 
-/// To the byte: a presenter decodes it, and heph's key covers the JSON.
+/// The JSON is the same to the byte, because a presenter decodes it and heph's
+/// key covers it.
 #[test]
 fn a_config_crosses() {
     let config = json!({

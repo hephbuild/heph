@@ -83,8 +83,8 @@ pub(super) fn lent() -> *const HephWakerVt {
     static LENT: HephWakerVt = HephWakerVt {
         size: size_of::<HephWakerVt>(),
         clone: waker::clone::<&Waker>,
-        // The other side may not call these two on a lent waker. If it does, that
-        // is not its to end.
+        // The other side may not call `wake` or `drop` on a lent waker. If it does,
+        // the waker does not end, because it belongs to this side.
         wake: waker::wake_by_ref::<&Waker>,
         wake_by_ref: waker::wake_by_ref::<&Waker>,
         drop: waker::nothing,

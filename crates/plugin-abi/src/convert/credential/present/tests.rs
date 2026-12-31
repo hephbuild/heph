@@ -81,7 +81,7 @@ fn sections() -> Vec<ConfigSection> {
     ]
 }
 
-/// `v` as a plugin gets it today: heph's own JSON.
+/// `v` after a round trip through heph's own JSON.
 fn today<T: serde::Serialize + serde::de::DeserializeOwned>(v: &T) -> serde_json::Value {
     let back: T = serde_json::from_value(serde_json::to_value(v).expect("json")).expect("json");
     serde_json::to_value(&back).expect("json")
@@ -145,9 +145,9 @@ fn check_crosses() {
     assert_eq!(check_reply_from_pb(m).expect("back"), claims);
 }
 
-/// What a presenter of today gets and what one gets now, side by side. The
-/// package and the values by address are gone on purpose: a template has its
-/// values, and they give the text that today's `kit::render` does.
+/// The test compares what crosses with heph's own [`PresentRequest`]. The message
+/// leaves out the package and the values by address on purpose. A template has
+/// its values instead, and they give the text that `kit::render` gives.
 #[test]
 fn present_crosses() {
     let req = present_request();
@@ -172,8 +172,8 @@ fn present_crosses() {
         map(&[("each", credential_shim("each", CREDENTIAL))])
     );
 
-    // `${token}` and `$$` are the presenter's own to read: no value of heph's
-    // is in this text, so today's whole rendering can be compared.
+    // The presenter itself reads `${token}` and `$$`. `W` has neither, so the
+    // whole text of `render` can be compared.
     let package = PkgBuf::from("p/q");
     let ctx = RenderCtx {
         material: &req.material,
@@ -187,8 +187,8 @@ fn present_crosses() {
         render(W, &ctx, &req.files).expect("render")
     );
 
-    // And as the author reads it: what nothing refers to is gone, and the
-    // names of the credential's own executables are heph's.
+    // The author reads a `PresentRequest`. It lacks the values that nothing
+    // refers to, and the names of the credential's own executables are heph's.
     let read = back.into_request().expect("a request");
     let mut asked = req;
     asked.deferred.remove("//not:used");
@@ -469,7 +469,8 @@ fn merge_crosses() {
     assert_eq!(back, merged);
 }
 
-/// Different from today on purpose: a request without a config fails.
+/// heph's type allows a request without a config. The message refuses one on
+/// purpose.
 #[test]
 fn respond_crosses() {
     let req = RespondRequest {
@@ -492,7 +493,7 @@ fn respond_crosses() {
         assert_eq!(as_json(&back), today(&req));
     }
 
-    // It does not read it.
+    // This presenter does not read what the tool sent.
     let deaf = PresenterDecl {
         reads_request: false,
         ..decl()

@@ -1,16 +1,16 @@
 //! Every limit of the plugin protocol, in one table.
 //!
-//! A limit is part of the interface, and no digest shows it. So `protocol/limits.txt` holds them all as
-//! a golden that is reviewed like the ledger. A plugin author reads them in the comments of
-//! `proto/protocol`, and a test finds each one's words there, with the number of this table. No test
-//! finds a limit that only a comment has: add its row here. What a later version may do to a limit is
-//! its [`Later`]:
+//! A limit is part of the interface, and no digest covers it. So `protocol/limits.txt` holds all
+//! limits, and a change to that file is reviewed like one to the ledger. A plugin author reads the
+//! limits in the comments of `proto/protocol`. A test checks that those comments have each limit's
+//! words, with the number of this table. No test finds a limit that only a comment has: add its row
+//! here. [`Later`] says what a later version may do to a limit:
 //!
-//! - One above which heph refuses what a plugin sends is never lowered, and heph never gains one: a
-//!   plugin that is out there may send more. The same holds for a plugin's towards heph.
-//! - One is raised under a feature of the side that receives, which takes a number: the sender
-//!   cannot know otherwise that the other side takes more.
-//! - One at which text is only cut to be shown may move either way.
+//! - A limit above which heph refuses what a plugin sends is never lowered, and heph never adds one:
+//!   an existing plugin may send more. The same holds for what a plugin refuses from heph.
+//! - A limit is raised under a feature of the side that receives, which takes a protocol number.
+//!   Otherwise the sender cannot know that the other side takes more.
+//! - A limit at which text is only cut to be shown may move either way.
 
 /// The unit of a limit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31,18 +31,18 @@ pub enum Receiver {
     Both,
 }
 
-/// What the receiver does about more.
+/// What the receiver does with something over the limit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Over {
     /// The call fails, or there is no connection.
     Refused,
-    /// The first part is kept. Only for what is shown.
+    /// The first part is kept. This is only for what is shown.
     Cut,
     /// It reads as absent.
     Dropped,
 }
 
-/// Which way a later version may move it.
+/// Which way a later version may move the limit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Later {
     Never,
@@ -89,7 +89,7 @@ const KIB: usize = 1 << 10;
 const MIB: usize = 1 << 20;
 
 limits! {
-    // The handshake. A peer that was built with one of these refuses more forever.
+    // The handshake. A peer that was built with one of these limits refuses more forever.
 
     /// The most bytes an encoded hello may have.
     HELLO_MAX_BYTES = MIB, Bytes, Both, Refused, Never,
@@ -106,7 +106,7 @@ limits! {
             ("hello.proto", "a name in them is longer than 64 bytes"),
             ("host.proto", "as in a hello: at most 4096, each of at most 64 bytes"),
         ];
-    /// The bytes one protocol number takes in a hello's `digests`: no fewer either.
+    /// The bytes that one protocol number takes in a hello's `digests`. Fewer are refused too.
     DIGEST_BYTES = 8, Bytes, Both, Refused, Never,
         [
             ("hello.proto", "`digests` is not 8 bytes for each number"),
@@ -134,8 +134,8 @@ limits! {
     /// The most bytes of a payload that is no message.
     RAW_MAX_BYTES = 4 * MIB, Bytes, Both, Refused, Up,
         [("value.proto", "the bytes themselves: 4 MiB")];
-    /// The most bytes of a run's standard input in one `run.next_input`. As many as a raw payload
-    /// has, which it would be if the reply had no other arms. heph splits more.
+    /// The most bytes of a run's standard input in one `run.next_input`. heph splits more. It equals
+    /// the limit of a raw payload. The input would be one if the reply had no other arms.
     STDIN_MAX_BYTES = 4 * MIB, Bytes, Plugin, Refused, Up,
         [("attached.proto", "at least one and at most 4 MiB")];
     /// The most entries of one page of a list.
@@ -147,7 +147,7 @@ limits! {
     /// The most events of one `hook.events`. heph splits a longer batch.
     EVENTS_MAX = 1024, Count, Plugin, Refused, Up,
         [("hook.proto", "1024 at most")];
-    /// The fields of one log event: more are not shown.
+    /// The most fields of one log event. More are not shown.
     LOG_FIELDS_MAX = 128, Count, Heph, Cut, Either,
         [("heph.proto", "At most 128: a sender with more sends the first 128")];
 
@@ -178,11 +178,12 @@ limits! {
     /// The most bytes of a listed driver's name; heph asks `provider.get` about a longer one.
     LISTED_DRIVER_MAX_BYTES = 256, Bytes, Heph, Dropped, Up,
         [("provider.proto", "Absent, or longer than 256 bytes: not known")];
-    /// The most bytes of one part of a cache object's key, between two `/`. As many as a file's name
-    /// may have, for a backend that stores objects as files.
+    /// The most bytes of one part of a cache object's key, between two `/`. A file's name may have as
+    /// many, so a backend can store objects as files.
     CACHE_KEY_PART_MAX_BYTES = 255, Bytes, Plugin, Refused, Up,
         [("backend.proto", "A part is 1 to 255 ASCII letters")];
-    /// The most bytes that a `${read://…}` stands for. heph refuses its own target over it.
+    /// The most bytes that a `${read://…}` stands for. Over it, heph refuses the target, not a
+    /// message of a plugin.
     READ_VALUE_MAX_BYTES = 64 * KIB, Bytes, Heph, Refused, UpFreely, [];
 
     // What a provider says about a target beside its config.
@@ -191,7 +192,7 @@ limits! {
         [("spec.proto", "a name is there once, and there are at most 8 params")];
     PARAM_NAME_MAX_BYTES = 32, Bytes, Heph, Refused, Up,
         [("spec.proto", "The param's name, `[a-z][a-z0-9_]{0,31}`")];
-    /// Of the default, as of a value in an address.
+    /// Of a param's default. A value in an address has the same limit.
     PARAM_VALUE_MAX_BYTES = 64 * KIB, Bytes, Heph, Refused, Up,
         [("spec.proto", "What it is without one, at most 64 KiB")];
     ATTACH_ENTRIES_MAX = 32, Count, Heph, Refused, Up,
@@ -212,7 +213,7 @@ limits! {
 
     // Hosts.
 
-    /// Of what a host says that it takes in `requires`.
+    /// Of the text in which a host says what it takes in `requires`.
     HOST_REQUIRES_SUMMARY_MAX_BYTES = 256, Bytes, Heph, Refused, Up,
         [("host.proto", "`API level 1 to 3`. At most 256 bytes")];
 
@@ -236,13 +237,14 @@ limits! {
             ("credential.proto", "What heph is to write. At most 1 MiB in all"),
             ("credential.proto", "SECRET. At most 1 MiB"),
         ];
-    /// Of a request to a listener. heph refuses the tool that sent it, not the plugin.
+    /// Of a request to a listener. Over it, heph refuses the tool that sent it, not the plugin.
     LISTENER_BODY_MAX_BYTES = 64 * KIB, Bytes, Heph, Refused, Up,
         [("credential.proto", "heph answers 413 to one over 64 KiB")];
     /// Of what a tool writes to a helper.
     HELPER_INPUT_MAX_BYTES = 64 * KIB, Bytes, Heph, Refused, Up,
         [("credential.proto", "heph reads it: at most 64 KiB")];
-    /// Of the credentials in a run's environment. heph refuses its own target over it.
+    /// Of the credentials in a run's environment. Over it, heph refuses the target, not a message of
+    /// a plugin.
     CREDENTIAL_ENV_MAX_BYTES = 32 * KIB, Bytes, Heph, Refused, UpFreely, [];
 
     // What is only shown.
@@ -250,7 +252,8 @@ limits! {
     /// How much of the `remedy` of an opened cache is shown.
     REMEDY_SHOWN_BYTES = KIB, Bytes, Heph, Cut, Either,
         [("backend.proto", "at most 1 KiB of it with control characters escaped")];
-    /// The most `frames` of an error; of more, the outer and the inner half are kept.
+    /// The most `frames` of an error. Of a longer list, the outer and the inner frames are kept, half
+    /// of the limit each.
     ERROR_FRAMES_MAX = 64, Count, Both, Cut, Either,
         [("value.proto", "64 `frames` and 64 `causes`")];
     /// The same for `causes`.
@@ -268,7 +271,7 @@ limits! {
             ("value.proto", "1024 addresses of a cycle"),
             ("error.proto", "one with more than 1024 addresses"),
         ];
-    /// Also of each address in a cycle's path.
+    /// Of a diagnostic's message, and of each address in a cycle's path.
     DIAGNOSTIC_MESSAGE_MAX_BYTES = 2 * KIB, Bytes, Both, Cut, Either,
         [
             ("error.proto", "2 KiB of `message`"),
@@ -290,10 +293,10 @@ limits! {
 /// How a message of the protocol is decoded: every limit that the decoder can hold, set here so that
 /// a default of `buffa` never decides one.
 ///
-/// The memory of repeated elements has no limit. `buffa` allows 32 MiB, which it counts by the size
-/// of the elements in memory, and a def with 120,000 inputs, 2 MB as a message, needs more. That is
-/// right for the native link, where both sides share a process; a link to a peer that is not
-/// trusted lowers it.
+/// The memory of repeated elements has no limit here. The default of `buffa` is 32 MiB, counted by
+/// the size of the elements in memory. A def with 120,000 inputs needs more, although its message has
+/// only 2 MB. No limit is right for the native link, where both sides share a process. A link to a
+/// peer that is not trusted has to set one.
 pub fn decode_options() -> buffa::DecodeOptions {
     buffa::DecodeOptions::new()
         .with_recursion_limit(MESSAGE_MAX_DEPTH as u32)

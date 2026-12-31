@@ -49,7 +49,7 @@ message RunRequest {
   // then by where their files lie below `unpack_dir`.
   //
   // No key covers the list of the files of an input whose target has `CacheConfig.dependents_key` HASHIN:
-  // that target has given its word that its files follow from its own key.
+  // that target declares that its files follow from its own key.
   repeated RunInput inputs = 9;
   // Which target the files of the inputs with `Input.source_map` came from. Absent: no input asked. It
   // is there when one did, even if it holds nothing.
@@ -72,7 +72,7 @@ message RunRequest {
 // archive they came in.
 message RunInput {
   InputArtifactType type = 1;
-  // The input's `Input.origin_id`, by which the driver finds what is what.
+  // The input's `Input.origin_id`, by which the driver finds the input.
   string origin_id = 2;
   // The target that produced it. For messages only: the key does not cover it. An output that holds a
   // producer's address takes it from `RunRequest.source_map_file`.
@@ -95,7 +95,7 @@ message RunInput {
   // order mean anything: see `records.proto`. An input without files has an empty list, never neither.
   //
   // heph sends no kind of entry that the plugin's protocol does not have. A plugin that meets one it does
-  // not know fails the run: to pass over it would lose files without a word.
+  // not know fails the run: if it skipped the entry, it would lose files silently.
   oneof entries {
     InputEntries entries_inline = 7;
     // The file is there for as long as the run lasts.

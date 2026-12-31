@@ -1,5 +1,5 @@
-//! The four rules, one case at a time. The table and its names are made up;
-//! number 1's own are the schema's business.
+//! The rules of [`agree`], one case at a time. The table and its names are made
+//! up: the real features of protocol number 1 belong to the schema.
 
 mod heph;
 mod off;
@@ -21,7 +21,7 @@ pub(super) const FEATURES: &[&Feature] = &[
     &feature("walk", Side::Plugin, 5),
 ];
 
-/// What is not an argument is nothing to `agree`.
+/// `agree` does not read the fields that are not arguments here.
 pub(super) const fn feature(name: &'static str, side: Side, since: u32) -> Feature {
     Feature {
         index: 0,
@@ -154,9 +154,9 @@ fn two_unmerged_builds_meet_below_their_number() {
     assert_eq!(agreed.number(), 3);
 }
 
-/// Rule 2 is the highest equal digest, read literally: a digest covers the
-/// numbers before it, so a difference below the pick is a lie of one side's
-/// and not a reason to go lower.
+/// The pick is the highest number with equal digests, whatever is below it. A
+/// digest covers the numbers before it, so a difference below the pick means
+/// that one side's hello is wrong. It is not a reason to go lower.
 #[test]
 fn the_pick_is_the_highest_equal_digest() {
     let mut odd = plugin(5);
@@ -381,7 +381,7 @@ fn a_name_is_spelled_one_way() {
 fn malformed(hello: &Hello) -> Malformed {
     let refusal = both(&heph(5), hello).expect_err("refused");
     let Refusal::Malformed { heph, plugin } = refusal else {
-        panic!("not rule 1: {refusal:?}");
+        panic!("not refused as malformed: {refusal:?}");
     };
     assert_eq!(heph, None);
     // The same hello is as malformed when heph sends it.

@@ -1,8 +1,8 @@
 //! Features, and which of them a connection has.
 //!
 //! The generator writes one `static` [`Feature`] for each feature of the protocol, and the list of
-//! them. The handshake settles with that list which are on. A session fills a [`Features`] once,
-//! from what the two sides agreed on; every message and every op then asks it.
+//! them. The handshake uses that list to settle which features are on. A session fills a
+//! [`Features`] once, from what the two sides agreed on. Every message and every op then asks it.
 
 use crate::agree::Switch;
 use std::cmp::Ordering;
@@ -33,7 +33,7 @@ impl Side {
         }
     }
 
-    /// What a user does about a feature that this side is too old for. The end of a sentence.
+    /// What a user does about a feature that this side is too old for. It is the end of a sentence.
     #[must_use]
     pub fn upgrade(self) -> &'static str {
         match self {
@@ -43,7 +43,8 @@ impl Side {
     }
 }
 
-/// The same for a feature that both sides have and nothing between them carries.
+/// The same as [`Side::upgrade`], for a feature that both sides have and nothing between them
+/// carries.
 pub const NO_UPGRADE: &str = "an upgrade of heph or of the plugin does not help";
 
 /// What the side that would send or call does where the feature is off.
@@ -55,7 +56,7 @@ pub enum Fallback {
     Default,
     /// That one use fails, with [`Absent`].
     Refuse,
-    /// The feature has no element; both sides keep the convention that was there before.
+    /// The feature has no element. Both sides keep the convention that holds without it.
     Marker,
 }
 
@@ -89,8 +90,8 @@ pub enum Class {
     /// It needs something of the link: a C function, a frame of its own, one
     /// process or file system on both sides.
     Link,
-    /// The side that provides it takes more than number 1's limits allow, so
-    /// whatever is in between has to take it too.
+    /// The side that provides it takes more than the limits of protocol number 1
+    /// allow, so a relay has to take that much too.
     RaisedLimit,
     /// A convention outside the messages, which a relay must never stop.
     Marker,
@@ -106,22 +107,24 @@ impl Class {
     ];
 }
 
-/// One feature of the protocol, as this build knows it. A name is one feature, of one side.
+/// One feature of the protocol, as this build knows it. A name belongs to one feature of one side.
 ///
-/// [`agree`](crate::agree::agree) reads `name`, `since` and `side` and nothing else: what the other
-/// fields say may differ between two builds that agree.
+/// [`agree`](crate::agree::agree) reads only `name`, `since` and `side`. The other fields may differ
+/// between two builds that agree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Feature {
-    /// Its place in the generated list of all features. Of this build only: it never crosses.
+    /// Its place in the generated list of all features. It holds for this build only, and never
+    /// crosses.
     pub index: usize,
     pub name: &'static str,
     /// The protocol number that added it.
     pub since: u32,
     /// The side that provides it.
     pub side: Side,
-    /// An ability: each component has it or not, beside the connection as a whole.
+    /// Whether it is an ability. An ability is on or off for each component, not only for the
+    /// connection as a whole.
     pub component: bool,
-    /// Of this build only, like `index`.
+    /// It holds for this build only, like `index`.
     pub class: Class,
     pub fallback: Fallback,
     /// What a user reads about its absence.
@@ -135,9 +138,10 @@ pub enum Why {
     Predates,
     /// The side that would provide it has it, and the other one was built before it.
     OtherPredates,
-    /// Both sides speak the number that has it and define that one, or one below it, differently: they
-    /// are from two source trees. Which number it is says
-    /// [`OffReason`](crate::agree::OffReason): every handle keeps a `Why` for each ability, in a byte.
+    /// Both sides speak the number that has it, but they define that number, or one below it,
+    /// differently: they are from two source trees. [`OffReason`](crate::agree::OffReason) says which
+    /// number it is. This type does not, because every handle keeps a `Why` for each ability, in a
+    /// byte.
     Differs,
     /// An environment variable of heph's turns it off.
     Switch(Switch),
@@ -145,14 +149,14 @@ pub enum Why {
     LeftOut,
     /// What stands between the two sides has no way to carry it.
     HostCannotCarry,
-    /// The plugin could have it, and this component does not implement it.
+    /// The connection has it, and this component does not implement it.
     NotImplemented,
 }
 
 /// The answer of a use that is refused because its feature is off.
 ///
-/// It is no [`std::error::Error`], so a `?` does not turn it into one: whoever calls such an op
-/// says what happens without it.
+/// It does not implement [`std::error::Error`], so a `?` cannot turn it into an `anyhow` error. The
+/// caller of such an op has to say what happens without the feature.
 ///
 /// ```compile_fail,E0277
 /// # use plugin_abi::feature::Absent;
@@ -212,7 +216,7 @@ impl std::fmt::Display for Absent {
     }
 }
 
-/// A component's list of abilities that says something wrong, so that it cannot be believed.
+/// An error in a component's list of abilities. It makes the whole list unusable.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BadAbility {
     /// As it was listed.
@@ -224,12 +228,12 @@ pub struct BadAbility {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Fault {
     Twice,
-    /// It comes after one that is greater by its bytes. One list has one spelling, and a check that is
-    /// missing at first can never be added.
+    /// It comes after one that is greater by its bytes. The check is here from the first version,
+    /// because a check that is added later would refuse plugins that already exist.
     Unsorted,
     /// No feature of that name is known.
     Unknown,
-    /// The feature is no ability of this kind of component.
+    /// The feature is not an ability of this kind of component.
     Foreign,
     /// The connection does not have it, so the component had to leave it out.
     Off(Why),
@@ -277,12 +281,12 @@ impl std::fmt::Display for BadAbility {
 #[derive(Debug, Clone)]
 pub struct Features {
     all: &'static [&'static Feature],
-    /// By [`Feature::index`]; `None` is on.
+    /// Indexed by [`Feature::index`]. `None` means that the feature is on.
     off: Arc<[Option<Why>]>,
 }
 
 impl Features {
-    /// `all` is the generated list, `off` says of each why it is off, or `None`.
+    /// `all` is the generated list. `off` says why a feature is off, or `None` if it is on.
     pub fn new(
         all: &'static [&'static Feature],
         off: impl Fn(&'static Feature) -> Option<Why>,
@@ -291,10 +295,11 @@ impl Features {
         Self { all, off }
     }
 
-    /// The same for one component of the other side: an ability it does not list is off.
+    /// The features for one component of the other side. An ability that it does not list is off.
     ///
-    /// `abilities` are those of its kind, which is generated, and `implements` is the list as it
-    /// arrived, which has to be sorted by bytes. A component with a list that says anything wrong is not to be used at all.
+    /// `abilities` is the generated list of the abilities of its kind. `implements` is the list as it
+    /// arrived, which has to be sorted by bytes. If anything in that list is wrong, the component must
+    /// not be used at all.
     pub fn of_component(
         &self,
         abilities: &[&'static Feature],
@@ -334,7 +339,8 @@ impl Features {
         })
     }
 
-    /// The same for one component of this side, which has the abilities `on`. They are on here, too.
+    /// The features for one component of this side, which has the abilities `on`. Each of them is on
+    /// if the connection has it.
     pub(crate) fn with_abilities(&self, on: impl Iterator<Item = &'static Feature>) -> Self {
         let mut off = self.without_abilities();
         for ability in on {
@@ -348,7 +354,7 @@ impl Features {
         }
     }
 
-    /// By [`Feature::index`], for a component that has no ability.
+    /// The `off` list of a component that has no ability.
     fn without_abilities(&self) -> Vec<Option<Why>> {
         let each = self.all.iter().map(|feature| {
             self.why_off(feature)

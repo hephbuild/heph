@@ -1,8 +1,8 @@
 //! `create`, the first op of a connection: each side tells what it agreed on.
 //!
 //! Field 1 of the request and of the reply is the digest of the agreement. It is read from the bytes,
-//! before anything else of the message is, since two sides that agreed on different things may not
-//! even read the message alike. Whoever finds another digest than its own shuts its side for good.
+//! before anything else of the message. Two sides that agreed on different things may not even read
+//! the message in the same way. A side that finds another digest than its own shuts for good.
 //!
 //! | | at first | then | once the digests match |
 //! |---|---|---|---|
@@ -24,13 +24,13 @@ const NEW: u8 = 0;
 const SERVES: u8 = 1;
 const SENDS: u8 = 2;
 const OPEN: u8 = SERVES | SENDS;
-/// `create` failed. Nothing leads out of it.
+/// `create` failed. A side never leaves this state.
 const SHUT: u8 = 4;
-/// heph has ended the plugin, and nothing leads out of this either. Only a guest's session gets here:
-/// any other is over with its link.
+/// heph has ended the plugin. A side never leaves this state either. Only the session of a guest gets
+/// here, because any other session ends with its link.
 const ENDED: u8 = 8;
 
-/// How far one side of a connection is. Every op loads it once.
+/// The state of one side of a connection. Every op loads it once.
 pub(super) struct State(AtomicU8);
 
 impl State {
@@ -38,7 +38,7 @@ impl State {
         Self(AtomicU8::new(NEW))
     }
 
-    /// Of a line that never was a handshake.
+    /// The state of a line that had no handshake.
     pub(super) const fn open() -> Self {
         Self(AtomicU8::new(OPEN))
     }
@@ -53,7 +53,7 @@ impl State {
         self.check(SENDS)
     }
 
-    /// Whoever sees the bit sees all that was done before it was set.
+    /// A thread that sees the bit also sees everything that was done before the bit was set.
     #[inline]
     fn check(&self, bit: u8) -> anyhow::Result<()> {
         match self.0.load(Ordering::Acquire) {
@@ -64,7 +64,7 @@ impl State {
         }
     }
 
-    /// The only way on, so that nothing opens again what was shut.
+    /// The only function that changes the state, so that nothing opens again what was shut.
     fn turn(&self, from: u8, to: u8) -> anyhow::Result<()> {
         let turned = (self.0).compare_exchange(from, to, Ordering::AcqRel, Ordering::Acquire);
         match turned {
@@ -84,8 +84,8 @@ impl Line {
         &self.0.whole.state
     }
 
-    /// The digest of the agreement, for field 1 of the reply to `create`. Zeros for a line that
-    /// never was a handshake.
+    /// The digest of the agreement, for field 1 of the reply to `create`. Zeros for a line that had
+    /// no handshake.
     pub fn agreed(&self) -> [u8; 16] {
         self.0.whole.agreed
     }
@@ -96,8 +96,8 @@ impl Line {
     }
 }
 
-/// An open connection, as heph holds it. Dropping it closes the connection. That of a guest is its host's,
-/// so there only the guest ends.
+/// An open connection, as heph holds it. Dropping it closes the connection. A guest uses the
+/// connection of its host, so dropping the `Open` of a guest ends only the guest.
 #[derive(Debug)]
 pub struct Open {
     connection: Connection,
@@ -106,11 +106,11 @@ pub struct Open {
 }
 
 impl Drop for Open {
-    /// Before the guest's root goes, and on heph's own side: a host that kept heph's root for the guest
-    /// could go on calling it, since the link stays open.
+    /// Shuts heph's side before the guest's root is dropped. Without this, a host that kept heph's
+    /// root for the guest could go on calling it, because the link stays open.
     fn drop(&mut self) {
         if matches!(self.connection, Connection::Guest { .. }) {
-            // It is open, or there would be no `Open`.
+            // This cannot fail: an `Open` exists only while the state is `OPEN`.
             let _ended = self.line.state().turn(OPEN, ENDED);
         }
     }
@@ -122,7 +122,7 @@ impl Open {
         self.connection.root(&self.line)
     }
 
-    /// What the ops of this connection hold to.
+    /// The line that the ops of this connection follow.
     pub fn line(&self) -> &Line {
         &self.line
     }
@@ -133,12 +133,13 @@ impl Open {
     }
 }
 
-/// Shuts heph's side, unless it was opened. Whatever fails between the two passes its drop.
+/// Its drop shuts heph's side, unless that side is open by then. So every failure of `create` shuts
+/// it.
 struct Opening(Line);
 
 impl Drop for Opening {
     fn drop(&mut self) {
-        // It is open, or was shut already.
+        // This fails only if the side is open, or was shut already.
         let _open = self.0.state().turn(SERVES, SHUT);
     }
 }
@@ -146,9 +147,9 @@ impl Drop for Opening {
 impl Handshake {
     /// Sends `create`, and opens the connection if the plugin agreed on the same.
     ///
-    /// `request` gets the digest, for field 1. `check` judges the rest of the reply, which is where a
-    /// plugin with a wrong component is turned down; it can call none of them yet. Whatever fails
-    /// closes the connection, and so does dropping the future.
+    /// `request` gets the digest, for field 1. `check` checks the rest of the reply, and refuses a
+    /// plugin with a wrong component. It cannot call any component yet. Every failure closes the
+    /// connection, and so does dropping the future.
     ///
     /// The plugin may use heph's root object as soon as `create` is on its way.
     pub async fn create<'r, O: Op<Session>, T>(
@@ -166,7 +167,7 @@ impl Handshake {
         let is_create = line.id_of::<O>() == schema.create;
         ensure!(is_create, "`{}` is not `create`", O::NAME);
         line.state().turn(NEW, SERVES)?;
-        // Dropped before the connection is, so that nothing gets through while it closes.
+        // This is dropped before the connection, so that no op is served while the connection closes.
         let opening = Opening(line.clone());
         let root = connection.root(&line);
         let created = root.first::<O>(request(line.agreed()));
@@ -191,19 +192,19 @@ impl Handshake {
     }
 }
 
-/// The plugin's root object, which opens its side.
+/// The plugin's root object, which opens the plugin's side.
 pub(super) struct Root<Route> {
     pub(super) line: Line,
     pub(super) route: Route,
-    /// Of a guest: heph's root for it, whose reference ends as heph ends this object.
+    /// For a guest, heph's root for it. Its reference ends when heph ends this object.
     pub(super) _heph: Option<Arc<link::Remote>>,
 }
 
 impl<Route> Root<Route> {
     fn open(&self, request: &[u8]) -> anyhow::Result<()> {
         let agrees = self.line.agrees(request);
-        // One step, so that a second one is refused as such, whatever is in it, and harms nobody,
-        // even if both come at once.
+        // The state changes in one step. So a second `create` is always refused as a second one,
+        // whatever is in it, and does not change the state, even if both arrive at once.
         let to = if agrees { OPEN } else { SHUT };
         self.line.state().turn(NEW, to)?;
         ensure!(

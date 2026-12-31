@@ -1,9 +1,9 @@
-//! The two sides of a plugin connection, without `unsafe` and without a word
-//! about what carries it. The native link (`plugin-link-native`, over
+//! The two sides of a plugin connection, without `unsafe`. Nothing here depends
+//! on what carries the connection. The native link (`plugin-link-native`, over
 //! [`capi`](crate::capi)) gives the layer above exactly this.
 //!
-//! What crosses is bytes, op numbers and object references. Their meaning is
-//! the protocol's, one layer up.
+//! What crosses is bytes, op numbers and object references. The protocol, one
+//! layer up, gives them their meaning.
 //!
 //! # Using a connection
 //!
@@ -88,12 +88,13 @@
 //!
 //! The types uphold the header's rules, except for these.
 //!
-//! - **What may be used from where.** While an object's `call` or `start` runs, or
-//!   something of this side is dropped, cancelled or woken by the other, only
-//!   one-way ops ([`notify`](Peer::notify)), drops and wakers may be used on the
-//!   connection. A future's `poll` may use everything, and so may a thread of
-//!   one's own. A `call` or `start`, or the poll or cancel of a [`ReplyFuture`],
-//!   from the wrong place panics, which fails the op that is served there.
+//! - **What may be used from where.** Two places are limited: an object's `call`
+//!   or `start`, and code that runs because the other side drops, cancels or
+//!   wakes something of this side. There, only one-way ops
+//!   ([`notify`](Peer::notify)), drops and wakers may be used on the connection.
+//!   A future's `poll` may use everything, and so may a thread of one's own. A
+//!   `call` or `start`, or the poll or cancel of a [`ReplyFuture`], from the
+//!   wrong place panics, which fails the op that is served there.
 //! - **Nothing waits** in any of them: not for another thread, a process or the
 //!   network. A future returns `Pending` and is woken.
 //! - **No runtime.** A future of one side is polled by the other, on any thread.
@@ -136,8 +137,8 @@
 //! [`Connection::close`] stops new calls at once: [`Failure::Gone`]. The plugin
 //! learns of it when the last call returned and the last [`ReplyFuture`] is
 //! dropped or answered, so cancel or drop those first. Then the objects of both
-//! sides that only the connection held are dropped, and futures of heph that
-//! the plugin still polls answer [`Failure::Gone`], woken if need be.
+//! sides that only the connection held are dropped. Futures of heph that the
+//! plugin still polls answer [`Failure::Gone`], and are woken if they wait.
 //!
 //! A connection leaves about 4 KiB behind on each side: the other side may hold
 //! the pointer to it until the process exits.
@@ -459,7 +460,7 @@ macro_rules! calls {
             self.conn.call($id(self), op, data, refs)
         }
 
-        /// Sends a one-way op. Whether it arrived, nobody says.
+        /// Sends a one-way op. The caller never learns whether it arrived.
         pub fn notify(&self, op: u32, data: &[u8]) {
             self.conn.notify($id(self), op, data);
         }
@@ -515,8 +516,8 @@ impl std::fmt::Debug for Remote {
 pub enum Link {
     /// The native link, over the C layer of this number.
     C { layer: u32 },
-    /// Frames over a pipe. Nothing but messages crosses. heph has no such link
-    /// yet: tests agree over it, for what a link may lack.
+    /// Frames over a pipe. Nothing but messages crosses. heph has no such link:
+    /// tests connect with it to cover what a link may lack.
     Pipe,
 }
 

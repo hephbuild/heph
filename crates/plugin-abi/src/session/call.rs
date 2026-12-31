@@ -22,8 +22,8 @@ pub struct Remote {
 
 #[derive(Debug)]
 pub(super) enum To {
-    /// The session's, which this handle does not hold. For a guest's session it is the one that the
-    /// line knows ([`Line::guests_root`]), and not the link's.
+    /// The root object of the session, which this handle does not hold. For the session of a guest it
+    /// is the root that the line knows ([`Line::guests_root`]), and not the root of the link.
     Root(link::Peer),
     Object(link::Remote),
 }
@@ -39,8 +39,8 @@ impl Remote {
         Self { to, line }
     }
 
-    /// The bare reference, which no line binds any more: for a relay, whose sides agree on their own.
-    /// Fails for the root of a connection.
+    /// The bare reference, without a line. It is for a relay, whose two sides have an agreement of
+    /// their own. Fails for the root of a connection.
     pub fn into_link(self) -> anyhow::Result<link::Remote> {
         match self.to {
             To::Object(remote) => Ok(remote),
@@ -48,8 +48,8 @@ impl Remote {
         }
     }
 
-    /// Writes a request, and hands it to `send`, once the line is open. What `send` gets first is the
-    /// id to send it under.
+    /// Writes a request and hands it to `send`. Fails if the line is not open. The first argument of
+    /// `send` is the id to send the request under.
     fn send<O: Op<Session>, R>(
         &self,
         request: RequestOut<'_, O, Session>,
@@ -96,11 +96,12 @@ impl Remote {
     }
 }
 
-/// This thread's buffer. It is taken out while it is in use, since what serves the op may send some
-/// itself.
+/// The buffer of this thread. It is taken out while it is in use, because the code that serves the op
+/// may send ops itself.
 struct Lent(Buffer);
 
-/// What a thread keeps between two requests. A longer one is rare, and its memory goes back.
+/// How much of its buffer a thread keeps between two requests. A longer request is rare, and the
+/// memory above this size is freed.
 const KEPT_BYTES: usize = 256 << 10;
 
 thread_local! {
@@ -109,7 +110,7 @@ thread_local! {
 
 impl Lent {
     fn new() -> Self {
-        // A thread that ends has none any more.
+        // A thread that is ending may have dropped its buffer already.
         Self(BUFFER.try_with(RefCell::take).unwrap_or_default())
     }
 }
@@ -129,7 +130,7 @@ pub(super) fn receive<O: Op<Session>>(
     let terms = line.receiving();
     let Message { data, refs } = match answer {
         Ok(message) => message,
-        // Its text is the other side's own and says what was done.
+        // This gets no context: the other side wrote the text, which already says what was done.
         Err(Failure::Error(message)) => {
             let read = || (line.0.whole.schema.read_error)(&message.data, &terms.features);
             return Err(guarded(read).unwrap_or_else(|panic| {
@@ -193,7 +194,7 @@ impl op::Remote<Session> for Remote {
                 To::Root(peer) => match self.line.guests_root() {
                     None => peer.notify(op, data),
                     Some(Some(root)) => root.notify(op, data),
-                    // After the end it is lost without a word, as over a link.
+                    // After the end of the guest the op is lost without an error, as over a link.
                     Some(None) => {}
                 },
                 To::Object(remote) => remote.notify(op, data),
@@ -215,14 +216,14 @@ impl op::Remote<Session> for Remote {
 /// The reply of a started op. Dropping it abandons the op.
 #[must_use = "dropping it abandons the op"]
 pub struct Pending<O> {
-    /// The error of one that never left is there until it is told.
+    /// For an op that could not be sent, this holds the error until the first poll returns it.
     started: Result<link::ReplyFuture, Option<anyhow::Error>>,
     line: Line,
     of: PhantomData<fn() -> O>,
 }
 
 impl<O> Pending<O> {
-    /// Asks the op to stop. Keep polling it, and poll it at once, without waiting for a wake: it
+    /// Asks the op to stop. Poll it at once, without waiting for a wake, and keep polling it. It
     /// answers when it has stopped, with an error or with the result that it had by then. It may be
     /// cancelled again, and the newest reason counts. After its answer this does nothing.
     pub fn cancel(&mut self, reason: Reason) {

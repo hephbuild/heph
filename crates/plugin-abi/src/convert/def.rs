@@ -1,5 +1,5 @@
-//! A target as its driver has read it (`TargetDef` of `def.proto`). Its
-//! inputs are [`super::input`]'s.
+//! A target as its driver has read it (`TargetDef` of `def.proto`).
+//! [`super::input`] converts its inputs.
 
 use super::addr::{addr_from_pb, addr_to_pb, check_addr};
 use super::input::{input_from_pb, input_to_pb};
@@ -18,7 +18,7 @@ use hplugin::driver::targetdef::{
 use hplugin::driver::{MaxAgeLocal, Resources, Timeout};
 use std::sync::Arc;
 
-/// Two facts stay behind: `pty`, which nothing in heph reads, and `demand`,
+/// Two fields are not sent: `pty`, which nothing in heph reads, and `demand`,
 /// which the engine works out from `resources`.
 pub fn target_def_to_pb(td: &TargetDef) -> anyhow::Result<pb::TargetDef> {
     take_apart!(let TargetDef {
@@ -71,8 +71,9 @@ pub fn target_def_from_pb(td: pb::TargetDef) -> anyhow::Result<TargetDef> {
     Ok(def)
 }
 
-/// What heph's store and its cache need of a def. Only heph holds a def to it:
-/// a plugin gets its own one back, or one that a later heph takes.
+/// What heph's store and its cache need of a def. Only heph checks it. A plugin
+/// does not, because a later heph may accept and send a def that this check
+/// refuses.
 fn check_def(td: &TargetDef) -> anyhow::Result<()> {
     each(&td.inputs, "TargetDef.inputs", |input| {
         check_addr(&input.r#ref.r#ref).context("Input.ref")
@@ -80,8 +81,8 @@ fn check_def(td: &TargetDef) -> anyhow::Result<()> {
     each(&td.outputs, "TargetDef.outputs", |output| {
         let Output { group, paths, .. } = output;
         check_group(group, "Output.group")?;
-        // heph names the archive it collects after the group. What the run hands over itself has a
-        // name of its own, so `linux/arm64` is a group like any other there.
+        // heph names the archive it collects after the group. An output that the run hands over
+        // itself has its own name, so there `linux/arm64` is a valid group.
         if group.contains('/') && paths.iter().any(|path| path.collect) {
             bail!("Output.group is {group:?}, and a group that heph collects has no `/`");
         }
@@ -94,7 +95,7 @@ fn check_def(td: &TargetDef) -> anyhow::Result<()> {
     each(&td.failure_outputs, "TargetDef.failure_outputs", |output| {
         let group = &output.group;
         check_group(group, "FailureOutput.group")?;
-        // heph refuses it of every driver, its own ones too.
+        // heph refuses it from every driver, including its own.
         if group.contains('/') {
             bail!(
                 "FailureOutput.group is {group:?}, and a group of what a failure keeps has no `/`"
@@ -112,7 +113,7 @@ fn check_def(td: &TargetDef) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The rule for a group, of an output and of what a failure keeps.
+/// The rule for the group of an output and for the group of a failure output.
 fn check_group(group: &str, field: &str) -> anyhow::Result<()> {
     if group.len() > GROUP_MAX_BYTES || group.contains('\0') {
         bail!(
@@ -185,8 +186,9 @@ pub fn run_def_to_pb(td: &TargetDef) -> anyhow::Result<pb::TargetDef> {
     Ok(td)
 }
 
-/// What came for a run. The fields that a run goes without hold nothing of the
-/// target's, which [`RunDef::sent`](hplugin::driver::RunDef::sent) is for.
+/// The def that came for a run. The fields that are absent in a run hold
+/// defaults, not the target's values. Wrap the def with
+/// [`RunDef::sent`](hplugin::driver::RunDef::sent), which marks it as partial.
 pub fn run_def_from_pb(mut td: pb::TargetDef) -> anyhow::Result<TargetDef> {
     leave_out(&mut td);
     td.cache = cache_config_to_pb(&CacheConfig::off()).into();
@@ -220,9 +222,9 @@ fn paths(td: &mut pb::TargetDef) -> impl Iterator<Item = &mut pb::Path> {
 
 // ---- The driver's own form ----
 
-/// A driver's form of a target that [`RawDefBytes`] can't hold as it arrived:
-/// it is no JSON, or has space around it. Kept, because the schema gives it
-/// back byte for byte and says that heph never reads it.
+/// A driver's form of a target that [`RawDefBytes`] can't hold as it arrived,
+/// because it is not JSON or has space around it. heph keeps the bytes: the
+/// schema promises to give them back unchanged and never to read them.
 struct OpaqueDef(Vec<u8>);
 
 /// What `heph inspect def` shows of it.
@@ -574,7 +576,7 @@ mod tests {
         }
     }
 
-    /// What nobody would write, and heph takes from a driver that is linked in.
+    /// Unlikely values that heph still accepts from a driver that is linked in.
     fn odd_def() -> TargetDef {
         let paths = |written: &[&str], content: fn(&str) -> Content| -> Vec<_> {
             let path = |p: &&str| path(content(p), CodegenMode::None, true);
@@ -624,8 +626,7 @@ mod tests {
         target_def_from_pb(sent(&target_def_to_pb(td).expect("goes out"))).expect("comes back")
     }
 
-    /// Whether each says what it says of a target. Every field is named, so that a new one has to be
-    /// put on a side.
+    /// Every field is named, so whoever adds one has to decide whether a run gets it.
     #[test]
     fn a_run_gets_what_the_key_covers_and_no_more() {
         let whole = target_def_to_pb(&full_def()).expect("goes out");
@@ -684,7 +685,8 @@ mod tests {
         }
     }
 
-    /// What the plugin's author has of it. A runner is known by its role, which came.
+    /// The plugin's author reads the def through [`RunDef`]. A runner is known by its input's role,
+    /// which is sent.
     #[test]
     fn a_run_shows_the_def_it_was_sent() {
         let def = full_def();
@@ -720,14 +722,14 @@ mod tests {
         assert!(refused.to_string().contains("raw_def"), "{refused:#}");
     }
 
-    /// Everything that a def says. What serde leaves out is beside it.
+    /// Everything that a def holds: its JSON, then the fields that serde leaves out.
     fn shown(td: &TargetDef) -> String {
         let json = serde_json::to_string_pretty(td).expect("json");
         let origins: Vec<_> = td.inputs.iter().map(|i| i.origin).collect();
         format!("{json}\n{origins:?}\n{:?}", td.entrypoint)
     }
 
-    /// All that heph's types put into a hash, in one row of bytes.
+    /// All the bytes that heph's types put into a hash.
     fn into_a_hash(td: &TargetDef) -> Vec<u8> {
         let paths: Vec<_> = td.outputs.iter().map(|o| (&o.group, &o.paths)).collect();
         hashed_bytes(&(
@@ -749,8 +751,9 @@ mod tests {
         }
     }
 
-    /// Read as false, `remote_enabled` would keep every result of a plugin's driver on this machine. Read
-    /// as true, one that its author keeps here would be shared.
+    /// If `remote_enabled` were always read as false, every result of a plugin's driver would stay
+    /// on this machine. If it were always read as true, a result that its author keeps local would
+    /// be shared.
     #[test]
     fn whether_a_result_is_kept_and_whether_it_is_shared_come_back() {
         for (enabled, remote_enabled) in
@@ -886,7 +889,7 @@ mod tests {
         assert!(e.starts_with("CacheConfig.max_age_local_ms: "), "{e}");
     }
 
-    /// heph's limits may be raised, and a plugin that is out there takes what a later heph sends.
+    /// A later heph may raise its limits, and an older plugin must accept what that heph sends.
     #[test]
     fn a_plugin_holds_a_def_to_none_of_hephs_limits() {
         let mut td = empty_def();
@@ -1002,8 +1005,8 @@ mod tests {
                 ..ok.clone()
             })
         };
-        // A driver joins the package and what the author wrote as `out`: it has these when linked,
-        // heph collects them, and a key may hold the text.
+        // A driver joins the package and the `out` that the author wrote, so a linked driver has
+        // paths like these. heph collects them, and a key may hold the text, so it must not change.
         for odd in [
             "app/./x",
             "./x",

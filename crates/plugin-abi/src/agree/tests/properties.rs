@@ -1,9 +1,9 @@
 //! What must hold for any two builds, old, new and unmerged.
 //!
-//! The cases are made from the world they come from: one line of merged
-//! numbers, and builds cut from it at any point, some with numbers of their
-//! own that never merged. Each side is asked with its own table, as it is in
-//! life. The generator is seeded, so a failure names a case that comes back.
+//! Each case has one line of merged numbers, and builds cut from it at any
+//! point, some with numbers of their own that never merged. Each side is asked
+//! with its own table, as in a real handshake. The generator is seeded, so a
+//! failure names a case that can be run again.
 
 use super::*;
 use crate::link::Link;
@@ -190,8 +190,8 @@ impl World {
 
 const CASES: u64 = 20_000;
 
-/// Every case, and a count of what the generator reached: a property that
-/// only ever saw refusals would hold for nothing.
+/// Runs every case, and counts what the generator reached. A property that
+/// saw only refusals would prove nothing.
 fn for_each_world(mut check: impl FnMut(u64, &mut World) -> bool) {
     let mut interesting = 0;
     for seed in 0..CASES {

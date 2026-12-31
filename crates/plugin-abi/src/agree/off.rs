@@ -28,8 +28,8 @@ pub enum OffReason {
 }
 
 impl OffReason {
-    /// The word `--json` gives as `reason`. The set is open, and a word once
-    /// printed is there for good.
+    /// The word `--json` gives as `reason`. New words may be added, but a word
+    /// that was printed once never changes.
     #[must_use]
     pub fn code(self) -> &'static str {
         match self {
@@ -97,8 +97,8 @@ pub(super) fn why_off(
             side.other()
         });
     }
-    // The table has never heard of it, so whoever names it is the newer one,
-    // or makes it up.
+    // The table does not have it, so the side that names it is the newer one, or
+    // the name is no feature at all.
     let namer = if provider.provides.iter().any(|n| n == name) {
         side
     } else {

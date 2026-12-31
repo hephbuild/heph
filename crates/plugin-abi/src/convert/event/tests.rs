@@ -1,4 +1,5 @@
-//! "Today" is what crosses to a hook now: the event as JSON, and back.
+//! Which events a hook gets, and what is in them. `today` is an event after a round trip through
+//! heph's own JSON.
 
 use super::*;
 use crate::convert::testing::sent;
@@ -18,7 +19,7 @@ fn event(kind: Event) -> BuildEvent {
     }
 }
 
-/// What a hook gets of `e` where both sides are at the newest number.
+/// What a hook gets for `e` when both sides have the newest protocol number.
 fn told(e: &BuildEvent) -> Option<BuildEvent> {
     let mut got = events_request_from_pb(sent(&events_request_to_pb([e])));
     assert!(got.len() < 2, "{got:?}");
@@ -186,7 +187,7 @@ fn event_arrives_as_it_does_today() {
     }
 }
 
-/// Each difference from today, on purpose: the schema has no place for it.
+/// Every fact that heph's types hold and the schema leaves out on purpose.
 #[test]
 fn event_without_what_the_schema_leaves_out() {
     arrives(
@@ -286,7 +287,7 @@ fn event_without_what_the_schema_leaves_out() {
             outcome: CredentialWaitOutcome::Unknown,
         },
     );
-    // Whether a step failed, and not why.
+    // A hook learns that a step failed, but not why.
     let steps: [fn(Option<String>) -> Event; 4] = [
         |error| Event::ExecuteEnd { addr: a(), error },
         |error| Event::LocalCacheWriteEnd { addr: a(), error },
@@ -302,7 +303,7 @@ fn event_without_what_the_schema_leaves_out() {
     }
 }
 
-/// An event that isn't sent, or isn't known, takes no other with it.
+/// Leaving out an event that isn't sent, or isn't known, does not lose the others.
 #[test]
 fn event_without_an_arm_is_left_out_of_the_batch() {
     let batch = [
@@ -324,8 +325,8 @@ fn event_without_an_arm_is_left_out_of_the_batch() {
     let mut request = events_request_to_pb(&batch);
     assert_eq!(request.events.len(), 2);
 
-    // What a newer heph might send: an event without a kind, and one whose
-    // only word is new.
+    // A newer heph can send an event whose kind is unknown here, and one whose
+    // only value is unknown here.
     let unknown = pb::BuildEvent {
         kind: None,
         ..request.events.first().expect("an event").clone()
@@ -376,7 +377,7 @@ fn event_text_that_is_no_address_is_left_out() {
         },
     );
 
-    // Work for a credential must not pass for the user's own.
+    // Work for a credential must not look like the user's own work.
     let mut fetch = event(Event::ResultStart { addr: a() });
     fetch.fetch = Some(FetchScope {
         credential: scratch(),
@@ -386,7 +387,7 @@ fn event_text_that_is_no_address_is_left_out() {
     fetch.fetch = Some(FetchScope { credential: bad() });
     assert!(event_to_pb(&fetch).is_none());
 
-    // One that heph holds as an address, and that breaks the rules for one.
+    // heph holds this one as an address, but it breaks the rules for an address.
     let mut end = End::failed("x").event();
     if let Event::ResultEnd { addr, .. } = &mut end.kind {
         *addr = Addr::new("a".into(), String::new(), Default::default());
@@ -403,7 +404,7 @@ fn event_text_that_is_no_address_is_left_out() {
     let whole = vec![a(), "//a:t".to_owned()];
     assert_eq!(failed(whole.clone()).told().path, whole);
 
-    // Skipped for nobody knows whom: not a success, and no failure to count.
+    // A skipped target whose culprit can't be read is no success, and no failure to count.
     let got = End {
         upstream_of: Some(bad()),
         upstream_file: Some("d/BUILD".to_owned()),
@@ -415,7 +416,7 @@ fn event_text_that_is_no_address_is_left_out() {
     assert!(got.error.is_some() && got.duplicate && !got.cancelled);
 }
 
-/// A word that heph's text holds and the schema has none for.
+/// heph's type holds the word as text, and the schema has no value for it.
 #[test]
 fn event_word_that_is_none_of_the_set_is_left_out() {
     arrives(
@@ -524,8 +525,8 @@ impl End {
     }
 }
 
-/// The flags by which every reader of heph's sorts an end stay as they are,
-/// and the words of `error` never decide.
+/// Every reader in heph classifies an end by its flags, so the flags stay as
+/// they are. The text of `error` never decides.
 #[test]
 fn end_keeps_who_is_to_blame() {
     assert_eq!(End::default().told(), End::default());
@@ -586,7 +587,7 @@ fn end_keeps_who_is_to_blame() {
         assert_eq!(from.told(), expected);
     }
 
-    // Without words of its own, as from a heph that says none.
+    // An end without a text of its own gets a fixed one.
     let stopped = End {
         cancelled: true,
         ..end("")
@@ -594,9 +595,9 @@ fn end_keeps_who_is_to_blame() {
     assert_eq!(stopped.told().error.as_deref(), Some("cancelled"));
 }
 
-/// Whether a target was stopped itself or for another, as today: a reader
-/// takes one without a culprit for a stop of its own. A file is no cause of a
-/// stop, and is not told.
+/// A hook can tell whether a target was stopped itself or because of another
+/// target. A stop without a culprit is read as a stop of the target itself. A
+/// file is no cause of a stop, so it is not sent.
 #[test]
 fn end_of_a_stop_keeps_its_cause() {
     let file = || Some("d/BUILD".to_owned());
@@ -614,7 +615,7 @@ fn end_of_a_stop_keeps_its_cause() {
         assert_eq!(of_a_file.told(), end);
     }
 
-    // For nobody knows whom, on either side: still a stop.
+    // A culprit that can't be sent or can't be read is left out, and it is still a stop.
     let stopped = End {
         cancelled: true,
         ..End::failed("x")
@@ -654,8 +655,8 @@ fn end_of_a_stop_keeps_its_cause() {
     );
 }
 
-/// A record as the engine makes it for a process that failed, with each kind
-/// of fact that a hook is told.
+/// A record as the engine makes it for a process that failed. It has every kind
+/// of fact that a hook gets.
 fn record() -> FailureRecord {
     let diagnostic = Diagnostic::new(Stage::Run, "tests failed").with_addr("//a:t");
     FailureRecord {
@@ -717,7 +718,7 @@ fn failure_of_a_run_arrives_as_it_does_today() {
     assert_eq!(killed.clone().told(), killed);
 }
 
-/// Everything of a record that the schema has no place for, on purpose.
+/// Every fact of a record that the schema leaves out on purpose.
 #[test]
 fn failure_without_what_the_schema_leaves_out() {
     let more = FailureRecord {
@@ -747,8 +748,8 @@ fn failure_without_what_the_schema_leaves_out() {
     assert_eq!(end.told(), end_of(record()));
 }
 
-/// The record's own log before the one that the end names beside it, each with
-/// the id of the run that wrote it and never with the other's.
+/// The record's own log wins over the log that the end names beside it. Each log
+/// keeps the id of the run that wrote it, never the id of the other.
 #[test]
 fn failure_names_its_log_and_the_run_that_wrote_it() {
     let left = |path: &str, id: Option<&str>| {
@@ -786,14 +787,14 @@ fn failure_names_its_log_and_the_run_that_wrote_it() {
             log(Some("/2"), "two"),
             Some(("/2", Some("two"))),
         ),
-        // Of the record's two, the log's own.
+        // The record names two logs: the one in `log` wins over the one in `left_behind`.
         (
             None,
             left("/1", None),
             log(Some("/2"), "two"),
             Some(("/2", Some("two"))),
         ),
-        // An id and no log: there is nothing to read.
+        // An id without a log is left out, because there is no file to read.
         (None, None, log(None, "two"), None),
     ] {
         let got = End {
@@ -820,7 +821,7 @@ fn failure_names_its_log_and_the_run_that_wrote_it() {
         );
     }
 
-    // The same beside no record at all.
+    // The same holds without a record.
     let got = End {
         left_behind: left("/1", Some("one")).map(Box::new),
         ..End::failed("m")
@@ -830,7 +831,7 @@ fn failure_names_its_log_and_the_run_that_wrote_it() {
     assert_eq!(log.path.as_deref(), Some("/1"));
     assert_eq!(log.fill_id.as_deref(), Some("one"));
 
-    // From a side that says no path all the same.
+    // The sender can still send an id without a path. The reader leaves it out.
     let failed = pb::Failure {
         log: pb::FailureLog::default().with_fill_id("f").into(),
         ..Default::default()
@@ -839,8 +840,8 @@ fn failure_names_its_log_and_the_run_that_wrote_it() {
     assert_eq!((got.log, got.left_behind), (None, None));
 }
 
-/// As the GitHub comment does: it gets the log of the run that it is told of,
-/// and none rather than a newer run's.
+/// The hook that writes the GitHub comment reads a log like this. It gets the
+/// log of the run in the event, or no log if a newer run has replaced it.
 #[test]
 fn a_hook_reads_no_newer_runs_log() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -874,7 +875,7 @@ fn a_hook_reads_no_newer_runs_log() {
     assert_eq!(read(&got), None);
 }
 
-/// Beside no record, the end's own fields are what there is.
+/// Without a record, the facts come from the end's own fields.
 #[test]
 fn failure_without_a_record_says_what_the_end_does() {
     let got = End {
@@ -889,10 +890,10 @@ fn failure_without_a_record_says_what_the_end_does() {
     assert!(!got.duplicate && !got.cancelled);
     let record = got.failure.expect("always one");
     assert_eq!(record.diagnostic.message, "a cycle");
-    // Where it failed isn't known, so nothing may hide it.
+    // The phase isn't known. `AfterRun` is the phase that no display hides.
     assert_eq!(record.failed_in, FailedIn::AfterRun);
 
-    // A failure that says nothing is still one.
+    // An empty failure is still a failure.
     let mute = event_from_pb(pb::BuildEvent {
         at_unix_ms: Some(1),
         kind: Some(Kind::from(msg!(pb::TargetEnd {

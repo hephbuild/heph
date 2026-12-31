@@ -1,5 +1,6 @@
 //! What rustc says to the developer who forgets a converter, as `compile_fail` doctests on the toy
-//! protocol. Before each there is one that compiles, from which it differs by the forgotten one.
+//! protocol. Before each one is a doctest that compiles. The two differ only by the forgotten
+//! converter.
 //!
 //! ```no_run
 //! # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/toy/doctest.rs"));

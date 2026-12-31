@@ -10,7 +10,7 @@ use std::sync::Arc;
 #[derive(Debug, Default)]
 pub struct Refs {
     entries: link::Refs,
-    /// Where they came from. `None` for those that this side sends.
+    /// The line that the references came in over. `None` for references that this side sends.
     line: Option<Line>,
 }
 
@@ -24,8 +24,8 @@ impl Refs {
         self.entries
     }
 
-    /// Lets the other side call an object of this one. What comes back is the position, for the field
-    /// that names it.
+    /// Lets the other side call an object of this side. Returns the position, for the field that names
+    /// the object.
     pub fn push(&mut self, own: Own) -> u32 {
         self.entries.push(Ref::Local(own.0))
     }
@@ -36,7 +36,7 @@ impl Refs {
         Ok(self.entries.push(Ref::Remote(remote)))
     }
 
-    /// The other side's object at `position`, once.
+    /// Takes the other side's object at `position`. It can be taken only once.
     pub fn take(&mut self, position: Option<u32>) -> anyhow::Result<Remote> {
         let position = position.context("the message names no object")?;
         let remote = self.entries.take_remote(position)?;
@@ -45,7 +45,7 @@ impl Refs {
         Ok(Remote::object(remote, line.holding_root()?))
     }
 
-    /// The object of this side at `position`, which came back, once.
+    /// Takes the object of this side at `position`, which came back. It can be taken only once.
     pub fn take_own(&mut self, position: Option<u32>) -> anyhow::Result<Own> {
         let position = position.context("the message names no object")?;
         Ok(Own(self.entries.take_local(position)?))
@@ -53,7 +53,7 @@ impl Refs {
 }
 
 impl From<Own> for Refs {
-    /// With the object at position 0.
+    /// The object gets position 0.
     fn from(own: Own) -> Self {
         [own].into_iter().collect()
     }
@@ -80,25 +80,25 @@ impl positions::Refs for Refs {
     }
 }
 
-/// An object of this side that the other one may call. A clone is the same object. It is dropped
-/// once nobody on either side holds it.
+/// An object of this side that the other side may call. A clone is the same object. It is dropped
+/// once neither side holds it.
 #[derive(Clone)]
 pub struct Own(pub(super) Arc<dyn link::Object>);
 
 impl Own {
-    /// Whether both are the same object, for one that came back.
+    /// Whether both are the same object. It is for checking an object that came back.
     pub fn is(&self, other: &Self) -> bool {
         std::ptr::addr_eq(Arc::as_ptr(&self.0), Arc::as_ptr(&other.0))
     }
 
-    /// For a link, as its root object.
+    /// The object in the form that a link takes as its root object.
     pub fn into_object(self) -> Arc<dyn link::Object> {
         self.0
     }
 }
 
-/// A root object that a session made for a link, to be sent as a reference instead: a guest's, or heph's
-/// for a guest.
+/// Makes a root object, which a session made for a link, into one that is sent as a reference
+/// instead. It is for the root of a guest, and for heph's root for a guest.
 impl From<Arc<dyn link::Object>> for Own {
     fn from(object: Arc<dyn link::Object>) -> Self {
         Self(object)

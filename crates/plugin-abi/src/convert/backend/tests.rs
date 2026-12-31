@@ -60,7 +60,7 @@ fn chain(e: &anyhow::Error) -> Vec<String> {
     e.chain().map(ToString::to_string).collect()
 }
 
-/// Both ways as today's interface has them, in serde's JSON.
+/// `v` after a round trip through the JSON of heph's own type.
 fn today<T: serde::Serialize + serde::de::DeserializeOwned>(v: &T) -> T {
     serde_json::from_slice(&serde_json::to_vec(v).expect("writes")).expect("reads")
 }
@@ -82,7 +82,7 @@ fn a_declaration_comes_back_as_today() {
     }
 }
 
-/// Different from today on purpose: no message has it, since nothing in heph
+/// heph's type has the namespace, but no message has it, because nothing in heph
 /// reads it.
 #[test]
 fn the_environment_namespace_stays_behind() {
@@ -133,8 +133,8 @@ fn a_cache_to_open_comes_back_as_today() {
     }
 }
 
-/// Different from today on purpose: `env` is a map there, and a number of
-/// requests is at least 1.
+/// The message is stricter than heph's type on purpose: `env` is a map in it, and
+/// the number of requests is at least 1.
 #[test]
 fn a_variable_is_there_once_and_there_is_at_least_one_request() {
     let var = |name: &str, value: &str| (name.to_owned(), value.to_owned());
@@ -222,7 +222,8 @@ fn end<T>(result: anyhow::Result<T>) -> End<T> {
 }
 
 fn failures() -> [(FailureKind, anyhow::Error); 3] {
-    // The words say another kind each: nobody reads them.
+    // Each text names another kind than the type does, because no code may read
+    // the kind from the text.
     [
         (FailureKind::Other, anyhow::anyhow!("401 no such object")),
         (
@@ -360,9 +361,9 @@ fn a_reply_without_an_outcome_is_an_error() {
 
 // ---- Failures ----
 
-/// Link by link. The first one is the type, which heph puts around what the
-/// backend said; the backend's own is a text by then, so its words are there
-/// twice.
+/// The test compares every link of the chain. The first link is the type, and
+/// what the backend said is under it. The backend's own type arrives as a text,
+/// so its words are there twice.
 #[test]
 fn a_failure_reads_as_the_backend_said_it() {
     const AUTH: &str = "authentication failed";
@@ -398,7 +399,7 @@ fn a_failure_keeps_its_types() {
     assert_eq!((d.stage, d.plugin.as_deref()), (Stage::Run, Some("store")));
 }
 
-/// It is a failure all the same, so nothing that it does say is lost.
+/// An incomplete failure is still a failure, and nothing that it says is lost.
 #[test]
 fn a_failure_that_says_too_little_keeps_what_it_says() {
     let f = on();
@@ -452,8 +453,8 @@ fn a_material_is_shown_by_no_debug_output() {
     assert_eq!(back, material);
 }
 
-/// heph's own verdict makes the whole way: to the backend, through a library
-/// that keeps no type of anyhow's, and back on the op's failure.
+/// The skip that heph decides on goes to the backend, through a library that
+/// keeps no type of anyhow's, and back on the failure of the op.
 #[test]
 fn a_skip_comes_back_on_the_failure_of_the_op() {
     let f = on();
@@ -468,7 +469,7 @@ fn a_skip_comes_back_on_the_failure_of_the_op() {
     assert_eq!(BackendFailure::kind_of(&back), FailureKind::Skip);
 }
 
-/// heph's diagnostic would come back to it as the backend's.
+/// As a diagnostic, it would come back to heph as if the backend had made it.
 #[test]
 fn a_diagnostic_of_heph_is_text_for_the_backend() {
     let f = on();
@@ -504,7 +505,7 @@ fn a_request_comes_back() {
     }
 }
 
-/// Different from today on purpose: a store of files makes a path of a key.
+/// A store of files makes a path of a key, so a bad key must not cross.
 #[test]
 fn what_is_no_key_is_refused_on_both_sides() {
     let long = "x".repeat(CACHE_KEY_PART_MAX_BYTES + 1);

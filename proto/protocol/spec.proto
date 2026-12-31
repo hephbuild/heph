@@ -17,7 +17,7 @@ message TargetSpec {
   // The driver's options. A provider writes a reference of heph's (`${read://infra:role}`) as text;
   // heph finds it there and sends the driver a `Value.template`.
   map<string, Value> config = 3;
-  // Their order and doubles mean nothing.
+  // Their order means nothing, and neither do duplicates.
   repeated string labels = 4;
   // What every target that depends on this one gets beside its outputs. Absent: nothing.
   Transitive transitive = 5;

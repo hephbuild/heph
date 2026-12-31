@@ -85,7 +85,7 @@ pub fn value_from_pb(v: pb::Value, templates: Templates) -> anyhow::Result<Value
 }
 
 /// A `map<string, Value>`, sorted by its keys whatever order `map` has. An
-/// error names the key it is about.
+/// error names the key that it is about.
 pub fn values_to_pb<'a, C: FromIterator<(String, pb::Value)>>(
     map: impl IntoIterator<Item = (&'a String, &'a Value)>,
     field: &'static str,
@@ -122,12 +122,12 @@ pub fn json_from_pb(v: pb::Value, templates: Templates) -> anyhow::Result<serde_
     json_of_value(value_from_pb(v, templates)?)
 }
 
-/// JSON as the value it was made from. An error names no value, which may be
-/// secret.
+/// JSON as the value it was made from. An error never shows a value, because a
+/// value may be secret.
 ///
-/// Where templates have a place, a string that heph splits is one: heph made
-/// the JSON's text from a template, and splitting it gives the same one back.
-/// Elsewhere every string is a text.
+/// Where templates are allowed, a string with a reference becomes a template.
+/// heph made that string from a template, and splitting it gives the same
+/// template back. Elsewhere every string stays text.
 pub fn value_of_json(json: &serde_json::Value, templates: Templates) -> anyhow::Result<Value> {
     use serde_json::Value as J;
     Ok(match json {
@@ -175,7 +175,7 @@ pub(super) fn json_of_value(v: Value) -> anyhow::Result<serde_json::Value> {
         Value::Uint(u) => J::from(u),
         Value::Float(f) => match serde_json::Number::from_f64(f) {
             Some(n) => J::Number(n),
-            // It is infinite or no number, so this shows nothing.
+            // The value is infinite or NaN, so the error shows nothing secret.
             None => bail!("{f} has no JSON form"),
         },
         Value::String(s) => J::String(s),
@@ -207,7 +207,8 @@ pub(super) fn json_of_value(v: Value) -> anyhow::Result<serde_json::Value> {
 /// - A tag is a map of one entry: `!t x` is `{"!t": "x"}`.
 /// - A whole number is exact up to 64 bits. `.inf` and `.nan` are null.
 ///
-/// An error names the option it is in, and no value, which may be secret.
+/// An error names the option that it is in. It never shows a value, because a
+/// value may be secret.
 pub fn options_to_pb(
     options: &Options,
     field: &'static str,
@@ -227,8 +228,8 @@ pub fn options_from_pb(
     map: BTreeMap<String, pb::Value>,
     field: &'static str,
 ) -> anyhow::Result<Options> {
-    // Not `serde_yaml::to_value`: starlark turns on serde_json's `arbitrary_precision`, under which
-    // that makes a map of each number.
+    // Not `serde_yaml::to_value`, which would turn each number into a map: starlark turns on
+    // `arbitrary_precision` of serde_json.
     let from_pb = |v| {
         let json = json_from_pb(v, Templates::Refused)?;
         anyhow::Ok(serde_yaml::Value::deserialize(json)?)
@@ -266,8 +267,8 @@ fn part_to_pb(p: &Part) -> pb::TemplatePart {
     }
 }
 
-/// The parts are taken as they came. Nothing here splits the text: what a
-/// newer heph splits, this side would perhaps split elsewhere.
+/// Takes the parts as they arrive and never splits the text. A newer heph may
+/// split a text in other places than this side would.
 pub fn template_from_pb(t: pb::Template) -> anyhow::Result<Template> {
     let pb::Template {
         text,
@@ -330,8 +331,8 @@ pub fn reference_kind_from_pb(
 const NO_TYPES: &str = "ParamType.Union.types is empty";
 const STRUCT_FIELDS: &str = "ParamType.Struct.fields";
 
-/// Fails only for a union of nothing and for a struct with a name twice.
-/// [`ParamType::Any`] is a type without an arm.
+/// Fails only for an empty union and for a struct that has a name twice.
+/// [`ParamType::Any`] crosses as a type without an arm.
 pub fn param_type_to_pb(t: &ParamType) -> anyhow::Result<pb::ParamType> {
     use pb::param_type::{Kind, Named, Scalar, Struct, Union, r#struct};
     if let ParamType::Struct(fields) = t {
@@ -380,8 +381,8 @@ pub fn param_type_to_pb(t: &ParamType) -> anyhow::Result<pb::ParamType> {
     })
 }
 
-/// A type without an arm is [`ParamType::Any`]: its sender knew a type that
-/// this side does not.
+/// A type without an arm reads as [`ParamType::Any`]. The sender may also know a
+/// type that this side does not, and that type arrives without an arm.
 pub fn param_type_from_pb(t: pb::ParamType) -> anyhow::Result<ParamType> {
     use pb::param_type::{Kind, Named, Scalar, Struct, Union, r#struct};
     let pb::ParamType {
@@ -411,7 +412,7 @@ pub fn param_type_from_pb(t: pb::ParamType) -> anyhow::Result<ParamType> {
             if types.is_empty() {
                 bail!(NO_TYPES);
             }
-            // As sent: the union is the sender's, not normalized here.
+            // Not normalized: the union stays as the sender wrote it.
             ParamType::Union(each(types, "ParamType.Union.types", param_type_from_pb)?)
         }
         Kind::Struct(s) => {
@@ -452,11 +453,13 @@ pub fn param_type_from_pb(t: pb::ParamType) -> anyhow::Result<ParamType> {
 
 // ---- Schemas ----
 
-/// `accepts_deferred` does not cross: it reads back as whether any option is
-/// `deferred`, which is how `#[derive(Spec)]` sets it. So a schema that says
-/// otherwise by hand is not heard. One that says true with no such option,
-/// because its references are deeper in a value than the derive looks, has to
-/// mark that option: heph refuses its targets' references until then.
+/// `accepts_deferred` does not cross. The reader sets it to whether any option
+/// is `deferred`, which is how `#[derive(Spec)]` sets it. So a value that a
+/// hand-written schema sets is lost.
+///
+/// A driver may take references deeper in a value than the derive looks. Its
+/// schema must then mark that option as `deferred`, or heph refuses the
+/// references of its targets.
 pub fn driver_schema_to_pb(s: &DriverSchema) -> anyhow::Result<pb::Schema> {
     take_apart!(let DriverSchema {
         fields,
@@ -478,8 +481,8 @@ pub fn driver_schema_from_pb(s: pb::Schema) -> anyhow::Result<DriverSchema> {
     let fields = schema_from_pb(s, |name, ty, doc, required, deferred| {
         Ok(made!(DriverField::new(name, ty, doc, required) { deferred }))
     })?;
-    // heph asks this before `parse`: a driver that takes no reference could
-    // read one as plain text, and run with it.
+    // heph checks this before `parse`. Otherwise a driver that takes no
+    // reference could read one as plain text, and run with it.
     let accepts_deferred = fields.iter().any(|f| f.deferred);
     Ok(made!(DriverSchema::default() {
         fields,
@@ -500,8 +503,8 @@ pub fn state_schema_to_pb(s: &StateSchema) -> anyhow::Result<pb::Schema> {
     }))
 }
 
-/// A field that says it is `deferred` is refused: that is for a driver's
-/// options only.
+/// Refuses a field that is `deferred`, because only an option of a driver can
+/// be.
 pub fn state_schema_from_pb(s: pb::Schema) -> anyhow::Result<StateSchema> {
     Ok(made!(StateSchema::default() {
         fields: schema_from_pb(s, |name, ty, doc, required, deferred| {
@@ -592,7 +595,7 @@ mod tests {
         Value::Template(Box::new(Template::of(s).expect("a template")))
     }
 
-    /// Every arm, the numbers a double and a sign can lose, and nesting.
+    /// Every arm, nested values, and the numbers that a double or a signed integer cannot hold.
     fn rich() -> Value {
         let map = HashMap::from([
             ("empty map".to_owned(), Value::Map(HashMap::new())),
@@ -651,7 +654,7 @@ mod tests {
         assert_eq!(v.references().count(), ReferenceKind::ALL.len());
     }
 
-    /// Two builds of one map: `HashMap` gives each its own order.
+    /// Builds one map twice, because each `HashMap` has its own order.
     #[test]
     fn a_map_goes_out_sorted() {
         let build = || Value::Map((0..64).map(|i| (format!("k{i}"), Value::Int(i))).collect());
@@ -675,7 +678,8 @@ mod tests {
         serde_yaml::from_str(text).expect(text)
     }
 
-    /// What is written, what goes over the wire, and what the plugin reads.
+    /// For each option: the YAML that a user writes, the value that crosses, and the YAML that the
+    /// plugin reads.
     fn options() -> Vec<(&'static str, pb::value::Kind, &'static str)> {
         use pb::value::Kind;
         let value = |kind| pb::Value {
@@ -773,7 +777,7 @@ mod tests {
         ]
     }
 
-    /// Each under its own name, whatever is in that.
+    /// Each option has its own YAML as its name, so this also covers names with any character.
     #[test]
     fn what_an_option_becomes() {
         let written = options()
@@ -787,7 +791,7 @@ mod tests {
         for (written, kind, read) in options() {
             assert_eq!(out[written].kind, Some(kind), "{written}");
             assert_eq!(back[written], yaml(read), "{written}");
-            // A mapping equals one of another order. Its text does not.
+            // Two mappings in different orders are equal, but their texts differ.
             let text = |y: &Yaml| serde_yaml::to_string(y).expect(written);
             assert_eq!(text(&back[written]), text(&yaml(read)), "{written}");
         }
@@ -1068,8 +1072,8 @@ mod tests {
         );
     }
 
-    /// heph refuses a reference for a driver that takes none, so what comes back says whether an option
-    /// does: as `#[derive(Spec)]` says it, wherever the option is in the list and whatever its type.
+    /// heph refuses a reference for a driver that takes none, so `accepts_deferred` must come back as
+    /// `#[derive(Spec)]` sets it. The place of the option in the list and its type do not matter.
     #[test]
     fn a_driver_takes_references_when_an_option_does() {
         let option = |name: &str, ty: ParamType, deferred| DriverField {
@@ -1123,7 +1127,7 @@ mod tests {
             fields,
             ..Default::default()
         };
-        // What an option leaves out is no and nothing, and no reason to refuse it.
+        // A field that an option leaves out reads as false or empty, and does not fail the schema.
         let got = driver_schema_from_pb(sent(&schema(vec![option(Some("x"))]))).expect("read");
         let least = DriverSchema {
             fields: vec![DriverField::new("x", ParamType::Any, "", false)],

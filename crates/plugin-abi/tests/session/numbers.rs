@@ -1,5 +1,5 @@
-//! Connections of an older number. Where both sides are sessions, both are builds of today. A peer
-//! that is really older is a raw one here: it writes and reads its bytes itself.
+//! Connections at an older number. Where both sides are sessions, both are builds of this source tree.
+//! A peer that is really older is a raw object here: it writes and reads its bytes itself.
 
 use super::create::request;
 use super::features::NEWEST;
@@ -38,7 +38,7 @@ fn dep(name: &str) -> pb::AddrView<'_> {
     }
 }
 
-/// What a plugin's driver does with an executor of heph's.
+/// A plugin's driver that uses an executor of heph's.
 struct Compile;
 impl driver::Driver for Compile {
     type Abilities = ();
@@ -81,7 +81,7 @@ impl driver::Driver for Compile {
     }
 }
 
-/// heph's executor. Its artifacts lie at `path`, where they have one.
+/// heph's executor. Its artifacts are at `path`, if there is one.
 struct Deps {
     objects: Arc<Objects>,
     path: Option<&'static str>,
@@ -129,7 +129,7 @@ impl executor::Executor for Deps {
     }
 }
 
-/// `route`, and the ids that come to it.
+/// `route`, and the ids of the ops that reach it.
 fn noting(
     route: impl Fn(Arrived<'_>) -> Answer + Send + Sync + 'static,
 ) -> (
@@ -145,8 +145,9 @@ fn noting(
     (route, ids)
 }
 
-/// heph calls the plugin with a message that number 12 changed, and the plugin calls heph with an op
-/// that the same number replaced, whose view it changed as well. Both get what the other one meant.
+/// heph calls the plugin with a message that number 12 changed. The plugin calls heph with an op that
+/// number 12 replaced, and whose view it changed too. At every number, both sides get what the other
+/// one meant.
 #[test]
 fn both_sides_call_at_every_number() {
     for number in 1..=NEWEST {
@@ -172,7 +173,8 @@ fn both_sides_call_at_every_number() {
         let def = parsed.unwrap_or_else(|e| panic!("at {number}: {e:#}")).def;
         assert_eq!(def.hash.as_deref(), Some("content"), "at {number}");
         assert_eq!(def.labels["path"], "/a/path", "at {number}");
-        // The message that has it came with the same number, whose converter never sees it.
+        // Number 12 brought this field and the message that holds it. Below 12 the field's feature is
+        // off, so the value is dropped before the converter of 12 runs.
         let modified = def.labels.get("modified").map(String::as_str);
         let expected = (number >= 12).then_some("noon");
         assert_eq!(modified, expected, "at {number}");
@@ -184,7 +186,7 @@ fn both_sides_call_at_every_number() {
     }
 }
 
-/// A one-way op that took over from another one, which the toy has none of.
+/// A one-way op that replaced another one. The toy has no such op, so the test makes one.
 enum Said {}
 impl Op<Session> for Said {
     const ID: u32 = 99;
@@ -196,7 +198,7 @@ impl Op<Session> for Said {
     }
 }
 
-/// An op of each way, and its id at a number.
+/// A function that sends an op, and the op's id at a number.
 type Sent = (fn(&Remote), fn(u32) -> u32);
 
 const REPLACED: [Sent; 4] = [
@@ -236,7 +238,7 @@ fn shell() -> pb::ExecRequest {
     }
 }
 
-/// Fails if anything sends `Op::ID`, which is right at the newest number alone.
+/// This fails if any code sends `Op::ID`, which is only right at the newest number.
 #[test]
 fn an_op_is_sent_under_the_id_of_its_number() {
     for number in 1..=NEWEST {
@@ -275,7 +277,7 @@ fn an_op_is_sent_under_the_id_of_its_number() {
     }
 }
 
-/// The toy again, where an op that took over from another one opens the connection.
+/// The toy, but the op that opens the connection is one that replaced another op.
 struct Reopened;
 impl Protocol for Reopened {
     const SCHEMA: &'static Schema = &Schema {
@@ -284,7 +286,8 @@ impl Protocol for Reopened {
     };
 }
 
-/// `create` is known by the id that is sent, too: 26 is `runner.exec` before number 12.
+/// The session also recognizes `create` by the id that is sent, not by `Op::ID`. Before number 12, the id
+/// 26 is `runner.exec`.
 #[test]
 fn create_is_known_by_the_id_that_is_sent() {
     let sent = |number| {
@@ -310,7 +313,7 @@ fn create_is_known_by_the_id_that_is_sent() {
     };
     assert_ne!(opened(11), "`runner.exec` is not `create`");
     assert_eq!(opened(12), "`runner.exec` is not `create`");
-    // As the real one is, at any number.
+    // The toy's real `create` is accepted at an older number too.
     let sides = Sides::new(1..=11, 1..=11);
     let accept = sides.serving::<Toy>(|arrived| arrived.unknown());
     let handshake = sides.open::<Toy>(accept).expect("a handshake");
@@ -319,7 +322,7 @@ fn create_is_known_by_the_id_that_is_sent() {
     assert!(error.to_string().starts_with("calling plugin.create"));
 }
 
-/// An older peer: notes what it is sent, and answers with bytes of its own.
+/// An older peer. It records what it is sent, and answers with fixed bytes.
 pub struct Older {
     pub objects: Arc<Objects>,
     pub answer: Vec<u8>,
@@ -361,7 +364,7 @@ pub fn told(answer: Result<Message, Failure>) -> Result<Message, String> {
     })
 }
 
-/// This build calls an older peer: both messages are as that one has them.
+/// This build calls an older peer. The request and the reply have the form that the peer knows.
 #[test]
 fn an_older_peer_is_called_in_its_own_messages() {
     let objects = Arc::new(Objects::default());
@@ -412,7 +415,8 @@ fn an_older_peer_is_called_in_its_own_messages() {
             assert_eq!((artifact.file.path, refs.len()), (Some(path), 1));
             assert_eq!(objects.held(), 1);
         } else {
-            // What number 11 does not have stops before any converter, and its reference is ended.
+            // The reply has a field that number 11 does not have. It is refused before any converter
+            // runs, and its reference is ended.
             let error = format!("{:#}", reply.map(drop).expect_err("it is newer"));
             assert!(
                 error.starts_with("the reply of executor.files: "),
@@ -423,8 +427,8 @@ fn an_older_peer_is_called_in_its_own_messages() {
     }
 }
 
-/// An older peer calls this build with the message that number 12 changed. The reference that it
-/// lost is ended, and the other one is found.
+/// An older peer calls this build with a message that number 12 changed. The change removed one
+/// reference, which is ended. The handler finds the other one.
 #[test]
 fn an_older_peer_calls_in_its_own_messages() {
     let objects = Objects::default();
@@ -489,8 +493,8 @@ fn palette(kind: Option<i32>) -> Vec<u8> {
     request.encode_to_vec()
 }
 
-/// An op that is gone is answered for an older peer, whichever way it came, and unknown from the
-/// number on that took it away. Its references end either way.
+/// A removed op is still answered for an older peer, whether it is called, started or one-way. From the
+/// number that removed it on, it is unknown. Its references end in both cases.
 #[test]
 fn a_removed_op_is_answered_over_the_session() {
     let objects = Objects::default();
@@ -519,7 +523,8 @@ fn a_removed_op_is_answered_over_the_session() {
         }
         assert_eq!((objects.held(), connection.live_objects()), (0, 0));
 
-        // One that is started, and a one-way op, which is served and not lost.
+        // A started op, and a one-way op. The one-way op is served, not lost: only the broken one
+        // counts as unserved.
         let banner = told(block_on(peer.start(20, &[], link::Refs::none())));
         assert_eq!(banner.is_ok(), number < 13, "at {number}");
         if number < 12 {
@@ -531,7 +536,7 @@ fn a_removed_op_is_answered_over_the_session() {
     }
 }
 
-/// A reply that an older number cannot say fails the call, and what it named is ended.
+/// If an older number cannot express a reply, the call fails, and the references of the reply end.
 #[test]
 fn a_reply_that_is_refused_ends_its_references() {
     let objects = Arc::new(Objects::default());

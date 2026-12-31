@@ -70,7 +70,7 @@ mod tests {
     use crate::reshape::Reshaped;
     use buffa::Message as _;
 
-    /// Those of a connection at number 1.
+    /// The terms of a connection at number 1.
     fn terms() -> Terms {
         Terms {
             number: 1,
@@ -135,8 +135,8 @@ mod tests {
         assert_eq!(down(new(Some("p"), Some("f"))), Err(why));
     }
 
-    /// As a call to number 1 does it: the feature is off there, so its fallback takes the id out, and
-    /// the converter gets a log with a path alone.
+    /// This does what a call to number 1 does. The feature is off there, so its fallback takes the
+    /// id out, and the converter gets a log with only a path.
     #[test]
     fn without_the_feature_the_path_crosses() {
         let sent = |features: &Features| {

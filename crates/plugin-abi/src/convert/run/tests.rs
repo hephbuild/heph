@@ -104,8 +104,8 @@ fn message() -> pb::RunRequest {
 }
 
 /// Nothing of an entrypoint's run is stored, so it has no key. A build's run
-/// always has one: heph sends none without, and no plugin takes one, so an
-/// author who finds no key knows what kind of run it is.
+/// always has one: heph sends no build's run without a key, and a plugin
+/// refuses one. So a plugin author who finds no key knows the kind of run.
 #[test]
 fn only_an_entrypoints_run_has_no_key() {
     let target = def(Some(false));
@@ -147,7 +147,8 @@ fn a_run_comes_back_as_it_was_sent() {
     comes_back(odd_run(&target), odd_run(&target));
 }
 
-/// What nobody would choose, and a linked driver is handed as it is.
+/// Unusual values that heph's own types allow. A driver linked into heph gets
+/// them unchanged, so a plugin's driver has to as well.
 fn odd_run(target: &TargetDef) -> Run<'_> {
     let mut run = run(target);
     run.request_id = Some(String::new());
@@ -202,14 +203,14 @@ fn comes_back(want: Run<'_>, sends: Run<'_>) {
     let of = |s: &ScratchMount| (s.addr.clone(), s.path.clone(), s.env.clone(), s.dir.clone());
     let of = |all: &[ScratchMount]| all.iter().map(of).collect::<Vec<_>>();
     assert_eq!(of(&got.scratch), of(&want.scratch));
-    // What a driver gets of an option with a reference: a value is never
-    // looked through for a reference again.
+    // What a driver gets of an option with a reference. heph never looks for
+    // another reference in a value that it put in.
     assert_eq!(got.templates[0].value(), "v=${HOME}");
 }
 
-/// What heph resolved becomes a template with the author's text and each value
-/// apart, and one of which it doesn't know the parts is no template, and says
-/// so without the value.
+/// An option that heph resolved becomes a template that keeps the author's text
+/// and each value apart. If the parts are not known, the conversion fails, and
+/// the error does not show the value.
 #[test]
 fn a_resolved_option_keeps_its_parts() {
     let text = "v=${read://a:b}";
@@ -225,8 +226,9 @@ fn a_resolved_option_keeps_its_parts() {
     assert!(error.contains(text) && !error.contains("MARKER"), "{error}");
 }
 
-/// Every form that heph's scratch driver takes, the empty one first: a scratch
-/// directory that only sets its variable, as `go.download`'s module cache does.
+/// Every form of path that heph's scratch driver takes. The empty one is a
+/// scratch directory that only sets its variable, such as the module cache of
+/// `go.download`.
 #[test]
 fn a_scratch_path_crosses_as_its_author_wrote_it() {
     for path in ["", ".cache/go", "./cache", "cache/", "a//b", "a/../b"] {
@@ -238,8 +240,8 @@ fn a_scratch_path_crosses_as_its_author_wrote_it() {
     }
 }
 
-/// "Absent: heph does not say what it reserved" is not an empty allotment,
-/// and what the schema calls absent is absent.
+/// A field that the schema allows to be absent reads as absent, not as empty.
+/// An absent allotment means that heph does not say what it reserved.
 #[test]
 fn what_is_absent_stays_absent() {
     let mut m = message();
@@ -270,7 +272,7 @@ fn one_entry(path: &[u8], kind: i32) -> Option<Entries> {
     })))
 }
 
-/// A list in the message arrives as it was, an empty one too. A path need not be UTF-8.
+/// A list in the message arrives unchanged, also when it is empty. A path need not be UTF-8.
 #[test]
 fn a_list_of_files_crosses_in_the_message() {
     let entry = |path: &[u8], kind| InputEntry {
@@ -292,7 +294,8 @@ fn a_list_of_files_crosses_in_the_message() {
     }
 }
 
-/// Protobuf has no two arms at once: whoever writes both, the last holds.
+/// A protobuf `oneof` holds one arm. If a sender writes both, the reader keeps
+/// the last.
 #[test]
 fn of_two_lists_the_last_holds() {
     use buffa::Message as _;
@@ -353,7 +356,7 @@ fn a_run_that_breaks_a_rule_is_refused() {
             "RunRequest.inputs[0]: RunInput.entries_inline: InputEntries.entries[0]: \
              InputEntry.kind has the value 9, which is unknown",
         ),
-        // An empty hash isn't "heph sent none".
+        // An empty hash is not the same as an absent one.
         (
             |m| m.inputs[0].hashout = Some(String::new()),
             "RunRequest.inputs[0]: RunInput.hashout is empty",
@@ -374,7 +377,7 @@ fn a_run_that_breaks_a_rule_is_refused() {
             |m| m.scratch[0].env = None,
             "RunRequest.scratch[0]: ScratchMount.env is missing",
         ),
-        // Today a scratch mount without its directory is dropped.
+        // Refused, not dropped: heph's own type always has the directory.
         (
             |m| m.scratch[0].dir = None,
             "RunRequest.scratch[0]: ScratchMount.dir is missing",
@@ -395,7 +398,7 @@ fn a_run_that_breaks_a_rule_is_refused() {
     for (change, says) in cases {
         let mut m = message();
         change(&mut m);
-        // Not through `sent`: the session's check refuses some of them first.
+        // Not through `sent`: its check, the session's, refuses some of them first.
         refused(run_from_pb(m), says);
     }
     for hashin in ["", "-a", "A", "a/b", &"a".repeat(65)] {
@@ -411,9 +414,8 @@ fn a_run_that_breaks_a_rule_is_refused() {
     }
 }
 
-/// heph's own input against the message: the annotations that `Input` has a
-/// field for are left out, and an unhashed input doesn't show its hash.
-/// Today both cross.
+/// The message leaves out two things that heph's own `RunInput` holds: the
+/// annotations that `Input` has a field for, and the hash of an unhashed input.
 #[test]
 fn an_input_shows_what_the_def_says_of_it() {
     let input = |annotations: &[(&str, &str)]| RunInput {
@@ -448,8 +450,8 @@ fn an_input_shows_what_the_def_says_of_it() {
         BTreeMap::from([("mine".to_owned(), "1".to_owned())])
     );
     assert_eq!(got.hashout.as_deref(), Some("hash"));
-    // Its content has a hash that the key doesn't hold: that doesn't cross, nor
-    // the text that the key may hold instead.
+    // The key does not hold the hash of this content, so the hash does not
+    // cross. Nor does the text that the key may hold instead.
     for hash in [
         InputHash::Unhashed,
         InputHash::KeyedOnInputs("hashin:1".into()),
@@ -573,7 +575,7 @@ fn the_callers_side_of_a_run_crosses() {
     let got = cross(&target, options(None, None)).expect("crosses");
     assert_eq!((got.args, got.base_env), (None, None));
 
-    // As today, a build's run says nothing at all.
+    // A build's run has the default options, and sends none.
     let default = Options::of(&RunOptions::default(), None).expect("data");
     assert!(default.is_none());
 }
@@ -780,9 +782,9 @@ fn artifacts() -> Vec<OutputArtifact> {
     ]
 }
 
-/// What heph has of [`artifacts`]. A file is the plugin's: heph copies it, never
-/// takes it (`owned`) nor reads it in place (`passthrough`), and has the
-/// executable bit from the file itself.
+/// What heph receives of [`artifacts`]. A file belongs to the plugin: heph copies
+/// it, and never takes it (`owned`) or reads it in place (`passthrough`). heph
+/// reads the executable bit from the file itself.
 const ARRIVED: [&str; 4] = [
     "group=g name=raw type=Output hashout=hash raw data=[1, 2] path=a/x x=true",
     "group=g name=plain type=Output hashout=hash raw data=[] path=b x=false",
@@ -839,14 +841,14 @@ fn a_run_that_passed_hands_over_what_it_made() {
     assert_eq!(told_all(&got.artifacts), ARRIVED);
     assert_eq!(host_paths(&got), ["/nix/store/a", "/nix/store/b"]);
 
-    // heph doesn't count on a plugin to have sorted them.
+    // heph does not rely on a plugin to sort them.
     if let Some(pb::run_reply::Outcome::Output(o)) = &mut m.outcome {
         o.host_paths = ["/b", "/a", "/a"].map(str::to_owned).to_vec();
     }
     assert_eq!(host_paths(&passed(sent(&m)).expect("passed")), ["/a", "/b"]);
 }
 
-/// An artifact of a plugin that sends only what it has to.
+/// The plugin sends only the required fields of the artifact.
 #[test]
 fn what_an_artifact_leaves_out_is_empty_or_no() {
     let file = pb::ContentRaw {
@@ -874,7 +876,8 @@ fn an_output_that_breaks_a_rule_is_refused() {
             ..Default::default()
         })
     };
-    // The store adds these behind a name, so the two would be one file.
+    // The store appends these suffixes to a name, so the two artifacts would be
+    // one file.
     for other in ["a", "a.tar", "a.zst", "a.raw", "a.tar.zst", "a.tar.raw"] {
         let two = vec![raw("a", Type::Output), raw(other, Type::Output)];
         // The plugin sends them, and heph refuses.
@@ -913,7 +916,8 @@ fn an_output_that_breaks_a_rule_is_refused() {
         if let Some(pb::run_reply::Outcome::Output(o)) = &mut m.outcome {
             change(o);
         }
-        // Every change breaks a rule, so one that wasn't made is seen.
+        // Every change breaks a rule. One that was not applied passes here, and
+        // the caller sees that.
         passed(m).map(|r| r.host_paths.len())
     };
     refused(
@@ -953,7 +957,8 @@ fn an_output_that_breaks_a_rule_is_refused() {
             &|a| a.content = Some(raw_at(None).into()),
             "ContentRaw.path is missing",
         ),
-        // heph puts it there, so it can't be outside of the target's own outputs.
+        // heph writes the file to this path, so the path must not leave the
+        // target's own outputs.
         (
             &|a| a.content = Some(file(Some("/s/x"), Some("../x")).into()),
             &format!("ContentFile.out_path {outside}"),
@@ -991,8 +996,8 @@ fn only_failed(ended: Ended) -> Failed {
     .expect("it failed")
 }
 
-/// The failure of the target's process crosses with its exit and what the
-/// run kept. What can't cross of that is left out: a cpio archive.
+/// The failure of the target's process crosses with its exit and the artifacts
+/// that the run kept. An artifact that cannot cross, a cpio archive, is left out.
 #[test]
 fn a_failed_run_keeps_its_exit_and_what_can_cross() {
     let mut kept = artifacts();
@@ -1008,8 +1013,8 @@ fn a_failed_run_keeps_its_exit_and_what_can_cross() {
     assert_eq!(told_all(&got.artifacts), ARRIVED);
 }
 
-/// Whatever a plugin got wrong in one, the message, the exit and the log beside
-/// it stay.
+/// Whatever a plugin got wrong in one artifact, heph keeps the message, the exit
+/// and the log beside it.
 #[test]
 fn an_artifact_that_cannot_be_read_costs_a_failure_nothing() {
     let bad = |change: fn(&mut pb::OutputArtifactRef)| {
@@ -1042,7 +1047,7 @@ fn an_artifact_that_cannot_be_read_costs_a_failure_nothing() {
                 told_all(&got.artifacts),
                 ["group=g name=l type=Log hashout=hash raw data=[1, 2] path=a/x x=true"]
             );
-            // What holds the artifacts has no text.
+            // The outermost error only holds the artifacts, and its text is empty.
             let text = format!("{:#}", got.error);
             assert_eq!(text, format!(": running //p:t: {says}"));
         };
@@ -1055,7 +1060,7 @@ fn an_artifact_that_cannot_be_read_costs_a_failure_nothing() {
         ];
         kept(&mut m, refused);
         holds(failed(&m));
-        // A session refuses a whole message with this one, before it is read.
+        // Not through `sent`: a session refuses a whole message that has this one.
         kept(&mut m, vec![pb::OutputArtifactRef::default()]);
         let ended = run_reply_from_pb(m, &all()).expect("read");
         holds(only_failed(ended));

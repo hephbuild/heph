@@ -1,8 +1,8 @@
 //! Which entry of a library the loader uses.
 //!
-//! If the C layer ever proves wrong, a second one is added beside it, as an
-//! entry `heph_plugin_connect_2` with types and rules of its own. heph then
-//! knows both, forever.
+//! The C layer is frozen. If it proves wrong, a second one is added beside it,
+//! as an entry `heph_plugin_connect_2` with its own types and rules. heph then
+//! supports both, forever.
 
 /// An entry this heph knows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -18,11 +18,11 @@ pub const KNOWN: &[Known] = &[Known {
     layer: 1,
 }];
 
-/// The library has no entry this heph can use. The loader words it: only it can
-/// look at what else the library is.
+/// The library has no entry this heph can use. The loader writes the error
+/// message, because only the loader can look at what else the library is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NoEntry {
-    /// It has a later one only.
+    /// It has only a later one.
     TooNew {
         /// The C layer it was made for.
         layer: u32,

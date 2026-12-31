@@ -1,7 +1,7 @@
-//! What a session does with a converter that is wrong, and that it does nothing with any converter
-//! where the other side needs none.
+//! What a session does when a converter is wrong, and that it runs no converter when the other side
+//! needs none.
 //!
-//! The ops are the toy's, each with a [`Way`] of the test's own around the real one.
+//! The ops are the toy's. Each has a [`Way`] of this test around the real one.
 
 use super::features::NEWEST;
 use super::numbers::{Noted, Older, all, raw, told};
@@ -31,12 +31,12 @@ fn run(direction: Direction, number: u32) {
     RAN.with_borrow_mut(|ran| ran.push((direction, number)));
 }
 
-/// The steps of the ways below that ran on this thread since the last time.
+/// The steps of the ways below that ran on this thread since the last call of this function.
 fn ran() -> Vec<(Direction, u32)> {
     RAN.take()
 }
 
-/// `W`, and each step is noted.
+/// `W`, and records each step in `RAN`.
 struct Counted<W>(PhantomData<W>);
 impl<M: Newest, W: Way<M>> Way<M> for Counted<W> {
     type Carried = W::Carried;
@@ -53,7 +53,7 @@ impl<M: Newest, W: Way<M>> Way<M> for Counted<W> {
     };
 }
 
-/// `W`, whose every `up` forgets its job.
+/// `W`, but no `up` converts anything.
 struct Forgotten<W>(PhantomData<W>);
 impl<M: Newest, W: Way<M>> Way<M> for Forgotten<W> {
     type Carried = W::Carried;
@@ -68,7 +68,7 @@ impl<M: Newest, W: Way<M>> Way<M> for Forgotten<W> {
 
 thread_local!(static PANICS: Cell<bool> = const { Cell::new(false) });
 
-/// `W`, whose next step panics if `PANICS` says so, and the ones after it do not.
+/// `W`, but the next step panics if `PANICS` is set. That step clears `PANICS`, so the later ones run.
 struct Panicking<W>(PhantomData<W>);
 impl<M: Newest, W: Way<M>> Way<M> for Panicking<W> {
     type Carried = W::Carried;
@@ -103,7 +103,7 @@ impl WithDef for wire::PreflightRequest {
     }
 }
 
-/// `W`, whose step from 12 to 11 does its job and leaves the new field there as well.
+/// `W`, but the step from 12 to 11 also leaves the new field set after it converts.
 struct Left<W>(PhantomData<W>);
 impl<M: Newest, W: Way<M, Carried: WithDef>> Way<M> for Left<W> {
     type Carried = W::Carried;
@@ -129,7 +129,7 @@ impl<Q: Way<pb::ParseRequest>, A: Way<pb::ParseReply>> Op<Session> for Parse<Q, 
     type Reply = Owned<pb::ParseReply, A>;
 }
 
-/// `driver.preflight`, the same.
+/// `driver.preflight`, with this way of its request.
 struct Preflight<Q>(PhantomData<Q>);
 impl<Q: Way<pb::PreflightRequest>> Op<Session> for Preflight<Q> {
     const ID: u32 = 12;
@@ -138,7 +138,7 @@ impl<Q: Way<pb::PreflightRequest>> Op<Session> for Preflight<Q> {
     type Reply = Owned<pb::PreflightReply>;
 }
 
-/// `executor.result`, the same.
+/// `executor.result`, with these ways of its request and its reply.
 struct Results<Q, A>(PhantomData<(Q, A)>);
 impl<Q: Way<pb::ResultRequest>, A: Way<pb::ResultReply>> Op<Session> for Results<Q, A> {
     const ID: u32 = 10;
@@ -147,8 +147,8 @@ impl<Q: Way<pb::ResultRequest>, A: Way<pb::ResultReply>> Op<Session> for Results
     type Reply = WithRefs<Viewed<pb::ResultReply, A>>;
 }
 
-/// The error of an op whose reply this is, from a peer that is really at `number`. The peer's
-/// references are ended.
+/// The error of an op that a peer at `number` answers with `reply` and `refs` references. It also
+/// checks that these references have ended.
 fn refused_reply<O: Op<Session>>(number: u32, reply: &impl buffa::Message, refs: usize) -> String
 where
     RequestOut<'static, O, Session>: Default,
@@ -168,8 +168,8 @@ where
     format!("{error:#}")
 }
 
-/// An `up` that leaves the old field where it was. The error names the numbers between which it
-/// happened, not the peer, and no later converter gets the message.
+/// An `up` leaves the old field where it was. The error names the two numbers of that step and does
+/// not blame the peer. No later converter gets the message.
 #[test]
 fn forgotten_up_is_refused() {
     let wrong = "the conversion went wrong:";
@@ -232,7 +232,7 @@ fn forgotten_up_is_refused() {
     );
     assert_eq!(ran(), [(Up, 12)]);
 
-    // In a reply that is read where it lies, and has a reference.
+    // In a reply that is read as a view, without a copy, and has a reference.
     type Found = Results<ExecutorResultRequest, Forgotten<ExecutorResultReply>>;
     let artifact = wire::Artifact {
         content: Some(0),
@@ -253,8 +253,8 @@ fn forgotten_up_is_refused() {
     assert_eq!(ran(), [(Up, 12)]);
 }
 
-/// A panic of a converter is the end of its op and of nothing else: the next op on the connection is
-/// answered, and what the message referred to is let go of.
+/// A panic of a converter ends its op and nothing else. The next op on the connection is answered, and
+/// the references of the message are released.
 #[test]
 fn a_converter_that_panics_fails_its_op_only() {
     type Ends<'a> = Box<dyn FnMut() -> Result<(), String> + 'a>;
@@ -267,7 +267,7 @@ fn a_converter_that_panics_fails_its_op_only() {
         op().expect("the next one is answered");
         assert_eq!(ran(), [(step, 12)]);
     };
-    // Whoever awaits the op gets an error, and no panic.
+    // The caller of the op gets an error, and no panic.
     let returns = |op: &dyn Fn() -> anyhow::Result<()>| {
         let ended = catch_unwind(AssertUnwindSafe(op)).unwrap_or_else(|panic| {
             let text = panic.downcast_ref::<&str>().expect("a text");
@@ -295,7 +295,7 @@ fn a_converter_that_panics_fails_its_op_only() {
     });
     ends("a bug in a converter", Up, arrives);
 
-    // On a request that is sent, whose reference is this side's. It does not leave.
+    // On a request that this side sends, with a reference of this side. The request never leaves.
     let got = Noted::default();
     let older = Older {
         objects: Arc::default(),
@@ -319,7 +319,7 @@ fn a_converter_that_panics_fails_its_op_only() {
     ends("sending driver.parse: a bug in a converter", Down, leaves);
     assert_eq!(all(&got).len(), 1);
 
-    // On a reply, whose reference is the peer's.
+    // On a reply, with a reference of the peer.
     type Found = Results<ExecutorResultRequest, Panicking<ExecutorResultReply>>;
     let artifact = wire::Artifact {
         content: Some(0),
@@ -351,7 +351,7 @@ fn a_converter_that_panics_fails_its_op_only() {
         ends(says, Up, answered);
     }
 
-    // On a reply that the schema states, so that nothing crosses.
+    // On a reply that the schema states, so nothing crosses the link.
     let says = "reading the stated reply of executor.result: a bug in a converter";
     let read = || op::stated::<Found, Session>(b"", remote.terms()).map(drop);
     ends(says, Up, Box::new(|| returns(&read)));
@@ -371,7 +371,7 @@ fn a_converter_that_panics_fails_its_op_only() {
     }
 }
 
-/// The toy's, with a `read_error` that panics as [`Panicking`] does.
+/// The toy's schema, with a `read_error` that panics as [`Panicking`] does.
 static PANICKING: Schema = Schema {
     read_error: |data, features| {
         run(Up, 12);
@@ -424,7 +424,8 @@ fn parsed_at_4<A: Way<pb::ParseReply>>() -> Result<Option<bool>, String> {
     Ok(reply.map_err(|bad| bad.to_string())?.def.pty)
 }
 
-/// What a peer at number 4 gets as the request of `driver.preflight`: nothing, if it was not sent.
+/// The result of `driver.preflight`, and the requests that a peer at number 4 got: none, if the request
+/// was not sent.
 fn preflight_at_4<Q: Way<pb::PreflightRequest>>() -> (anyhow::Result<()>, Vec<Option<bool>>) {
     let got = Noted::default();
     let older = Older {
@@ -448,8 +449,9 @@ fn preflight_at_4<Q: Way<pb::PreflightRequest>>() -> (anyhow::Result<()>, Vec<Op
     (sent, got.collect())
 }
 
-/// A `down` that leaves a newer value. Two reshapes lie between, and the older one would take that
-/// value away with the message around it, without a word. The newer one is told.
+/// A `down` leaves a newer value in the message. The message passes two reshapes, and the older one
+/// would silently remove that value with the message around it. So the check after the newer reshape
+/// must report it.
 #[test]
 fn newer_value_stops_at_its_hop() {
     let stopped = "from protocol 12 to 11: the conversion went wrong: \
@@ -474,7 +476,8 @@ fn newer_value_stops_at_its_hop() {
     assert_eq!(ran(), [(Down, 12)]);
 }
 
-/// A way of which nothing can run: its message cannot be made. What is left of it are constants.
+/// A way of which no step can run, because nobody can make its message. Only its constants can be
+/// used.
 enum Unused {}
 enum Never {}
 
@@ -526,11 +529,11 @@ impl Carried for Never {
     }
 }
 
-/// What the second of two calls allocates, and the steps that it runs. The first one makes the
-/// thread's buffer.
+/// How often the second of two calls allocates, and the steps that it runs. The first call makes the
+/// thread's buffer, so it does not count.
 fn second(call: impl Fn()) -> (usize, Vec<(Direction, u32)>) {
     call();
-    // So that a step is noted without an allocation of the test's own.
+    // With this capacity, recording a step does not allocate.
     RAN.replace(Vec::with_capacity(8));
     let (count, ()) = allocations(call);
     (count, ran())
@@ -542,7 +545,7 @@ fn address() -> pb::Addr {
         .with_name("name")
 }
 
-/// Of `driver.parse`, whose messages are owned, there and back.
+/// The cost ([`second`]) of `driver.parse`, there and back. Its messages are owned.
 fn parse<Q: Way<pb::ParseRequest>, A: Way<pb::ParseReply>>(
     number: u32,
 ) -> (usize, Vec<(Direction, u32)>) {
@@ -579,7 +582,7 @@ fn parse<Q: Way<pb::ParseRequest>, A: Way<pb::ParseReply>>(
     cost
 }
 
-/// Of `executor.result`, whose messages are views, there and back.
+/// The cost ([`second`]) of `executor.result`, there and back. Its messages are views.
 fn results<Q: Way<pb::ResultRequest>, A: Way<pb::ResultReply>>(
     number: u32,
 ) -> (usize, Vec<(Direction, u32)>) {
@@ -629,9 +632,9 @@ fn results<Q: Way<pb::ResultRequest>, A: Way<pb::ResultReply>>(
     cost
 }
 
-/// From the number of the last reshape on, an op with converters costs what it does without any:
-/// none runs, and a whole call allocates the same on both sides. Of [`Unused`] nothing could run, so
-/// there is nothing that could take a lock either.
+/// From the number of the last reshape on, an op with converters costs the same as one without. No
+/// converter runs, and a whole call allocates the same on both sides. No step of [`Unused`] can run at
+/// all, so no converter code can take a lock either.
 #[test]
 fn newest_runs_no_converter() {
     let parses = parse::<Counted<DriverParseRequest>, Counted<DriverParseReply>>;
@@ -645,7 +648,8 @@ fn newest_runs_no_converter() {
         assert_eq!(finds(number), (plain.0, vec![]), "at {number}");
         assert_eq!(results::<Unused, Unused>(number), plain, "at {number}");
     }
-    // One number earlier both messages of each op are converted on both sides, and it is seen.
+    // One number earlier, both sides convert both messages of each op. This proves that the
+    // measurement sees a converter.
     let [parsed, found] = [parses, finds].map(|call| (call(11), call(12)));
     for ((count, ran), (newest, _)) in [parsed, found] {
         assert_eq!(ran, [(Down, 12), (Up, 12), (Down, 12), (Up, 12)]);
