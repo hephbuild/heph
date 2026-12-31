@@ -1720,7 +1720,8 @@ fn every_release_asset_has_an_uploader() {
         .filter_map(|id| job(&wf, &id))
         .flat_map(steps)
         .map(|s| field(s, "run"))
-        .filter(|run| run.contains("gh release upload"))
+        // Through `bash`: `build` has the repo from an artifact, without modes.
+        .filter(|run| run.contains("bash scripts/release-upload.sh"))
         .collect();
     let all = uploads.join("\n");
     let missing: Vec<&str> = [
@@ -1734,8 +1735,141 @@ fn every_release_asset_has_an_uploader() {
     .collect();
     assert!(
         missing.is_empty(),
-        "no `gh release upload` publishes {missing:?}"
+        "no `scripts/release-upload.sh` publishes {missing:?}"
     );
+}
+
+/// Runs `scripts/release-upload.sh` with a `gh` that answers `notes` as the
+/// release's text (or fails to). Returns whether it passed, what it printed,
+/// and each call of `gh` that changes the release.
+fn upload(notes: Option<&str>, args: &[&str]) -> (bool, String, Vec<String>) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let gh = tmp.path().join("gh");
+    std::fs::write(
+        &gh,
+        r#"#!/bin/sh
+if [ "$1 $2" = "release view" ]; then
+  [ "$3 $4 $5" = "v1.2.3 -R some/repo" ] && [ -n "${NOTES+set}" ] || exit 1
+  printf '%s\n' "$NOTES"
+else
+  printf '%s\0' "$*" >>"$CALLS"
+fi
+"#,
+    )
+    .expect("the stand-in for gh");
+    std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    let calls = tmp.path().join("calls");
+    let path = std::env::var("PATH").expect("PATH");
+
+    let mut script = std::process::Command::new("bash");
+    script
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/release-upload.sh"))
+        .args(args)
+        .env("PATH", format!("{}:{path}", tmp.path().display()))
+        .env("CALLS", &calls)
+        .env("VERSION", "v1.2.3")
+        .env("REPO", "some/repo")
+        .env_remove("NOTES");
+    if let Some(notes) = notes {
+        script.env("NOTES", notes);
+    }
+    let out = script.output().expect("running the script with bash");
+    let log = String::from_utf8([out.stdout, out.stderr].concat()).expect("utf-8");
+    let calls = std::fs::read_to_string(calls).unwrap_or_default();
+    let calls = calls.split_terminator('\0').map(str::to_owned).collect();
+    (out.status.success(), log, calls)
+}
+
+/// The text that `prerelease_create` gives a new release.
+fn partial_notes() -> String {
+    let wf = parsed();
+    let create = job(&wf, "prerelease_create").expect("a `prerelease_create` job");
+    let run = field(
+        step_running(create, "gh release create").expect("a step that creates"),
+        "run",
+    );
+    let (_, notes) = run.split_once("--notes \"$(printf '").expect("its text");
+    let (notes, _) = notes.split_once('\'').expect("the text's end");
+    notes.replace("\\n", "\n")
+}
+
+/// A run that failed halfway can be re-run: its files are uploaded again, and
+/// the last upload marks the release as complete.
+#[test]
+fn a_partial_release_is_uploaded_to_again() {
+    let partial = partial_notes();
+    let (passed, log, calls) = upload(Some(&partial), &["heph", "heph.zst"]);
+    assert!(passed, "{log}");
+    let first = "release upload v1.2.3 -R some/repo --clobber heph heph.zst";
+    assert_eq!(calls, [first]);
+
+    let (passed, log, calls) = upload(Some(&partial), &["--complete", "plugin-a.json"]);
+    assert!(passed, "{log}");
+    let [last, mark] = calls.as_slice() else {
+        panic!("{calls:?}")
+    };
+    assert_eq!(
+        last,
+        "release upload v1.2.3 -R some/repo --clobber plugin-a.json"
+    );
+    assert!(
+        mark.starts_with("release edit v1.2.3 -R some/repo --notes "),
+        "{mark}"
+    );
+
+    // What it wrote is what it looks for.
+    let (_, notes) = mark.split_once("--notes ").expect("the new text");
+    let (passed, _, calls) = upload(Some(notes), &["heph"]);
+    assert!(passed && calls.is_empty(), "{calls:?}");
+}
+
+/// The files of a complete release are pinned by their hashes, in manifests and
+/// in `plugins.lock`, and a build that is re-run has other bytes. GitHub gives
+/// a text back with `\r\n` if it was edited on the website.
+#[test]
+fn a_complete_release_is_never_changed() {
+    for notes in [
+        "Artifacts.\n\nStatus: complete.",
+        "Artifacts.\r\n\r\nStatus: complete.\r\nA remark.\r\n",
+    ] {
+        for args in [&["heph"][..], &["--complete", "plugin-a.json"]] {
+            let (passed, log, calls) = upload(Some(notes), args);
+            assert!(passed, "a re-run stays green: {log}");
+            assert!(calls.is_empty(), "{calls:?}");
+            assert!(
+                log.starts_with("::warning title=Nothing uploaded::"),
+                "{log}"
+            );
+        }
+    }
+}
+
+/// Not knowing whether the release is complete is no reason to replace files.
+#[test]
+fn nothing_is_uploaded_when_the_release_cannot_be_read() {
+    let (passed, log, calls) = upload(None, &["heph"]);
+    assert!(!passed && calls.is_empty(), "{log}{calls:?}");
+}
+
+/// Every upload goes through the script, so none can replace a published file.
+#[test]
+fn no_step_uploads_to_a_release_by_itself() {
+    let wf = parsed();
+    for id in job_ids(&wf) {
+        let Some(j) = job(&wf, &id) else { continue };
+        for step in steps(j) {
+            let uploads = field(step, "run").contains("gh release upload")
+                || step.get("with").is_some_and(|w| w.get("files").is_some())
+                    && field(step, "uses").contains("action-gh-release");
+            assert!(
+                !uploads,
+                "`{id}` uploads without `scripts/release-upload.sh`: {:?}",
+                field(step, "name")
+            );
+        }
+    }
 }
 
 /// One artifact per platform holds the library of every plugin, by pattern, and
