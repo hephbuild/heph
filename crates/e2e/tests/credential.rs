@@ -270,6 +270,117 @@ async fn a_literal_value_in_a_presentation_is_accepted_and_is_a_convention_not_a
     Ok(())
 }
 
+/// Who decides a CA variable: a credential or the target, then this machine's
+/// CAs, then the host's value that a `pass_env` copied. Here because `pass_env`
+/// reads heph's own environment. The rest is in `e2e/added_cas*.rs`.
+#[tokio::test]
+async fn a_credential_and_a_declared_value_come_before_the_machines_cas() -> anyhow::Result<()> {
+    use heph::{pluginbuildfile, pluginexec};
+    use hexecrunner::machine::certs::parse;
+    use hexecrunner::machine::settings::{MachineConfig, Mode};
+    use hexecrunner::machine::store::{OsCas, OsStore};
+
+    struct Admin(OsCas);
+    impl OsStore for Admin {
+        fn read(&self) -> anyhow::Result<OsCas> {
+            Ok(self.0.clone())
+        }
+    }
+
+    let interceptor = tls_testkit::Interceptor::start()?;
+    let dir = tempfile::tempdir()?;
+    let file = |name: &str, text: &str| -> anyhow::Result<String> {
+        let path = dir.path().join(name);
+        std::fs::write(&path, text)?;
+        Ok(path.display().to_string())
+    };
+    let public_ca = tls_testkit::Interceptor::start()?;
+    let host = file("host.pem", public_ca.ca_pem())?;
+    let notes = file("notes", "no certificate")?;
+    let token = file("token.json", r#"{"t": "t"}"#)?;
+    let _guards = [
+        EnvVar::set("AWS_CA_BUNDLE", &host),
+        EnvVar::set("HEPH_E2E_TOOL_CERT_FILE", &host),
+        EnvVar::set("HEPH_E2E_NOTES", &notes),
+    ];
+    let certs = |pem: &str| parse(pem.as_bytes());
+    let machine = MachineConfig {
+        mode: Mode::Auto,
+        store: Arc::new(Admin(OsCas {
+            added: certs(interceptor.ca_pem())?.into_iter().collect(),
+            public: certs(public_ca.ca_pem())?.into_iter().collect(),
+            ..OsCas::default()
+        })),
+        env: std::env::vars_os().collect(),
+        ..MachineConfig::default()
+    };
+    let ws = htestkit::WorkspaceBuilder::new()?
+        .with_machine(machine)
+        .with_provider(|init| {
+            Box::new(pluginbuildfile::Provider::new(
+                init.root.to_path_buf(),
+                init.runtime.clone(),
+                Arc::clone(&init.functions),
+            ))
+        })
+        .with_managed_driver(Box::new(pluginexec::Driver::new_bash().with_host_path()))
+        .build()?;
+    // The credential presents what the host has, so only who set it differs.
+    ws.write_build_file(
+        "auth",
+        &format!(
+            r#"target(name = "t", driver = "auth.credential",
+       sources = [heph.auth.file("{token}", fields = {{"t": "t"}})],
+       present = {{"env": {{"AWS_CA_BUNDLE": "{host}", "TOKEN": "${{t}}"}}}})"#
+        ),
+    );
+    let show = |name: &str, extra: &str| {
+        let line = "$SSL_CERT_FILE|$AWS_CA_BUNDLE|$HEPH_E2E_TOOL_CERT_FILE|$HEPH_E2E_NOTES";
+        format!(
+            "target(name = \"{name}\", driver = \"bash\", out = \"{name}.txt\", cache = False, run = '''echo \"{line}\" > $OUT''', {extra})\n"
+        )
+    };
+    let names = r#"["AWS_CA_BUNDLE", "HEPH_E2E_TOOL_CERT_FILE", "HEPH_E2E_NOTES"]"#;
+    let client = env!("CARGO_BIN_EXE_tls-client");
+    let addr = interceptor.addr();
+    ws.write_build_file(
+        "p",
+        &[
+            show("all", r#"runtime_pass_env = ["*"]"#),
+            show("named", &format!("pass_env = {names}")),
+            show("cred", r#"runtime_pass_env = ["*"], credentials = ["//auth:t"]"#),
+            show(
+                "declared",
+                // Not `*`: what `runtime_pass_env` passes replaces `env`.
+                r#"runtime_pass_env = ["AWS_CA_BUNDLE", "HEPH_E2E_NOTES"], env = {"SSL_CERT_FILE": "/mine.pem", "HEPH_E2E_TOOL_CERT_FILE": "/mine.pem"}"#,
+            ),
+            format!(
+                "target(name = \"client\", driver = \"bash\", out = \"client.txt\", cache = False, pass_env = {names}, run = '''SSL_CERT_FILE=\"$HEPH_E2E_TOOL_CERT_FILE\" '{client}' {addr} example.com > $OUT''')\n"
+            ),
+        ]
+        .concat(),
+    );
+    let mut got = std::collections::BTreeMap::new();
+    for name in ["all", "named", "cred", "declared"] {
+        let line = common::artifact_string(&*ws.run(&format!("//p:{name}")).await?);
+        let values = line.trim_end().split('|').map(|v| {
+            let is_bundle = v.contains("/machine/") && v.ends_with(".pem");
+            if is_bundle { "bundle" } else { v }.to_string()
+        });
+        got.insert(name, values.collect::<Vec<_>>());
+    }
+    let bundle = "bundle";
+    assert_eq!(got["all"], [bundle, bundle, bundle, &notes]);
+    assert_eq!(got["named"], [bundle, bundle, bundle, &notes]);
+    assert_eq!(got["cred"], [bundle, &host, bundle, &notes]);
+    assert_eq!(got["declared"], ["/mine.pem", bundle, "/mine.pem", &notes]);
+    assert_eq!(
+        common::artifact_string(&*ws.run("//p:client").await?),
+        "trusted: intercepted\n"
+    );
+    Ok(())
+}
+
 /// A reference to a target that is not a credential is a mistake in the BUILD
 /// file. Without this check it shows only later, as a target with no identity.
 /// The error names both targets.

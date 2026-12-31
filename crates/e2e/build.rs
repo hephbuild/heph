@@ -5,9 +5,12 @@
 //! launch on machines without macFUSE, CI runners included. The flag makes the
 //! dylib an optional weak load. heph calls libfuse only after its runtime
 //! `support_check` passes.
+//!
+//! The flag is only for the tests. `tls-client` does not link `fuser`, whose
+//! build script says where libfuse is.
 fn main() {
     println!("cargo::rerun-if-changed=build.rs");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
-        println!("cargo::rustc-link-arg=-weak-lfuse");
+        println!("cargo::rustc-link-arg-tests=-weak-lfuse");
     }
 }

@@ -22,6 +22,7 @@
 //! `test_layout::every_test_file_is_compiled` holds that list, and fails when
 //! a file under an aggregated directory is not declared by its `main.rs`.
 
+mod added_cas_cli;
 mod author_types_gate;
 mod build_fmt_cli;
 mod c_layer_gate;

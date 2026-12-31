@@ -2,7 +2,9 @@
 //! (`docs/EXEC_RUNNERS.md`, "The CAs added to this machine").
 //!
 //! What a command gets is unit-tested in `execrunner`'s `machine`. Here: that it
-//! arrives, with no runner and under `wrap`, and that no key moves.
+//! arrives, with no runner and under `wrap`, and that no key moves. That it is
+//! what a client needs, and entrypoints, are in `added_cas_client`; what a
+//! target takes from the host's variables is in `tests/credential.rs`.
 
 #![expect(
     clippy::panic_in_result_fn,
@@ -18,7 +20,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 /// Two self-signed CAs, "heph test 1" and "heph test 2".
-const CA_1: &str = "-----BEGIN CERTIFICATE-----
+pub(super) const CA_1: &str = "-----BEGIN CERTIFICATE-----
 MIIBgTCCASigAwIBAgITPSg6NMdrap1xGdx8TA+k+UB48TAKBggqhkjOPQQDAjAW
 MRQwEgYDVQQDDAtoZXBoIHRlc3QgMTAgFw0yNjEyMzExMTE0MjJaGA8yMTI2MTIw
 NzExMTQyMlowFjEUMBIGA1UEAwwLaGVwaCB0ZXN0IDEwWTATBgcqhkjOPQIBBggq
@@ -30,7 +32,7 @@ VRVhzVo5W0ZKVueQlkPXTrdtAQIgEWigSyrvEeVhw9J0v8HQRRMkq5bKUbh0Wj5p
 s8fnf2o=
 -----END CERTIFICATE-----
 ";
-const CA_2: &str = "-----BEGIN CERTIFICATE-----
+pub(super) const CA_2: &str = "-----BEGIN CERTIFICATE-----
 MIIBgzCCASmgAwIBAgIUSFVk4GUFCEoHdYkfwYYXGj7jK40wCgYIKoZIzj0EAwIw
 FjEUMBIGA1UEAwwLaGVwaCB0ZXN0IDIwIBcNMjYxMjMxMTExNDIyWhgPMjEyNjEy
 MDcxMTE0MjJaMBYxFDASBgNVBAMMC2hlcGggdGVzdCAyMFkwEwYHKoZIzj0CAQYI
@@ -64,7 +66,7 @@ fn machine(store: &Arc<Empty>, ca: &Path) -> MachineConfig {
     }
 }
 
-fn builder(machine: MachineConfig) -> anyhow::Result<WorkspaceBuilder> {
+pub(super) fn builder(machine: MachineConfig) -> anyhow::Result<WorkspaceBuilder> {
     Ok(WorkspaceBuilder::new()?
         .with_machine(machine)
         .with_provider(|init| {
@@ -87,21 +89,21 @@ fn cas() -> anyhow::Result<(tempfile::TempDir, PathBuf, PathBuf)> {
 }
 
 /// The second line of the PEM: what the bundle has if it has the CA.
-fn mark(ca: &str) -> &str {
+pub(super) fn mark(ca: &str) -> &str {
     ca.lines().nth(1).expect("a line")
 }
 
 /// A `bash` target that writes down the variable and the file it names.
 const SHOW: &str = r#"echo "at ${SSL_CERT_FILE:-none}" > $OUT; [ -z "${SSL_CERT_FILE:-}" ] || cat "$SSL_CERT_FILE" >> $OUT"#;
 
-fn target(name: &str, extra: &str) -> String {
+pub(super) fn target(name: &str, extra: &str) -> String {
     format!(
         "target(name = \"{name}\", driver = \"bash\", out = \"{name}.txt\", run = '''{SHOW}''', {extra})\n"
     )
 }
 
 /// A `wrap` runner target with this `env`, as JSON.
-fn wrap(name: &str, env: &str) -> String {
+pub(super) fn wrap(name: &str, env: &str) -> String {
     let json = format!(
         r#"{{"version": 1, "fingerprint": "fp", "runner": "wrap", "config": {{"env": {env}}}}}"#
     );
@@ -177,12 +179,12 @@ async fn no_setting_reaches_a_key() -> anyhow::Result<()> {
 }
 
 /// Another heph in the same workspace.
-struct Beside {
-    engine: Arc<heph::engine::Engine>,
+pub(super) struct Beside {
+    pub(super) engine: Arc<heph::engine::Engine>,
 }
 
 impl Beside {
-    async fn show(&self, addr: &str) -> anyhow::Result<String> {
+    pub(super) async fn show(&self, addr: &str) -> anyhow::Result<String> {
         let rs = self.engine.new_state();
         let addr = hmodel::htaddr::parse_addr(addr)?;
         let result = Arc::clone(&self.engine)

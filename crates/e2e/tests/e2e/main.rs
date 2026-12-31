@@ -25,6 +25,7 @@ pub(crate) use hcore::htvalue;
 pub(crate) use hplugin::htspec;
 
 mod added_cas;
+mod added_cas_client;
 mod approval_gate;
 mod archive;
 mod attached_targets;

@@ -7,6 +7,16 @@ publish = false
 [lints]
 workspace = true
 
+# `added_cas`: the program its targets run to meet an interceptor.
+[[bin]]
+name = "tls-client"
+path = "src/tls_client.rs"
+test = false
+
+[dependencies]
+anyhow = "1"
+tls-testkit = { path = "../tls-testkit" }
+
 [dev-dependencies]
 heph = { path = "../.." }
 # `heph::engine::fault_provider`; unifies into the `engine` `heph` links.
