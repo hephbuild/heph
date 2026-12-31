@@ -14,9 +14,11 @@
 
 use super::present::{Presentation, str_map, string, strings};
 use hcore::htvalue::Value;
+use hcore::htvalue::signature::ParamType;
 use hplugin::credential::CiDetector;
 use hplugin::credential::declare::validate_pass_env;
 use hplugin::credential::source::{FieldMap, FieldRef, MaterialKindDecl};
+use hplugin::htspec::{FromSpecValue as _, SpecStruct};
 use std::collections::BTreeMap;
 use std::time::Duration;
 
@@ -747,18 +749,32 @@ pub enum HttpProbe {
 }
 
 /// The request a `socket` source sends.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, SpecStruct)]
 pub struct SocketRequest {
     /// `GET` or `POST`.
+    #[spec(default = "GET".to_string(), ty = ParamType::one_of(SOCKET_METHODS.iter().copied()))]
     pub method: String,
     /// The request path, from `/`.
+    #[spec(default = "/".to_string())]
     pub path: String,
     /// As [`SourceKind::Http`]'s.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub headers: BTreeMap<String, String>,
     /// A `POST` body; `$NAME` is a host variable here too.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[spec(parse = parse_body, ty = ParamType::String)]
     pub body: Option<String>,
+}
+
+impl SocketRequest {
+    fn get(path: String) -> Self {
+        Self {
+            method: "GET".to_string(),
+            path,
+            headers: BTreeMap::new(),
+            body: None,
+        }
+    }
 }
 
 /// The methods a `socket` source's request may use.
@@ -1640,12 +1656,7 @@ impl SourceDecl {
                     "path",
                 )?;
                 let request = match m.get("request") {
-                    None => SocketRequest {
-                        method: "GET".to_string(),
-                        path: "/".to_string(),
-                        headers: BTreeMap::new(),
-                        body: None,
-                    },
+                    None => SocketRequest::get("/".to_string()),
                     Some(v) => parse_socket_request(v)?,
                 };
                 let timeout = parse_request_timeout(m, "socket")?;
@@ -1961,44 +1972,19 @@ fn parse_request_timeout(
 /// A `socket` source's `request`: a path (`"/token"`), or a dict of
 /// `method`, `path`, `headers` and `body`.
 fn parse_socket_request(v: &Value) -> anyhow::Result<SocketRequest> {
-    let m = match v {
-        Value::String(_) | Value::Template(_) => {
-            return Ok(SocketRequest {
-                method: "GET".to_string(),
-                path: string(v, "request")?,
-                headers: BTreeMap::new(),
-                body: None,
-            });
-        }
-        Value::Map(m) => m,
+    use anyhow::Context as _;
+    match v {
+        Value::String(_) | Value::Template(_) => Ok(SocketRequest::get(string(v, "request")?)),
+        Value::Map(_) => SocketRequest::from_spec_value(v).context("a `socket` source's `request`"),
         _ => anyhow::bail!(
             "a `socket` source's `request` is a path or a dict of method, path, headers and body"
         ),
-    };
-    let mut unknown: Vec<&str> = m
-        .keys()
-        .map(String::as_str)
-        .filter(|k| !["method", "path", "headers", "body"].contains(k))
-        .collect();
-    unknown.sort_unstable();
-    if !unknown.is_empty() {
-        anyhow::bail!(
-            "a `socket` source's `request` does not take {}: it accepts `method`, `path`, \
-             `headers` and `body`",
-            unknown.join(", ")
-        );
     }
-    let opt = |k: &str| m.get(k).map(|v| string(v, k)).transpose();
-    Ok(SocketRequest {
-        method: opt("method")?.unwrap_or_else(|| "GET".to_string()),
-        path: opt("path")?.unwrap_or_else(|| "/".to_string()),
-        headers: m
-            .get("headers")
-            .map(|v| str_map(v, "headers"))
-            .transpose()?
-            .unwrap_or_default(),
-        body: opt("body")?,
-    })
+}
+
+/// A request's `body`: text. `None` is refused, as in its other fields.
+fn parse_body(v: &Value) -> anyhow::Result<Option<String>> {
+    String::from_spec_value(v).map(Some)
 }
 
 /// Reject a key that means nothing for this kind.
@@ -3427,7 +3413,12 @@ mod tests {
             (
                 "an unknown key",
                 map(&[("query", s("x"))]),
-                "does not take query",
+                "a `socket` source's `request`: unknown option `query`",
+            ),
+            (
+                "a null body",
+                map(&[("body", Value::Null())]),
+                "parse `body`: invalid: expected string, got null",
             ),
             (
                 "`${…}` in the body",

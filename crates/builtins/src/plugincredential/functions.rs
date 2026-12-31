@@ -34,12 +34,12 @@ use async_trait::async_trait;
 use hcore::htvalue::Value;
 use hcore::htvalue::signature::{FnSignature, Param, ParamType};
 use hplugin::function::{FnArgs, FnCallContext, FnOutcome, FunctionSlot, PluginFn, PluginFnDef};
-use hplugin::htspec::FromSpecValue;
+use hplugin::htspec::{FromSpecValue, KeyedType as _};
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use super::presenters::AUTH_PLUGIN;
-use super::source::{InlineKind, LITERAL_KEY};
+use super::source::{InlineKind, LITERAL_KEY, SocketRequest};
 use hplugin::function::component_name;
 
 // ---------------------------------------------------------------------------
@@ -174,18 +174,7 @@ pub(crate) fn source_ty() -> ParamType {
 
 /// A `socket` source's `request`: a path, or the full request.
 fn socket_request_ty() -> ParamType {
-    ParamType::union(vec![
-        ParamType::String,
-        ParamType::strukt(vec![
-            (
-                "method",
-                ParamType::one_of(super::source::SOCKET_METHODS.iter().copied()),
-            ),
-            ("path", ParamType::String),
-            ("headers", str_map()),
-            ("body", ParamType::String),
-        ]),
-    ])
+    ParamType::union(vec![ParamType::String, SocketRequest::keyed_param_type()])
 }
 
 /// Copy each named argument that is set into the source dict.
