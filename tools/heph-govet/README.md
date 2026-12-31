@@ -1,8 +1,8 @@
 # heph-govet
 
-The Go lint and format checker heph's go plugin runs for its `lint` and
-`format` targets: golangci-lint's own linters, formatters, config loader and
-processors, run one package at a time. See `docs/GO_LINT.md`.
+heph-govet is the Go lint and format checker that heph's go plugin runs for its `lint`
+and `format` targets. It runs the linters, formatters, config loader and processors of
+golangci-lint itself, one package at a time. See `docs/GO_LINT.md`.
 
 ## License
 
@@ -25,10 +25,10 @@ generator refuses a module whose license is not GPL-3.0-compatible.
 
 ### Source
 
-heph-govet ships in the package of heph's go plugin, and wherever the binary
-goes, these are in the same directory: `LICENSE`, `THIRD_PARTY_NOTICES` and
-`source.tar.gz`. [`package.sh`](package.sh) makes it.
+heph-govet ships in the package of heph's go plugin. Wherever the binary goes,
+`LICENSE`, `THIRD_PARTY_NOTICES` and `source.tar.gz` are in the same directory.
+[`package.sh`](package.sh) makes that directory.
 
-`source.tar.gz` is this directory as it was when the binary was built, which is
-the corresponding source: its `go.mod` and `go.sum` pin the exact source of every
-module it links. The same files are in <https://github.com/hephbuild/heph>.
+`source.tar.gz` is this directory as it was when the binary was built. This is the
+corresponding source: its `go.mod` and `go.sum` pin the exact source of every module
+that the binary links. The same files are in <https://github.com/hephbuild/heph>.

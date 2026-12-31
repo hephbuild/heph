@@ -1,13 +1,13 @@
 # The checks of the C layer
 
-The C layer is the bottom of the plugin interface: the tables of functions in
-`crates/plugin-abi/include/heph_plugin.h`, which heph and a plugin call each other through. This directory
-tests that neither side touches memory that it may not, leaks, or races, and that a heph and a plugin
-built with an older and a newer header still work together.
+The C layer is the lowest layer of the plugin interface. It is the tables of functions in
+`crates/plugin-abi/include/heph_plugin.h`, through which heph and a plugin call each other. This directory
+tests that neither side touches memory that it may not touch, leaks memory, or has a data race. It also
+tests that a heph and a plugin still work together when one has an older header and the other a newer one.
 
-It needs tools of its own because an ordinary test does not see those errors: the program goes on, and
-passes. Sanitizers and Miri see them. They need another compiler (a clang with its runtimes, a nightly
-Rust), which is kept out of the devenv shell.
+It needs its own tools, because an ordinary test does not see those errors: the program continues, and the
+test passes. Sanitizers and Miri see them. They need another compiler (a clang with its runtimes, a nightly
+Rust), which is not in the devenv shell.
 
 | What | |
 |---|---|
