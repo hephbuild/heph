@@ -9,18 +9,18 @@ use anyhow::Context;
 /// Resolve a CLI target argument into an `Addr`, relative to package `cwp` under
 /// workspace `root`.
 ///
-/// First tries to parse `input` as a (possibly relative) target address —
+/// First tries to parse `input` as a (possibly relative) target address:
 /// `//pkg:name`, `:name`, `./pkg:name`. If that fails, `input` is treated as a
-/// path: when it points at an existing file, the file's `fs` target
-/// (`//@heph/fs:file@f=<root-relative path>`) is used; otherwise the original
-/// parse error is surfaced.
+/// path. When it points at an existing file, the result is the file's `fs`
+/// target (`//@heph/fs:file@f=<root-relative path>`). Otherwise the result is
+/// the original parse error.
 fn resolve_addr_in(input: &str, cwp: &PkgBuf, root: &Path) -> anyhow::Result<Addr> {
     match htaddr::parse_addr_with_base(input, cwp) {
         Ok(addr) => Ok(addr),
         Err(parse_err) => {
-            // Not a valid address — fall back to the file-path sugar, but only
-            // when it actually names a file on disk. Otherwise the address parse
-            // error is the useful one to show.
+            // Not a valid address: try it as a file path, but only when it names
+            // a file on disk. Otherwise the address parse error is the useful one
+            // to show.
             if let Ok(rel) = htpkg::join_rel_checked(cwp.as_str(), input)
                 && root.join(&rel).is_file()
             {
@@ -38,19 +38,19 @@ pub fn resolve_addr(input: &str) -> anyhow::Result<Addr> {
 
 /// Parse a CLI address argument relative to the current working package.
 ///
-/// Strict: unlike [`resolve_addr`] there is no file-path sugar, so a path is
-/// a parse error.
+/// Unlike [`resolve_addr`], it does not accept a file path: a path is a parse
+/// error.
 pub fn parse_addr_arg(input: &str) -> anyhow::Result<Addr> {
     parse_addr_arg_in(input, &engine::get_cwp()?)
 }
 
 /// The shared first step of a read that names one exact target (`inspect`,
 /// `log`, `query`): resolve its spec, so a target that does not exist reads
-/// the same in all of them (D7, GRAPH-13). `Err` is the
+/// the same in all of them. `Err` is the
 /// [`MissingTarget`](engine::MissingTarget), rendered as `error: no target
-/// …` with D4's suggestions, exit 1; `Ok` otherwise, a resolution error of
-/// another kind included: the command's own path reports it, from the same
-/// memoized spec.
+/// …` with suggestions of similar targets, exit 1. Anything else is `Ok`, a
+/// resolution error of another kind included: the command's own path reports
+/// that error, from the same memoized spec.
 pub(crate) async fn require_target(
     engine: &std::sync::Arc<engine::Engine>,
     rs: &std::sync::Arc<engine::request_state::RequestState>,
@@ -63,10 +63,10 @@ pub(crate) async fn require_target(
 }
 
 /// [`require_target`] for every exact address a selection names, so `-e
-/// '//p:a || //p:typo'` fails on the typo instead of quietly running `//p:a`
-/// (D7, GRAPH-12). The addresses resolve concurrently, as discovery does; the
-/// first missing one in the expression's order is the error, and the rest
-/// are dropped once it is known.
+/// '//p:a || //p:typo'` fails on the typo instead of running only `//p:a`.
+/// The addresses resolve concurrently, as discovery does. The first missing one
+/// in the expression's order is the error, and the rest are dropped once it is
+/// known.
 pub(crate) async fn require_named_targets(
     engine: &std::sync::Arc<engine::Engine>,
     rs: &std::sync::Arc<engine::request_state::RequestState>,
@@ -147,8 +147,8 @@ pub fn resolve_matcher(
         }
         let matcher =
             htquery::parse(q, base_pkg).with_context(|| format!("parsing query {q:?}"))?;
-        // Record the parsed matcher's shape for telemetry from the one place the
-        // real parser actually ran — counts only, never the expression text.
+        // Telemetry gets the shape of the parsed matcher: counts only, never the
+        // expression text.
         let mut counts = htelemetry::telemetry::QueryExprCounts::default();
         count_matcher(&matcher, &mut counts);
         htelemetry::telemetry::record_query_expr(&counts);
@@ -200,12 +200,11 @@ pub fn matcher_from_args(
 
 /// Turn the address parse error for a lone `//pkg/...` into a pointer at `-e`.
 ///
-/// A single positional argument is an *address*, so `heph query //...` — the
-/// obvious way to ask for the whole workspace, and what the `query` help itself
-/// used to show — failed with a raw parser error about a missing `:name`, with
-/// nothing to suggest that the selection belongs behind `-e`. Only annotate
-/// when the argument really is a well-formed package matcher; a genuine typo in
-/// an address keeps its own error.
+/// A single positional argument is an *address*, so `heph query //...`, the
+/// obvious way to ask for the whole workspace, does not parse. Without this
+/// pointer the user sees only a parser error about a missing `:name`, and
+/// nothing says that the selection belongs behind `-e`. Only a well-formed
+/// package matcher gets the pointer: a typo in an address keeps its own error.
 ///
 /// `dangerously_allow_all` false is `run` without `--dangerously-allow-all`,
 /// which refuses a bare package behind `-e` too, so the pointer carries the
@@ -216,9 +215,8 @@ fn annotate_lone_package_matcher(
     base_pkg: &PkgBuf,
     dangerously_allow_all: bool,
 ) -> anyhow::Error {
-    // `htpkg::parse` takes anything after `//`, so `//pkg:abc:x` or a
-    // trailing space would pass it (GRAPH-03): a package matcher has no
-    // `:`, `@`, `|` or whitespace.
+    // `htpkg::parse` accepts anything after `//`, even `//pkg:abc:x` or a
+    // trailing space. A package matcher has no `:`, `@`, `|` or whitespace.
     let not_a_package = input
         .chars()
         .any(|c| matches!(c, ':' | '@' | '|') || c.is_whitespace());
@@ -240,11 +238,11 @@ fn annotate_lone_package_matcher(
 /// Check the positional `<LABEL> <PACKAGE_MATCHER>` form's first argument
 /// against the label grammar.
 ///
-/// The positional form has no delimiters, so before this check any string at
-/// all was a "label" — `heph run 'lint && !go-lint' //...` asked for the label
-/// literally spelled `lint && !go-lint`, matched nothing, and exited 0, which
-/// is indistinguishable from a build that passed. When the argument reads like
-/// a query expression, point at `-e`, which is where that syntax belongs.
+/// The positional form has no delimiters, so without this check any string is a
+/// label. `heph run 'lint && !go-lint' //...` would ask for the label spelled
+/// `lint && !go-lint`, match nothing and exit 0, which looks the same as a
+/// build that passed. When the argument reads like a query expression, the
+/// error points at `-e`, where that syntax belongs.
 fn validate_positional_label(label: &str) -> anyhow::Result<()> {
     let Err(err) = htlabel::validate(label) else {
         return Ok(());
@@ -261,7 +259,7 @@ fn validate_positional_label(label: &str) -> anyhow::Result<()> {
 
 /// Print `rows` as a keep-going command's JSON list: closed with its `]` only
 /// when the walk skipped nothing (`gaps` empty), so a list with gaps is never
-/// read as whole (D10). `finalize` then fails the command for the gaps.
+/// read as whole. `finalize` then fails the command for the gaps.
 pub(crate) fn json_list<R, T, I>(
     out: &output::JsonArgs<R>,
     rows: I,
@@ -280,14 +278,14 @@ where
     Ok(())
 }
 
-/// Tally a parsed query matcher's nodes into telemetry counts. Walks the tree
-/// the real parser produced, so the syntax is never re-interpreted; counts only.
+/// Count a parsed query matcher's nodes for telemetry. It walks the tree the
+/// real parser produced, so nothing here interprets the syntax a second time.
 fn count_matcher(m: &Matcher, c: &mut htelemetry::telemetry::QueryExprCounts) {
     match m {
         Matcher::Addr(_) => c.addr += 1,
         Matcher::Label(_) => c.label += 1,
-        // Not tallied: `QueryExprCounts` has no driver count, and adding one
-        // changes the telemetry payload's shape.
+        // Not counted: `QueryExprCounts` has no driver count, and adding one
+        // changes the shape of the telemetry payload.
         Matcher::Driver(_) => {}
         Matcher::Package(_) => c.package += 1,
         Matcher::PackagePrefix(_) => c.package_prefix += 1,
@@ -324,8 +322,8 @@ mod tests {
 
     #[test]
     fn existing_bare_file_resolves_to_fs_file_addr() {
-        // A bare path is not a valid address, so it falls back to the file
-        // sugar — the fs file target keyed by the root-relative path.
+        // A bare path is not a valid address, so it resolves to the fs file
+        // target of the root-relative path.
         let root = root_with_file("cmd/server/data.txt");
         let addr = resolve_addr_in("data.txt", &PkgBuf::from("cmd/server"), root.path()).unwrap();
         assert_eq!(addr, crate::pluginfs::file_addr("cmd/server/data.txt"));
@@ -341,7 +339,7 @@ mod tests {
 
     #[test]
     fn unparseable_missing_path_surfaces_parse_error() {
-        // Not an address and not a file on disk → the address parse error wins.
+        // Neither an address nor a file on disk: the address parse error is shown.
         let dir = tempfile::tempdir().unwrap();
         let err = resolve_addr_in("data.txt", &PkgBuf::from("cmd/server"), dir.path()).unwrap_err();
         assert!(format!("{err:#}").contains("parse data.txt"), "{err:#}");
@@ -350,7 +348,7 @@ mod tests {
     #[test]
     fn dot_slash_path_to_existing_file_uses_fs_target() {
         // `./somefile.txt` is not a valid address (a relative path ref must name
-        // a target), so an existing file takes the fs file sugar.
+        // a target), so an existing file resolves to its fs file target.
         let root = root_with_file("cmd/server/somefile.txt");
         let addr =
             resolve_addr_in("./somefile.txt", &PkgBuf::from("cmd/server"), root.path()).unwrap();
@@ -388,8 +386,8 @@ mod tests {
 
     #[test]
     fn addr_arg_has_no_file_sugar() {
-        // Strict where `resolve_addr` is lenient: a path is a parse error, with
-        // the argument named.
+        // `resolve_addr` accepts a path. Here it is a parse error that names the
+        // argument.
         let err = parse_addr_arg_in("data.txt", &PkgBuf::from("cmd/server")).unwrap_err();
         assert!(
             format!("{err:#}").starts_with("parse data.txt: "),
@@ -496,9 +494,8 @@ mod tests {
 
     #[test]
     fn positional_label_outside_the_grammar_is_rejected() {
-        // The motivating bug: this is a well-formed request for the label
-        // literally spelled `lint && !go-lint`, which no target carries — so it
-        // used to select nothing and exit 0.
+        // Without the check, this asks for the label spelled `lint && !go-lint`.
+        // No target carries it, so the run selects nothing and exits 0.
         let pkg = PkgBuf::from("");
         let err = matcher_from_args("lint && !go-lint", &Some("//...".to_string()), &pkg, false)
             .err()
@@ -524,9 +521,8 @@ mod tests {
 
     #[test]
     fn lone_package_matcher_points_at_the_query_flag() {
-        // `heph query //...` — what the query help itself used to advertise. It
-        // is a package matcher in the address slot, so it cannot resolve; the
-        // error has to say where that selection belongs.
+        // `heph query //...` has a package matcher where an address belongs, so it
+        // cannot resolve. The error has to say where that selection belongs.
         let pkg = PkgBuf::from("");
         for input in ["//...", "//cmd/...", "//cmd/server", "./sub/..."] {
             let err = matcher_from_args(input, &None, &pkg, true)
@@ -544,9 +540,9 @@ mod tests {
         }
     }
 
-    /// GRAPH-03: a malformed address was called "a package matcher" with an
-    /// `-e … --dangerously-allow-all` that matches nothing. The hint is for real package
-    /// matchers only, and a malformed address keeps the parser's column.
+    /// The hint is for real package matchers only. A malformed address keeps the
+    /// parser's error and its column. With the hint it would be called "a package
+    /// matcher", with an `-e … --dangerously-allow-all` that matches nothing.
     #[test]
     fn package_matcher_hint_only_for_package_matchers() {
         let pkg = PkgBuf::from("");
@@ -583,7 +579,7 @@ mod tests {
     #[test]
     fn malformed_address_keeps_its_own_error() {
         // Not a valid package matcher either, so there is no `-e` form to
-        // suggest — the address parse error is the useful one.
+        // suggest. The address parse error is the useful one.
         let pkg = PkgBuf::from("");
         let err = matcher_from_args("cmd/server:bin", &None, &pkg, true)
             .err()
@@ -598,9 +594,9 @@ mod tests {
 
     #[test]
     fn positional_label_within_the_grammar_is_accepted() {
-        // Checked directly: the accepting path goes on to resolve the package
-        // matcher against the ambient workspace root, which a unit test has no
-        // business depending on.
+        // Checked directly: `matcher_from_args` would go on to resolve the package
+        // matcher against the workspace root of the current directory, and a unit
+        // test must not depend on that.
         for l in ["lint", "go-lint", "go_lint2", "Lint"] {
             validate_positional_label(l).unwrap_or_else(|e| panic!("{l:?}: {e:#}"));
         }

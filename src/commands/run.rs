@@ -235,8 +235,8 @@ impl TerminalMode {
     }
 }
 
-/// Why an entrypoint run took its [`TerminalMode`]: the `reason` on the
-/// `entrypoint_mode` event, which is how "which mode am I in?" gets answered.
+/// Why an entrypoint run took its [`TerminalMode`]. It is the `reason` on the
+/// `entrypoint_mode` event, where a user can look up the mode of a run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ModeReason {
     Default,
@@ -313,9 +313,8 @@ pub(crate) fn selection(
 ) -> anyhow::Result<(ShellFlag, Matcher)> {
     let shell = resolve_shell_target(args.shell.as_deref(), base_pkg)?;
     // `heph run --shell=//pkg:a` on its own is a complete request: it names the
-    // target to enter, so there is nothing left to ask for. Falling through to
-    // `resolve_matcher` would answer "missing TARGET_ADDRESS/LABEL" to a command
-    // line that named one.
+    // target to enter. `resolve_matcher` would answer "missing
+    // TARGET_ADDRESS/LABEL" to a command line that named one.
     let m = match (&shell, &args.expr, &args.arg1) {
         (ShellFlag::Target(addr), None, None) => Matcher::Addr(addr.clone()),
         _ => resolve_matcher(
@@ -430,8 +429,8 @@ fn endpoint_overrides(flags: &[EndpointPort]) -> anyhow::Result<hplugin::driver:
     Ok(binding)
 }
 
-/// A `--param` whose key the address already binds to another value (D13):
-/// neither is chosen over the other.
+/// A `--param` whose key the address already binds to another value. heph
+/// refuses it, and chooses neither over the other.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParamConflict {
     pub name: crate::htaddr::ParamName,
@@ -454,10 +453,10 @@ impl std::fmt::Display for ParamConflict {
 
 impl std::error::Error for ParamConflict {}
 
-/// `addr` with each `--param KEY=VALUE` merged into its args (D13). Key and
-/// value obey the same rules as an address's; a key given twice is refused,
-/// and so is one the address binds to a different value ([`ParamConflict`]).
-/// The same value twice, once in each place, is the same address.
+/// `addr` with each `--param KEY=VALUE` merged into its args. Key and value
+/// obey the same rules as an address's. A key given twice is refused, and so
+/// is one the address binds to a different value ([`ParamConflict`]). The same
+/// value twice, once in each place, is the same address.
 pub fn bind_params(
     addr: &crate::htaddr::Addr,
     params: &[String],
@@ -524,8 +523,9 @@ fn choose_mode(facts: &ModeFacts) -> anyhow::Result<(TerminalMode, ModeReason)> 
         return Ok((TerminalMode::Inherit, ModeReason::Flag));
     }
     if facts.shell {
-        // `Engine::invoke` refuses this first, with the driver's name; a slave
-        // must still never reach a driver that did not offer to take it.
+        // `Engine::invoke` refuses this first, with the driver's name. The
+        // check is repeated here because a PTY slave must never reach a driver
+        // that did not offer to take it.
         anyhow::ensure!(
             facts.offered,
             "`--shell` runs on a PTY, and the driver that spawns does not offer one"
@@ -569,10 +569,10 @@ fn announce_mode(mode: TerminalMode, reason: ModeReason) {
     }
 }
 
-/// What an entrypoint's run bound, said as it starts: one line per endpoint
+/// Print what an entrypoint's run bound, as it starts: one line per endpoint
 /// and, with `--invocation`, where the invocation's sandbox is. The lines are
-/// for people and for checking a `--prepare` prediction, **not a parsing
-/// contract** (EP8): a client knows the ports and the ID because it chose
+/// for people and for checking a `--prepare` prediction, and are **not a
+/// parsing contract**. A client knows the ports and the ID because it chose
 /// them, and reads paths from `--prepare --json`.
 fn announce_start(started: &crate::engine::InvocationStarted) {
     for e in &started.endpoints {
@@ -615,14 +615,17 @@ fn build_display(raw: bool, shell: bool) -> BuildDisplay {
 }
 
 /// A build target's `--raw`: the action's output goes to `streams`, through the
-/// driver's tee, so it is what `log.txt` holds, redaction included (heph's
-/// own line break after a line left open on a terminal aside, D6.3). It never
-/// passes stdin: the action reads /dev/null, or `printf A | heph run //x --raw`
-/// and `printf B | …` would share a hashin and B would get A's outputs.
+/// driver's tee, so it is what `log.txt` holds, redaction included. The one
+/// difference is the line break that heph adds when the output leaves its last
+/// line open on a terminal.
 ///
-/// Whether the output streamed is read off the bytes written to `streams`
-/// that are terminals ([`terminal_tap`]). A failed process's streamed line
-/// words paths with `text` ([`streamed_line_text`]).
+/// It never passes stdin: the action reads /dev/null. Otherwise
+/// `printf A | heph run //x --raw` and `printf B | …` would share a hashin, and
+/// B would get A's outputs.
+///
+/// The output counts as streamed when bytes went to one of `streams` that is a
+/// terminal ([`terminal_tap`]). The line that reports a failed process words
+/// its paths with `text` ([`streamed_line_text`]).
 pub fn plain_output_wrapper<O, E>(
     text: tui::failure_report::RenderCtx,
     streams: impl Fn() -> (O, E) + Send + Sync + 'static,
@@ -646,8 +649,8 @@ where
 }
 
 /// What a streamed run's failure line is worded with: `engine`'s home
-/// redacted and its workspace's paths relative, as the box words them (code
-/// review, round 2). Reads the filesystem, so it is built once, before the run.
+/// redacted and its workspace's paths relative, as the failure box words them.
+/// Reads the filesystem, so it is built once, before the run.
 pub fn streamed_line_text(engine: &crate::engine::Engine) -> tui::failure_report::RenderCtx {
     tui::failure_report::RenderCtx {
         redact: tui::text::Redact::heph_home(&engine.home),
@@ -695,10 +698,10 @@ impl Drop for WinsizeWatch {
 }
 
 /// The program an entrypoint ran ended without success, with a code or killed
-/// by a signal: heph exits 1, or 130 when it received the stop (U15, U19).
+/// by a signal: heph exits 1, or 130 when heph itself received the stop.
 /// Under `--raw` (`transparent`) heph exits as the program did instead: its
-/// code, or death by its signal. Carried out to `main` as an error so the
-/// exit goes through its usual tail.
+/// code, or death by its signal. It is an error so that `main` handles this
+/// exit like any other.
 #[derive(Debug)]
 pub struct ToolExit {
     pub exit: hcore::process::Exit,
@@ -716,10 +719,13 @@ impl std::fmt::Display for ToolExit {
 
 impl std::error::Error for ToolExit {}
 
-/// heph failed after the target resolved to an entrypoint (R4): a dep build,
-/// a refused arg, materializing the closure, credentials, the spawn itself —
-/// exit 1, with `error`'s box — or the run was cancelled before the tool
-/// ran (Ctrl-C while its deps built) — exit 130.
+/// The run of an entrypoint failed in heph, not in its tool, after the target
+/// resolved to an entrypoint. There are two cases:
+///
+/// - A dep build, a refused arg, materializing the closure, credentials or the
+///   spawn itself failed: exit 1, with `error`'s box.
+/// - The run was cancelled before the tool ran (Ctrl-C while its deps built):
+///   exit 130.
 #[derive(Debug)]
 pub struct InvokeFailed {
     pub code: u8,
@@ -738,7 +744,7 @@ impl std::fmt::Display for InvokeFailed {
 impl std::error::Error for InvokeFailed {}
 
 /// The header label, shared with the TUI view so it can change once the run
-/// learns it is invoking an entrypoint rather than building (R20).
+/// learns it is invoking an entrypoint rather than building.
 #[derive(Clone)]
 struct SharedLabel(Arc<std::sync::Mutex<String>>);
 
@@ -779,9 +785,8 @@ struct Caller {
     env: Vec<(OsString, OsString)>,
 }
 
-/// What `--shell` asked for. The flag has three states and no two of them mean
-/// the same thing to the engine, so they get three variants rather than a
-/// `bool` plus an `Option` the reader has to recombine.
+/// What `--shell` asked for. The flag has three states, and each means
+/// something different to the engine.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ShellFlag {
     /// No `--shell`.
@@ -810,12 +815,12 @@ fn resolve_shell_target(
     Ok(ShellFlag::Target(addr))
 }
 
-/// `--shell=ADDRESS` naming the one address the run selects says nothing bare
-/// `--shell` does not, so it takes the bare form's path: the terminal rides on
-/// `ResultOptions` for a build, and an entrypoint is invoked with `run_shell`,
-/// its terminal mode decided at the handover as for `heph run --shell <ep>`.
-/// Only an address that is *not* the selection needs the request-scoped
-/// `ShellTarget`.
+/// `--shell=ADDRESS` that names the one address the run selects means the same
+/// as bare `--shell`, so it takes the bare form's path. For a build,
+/// `ResultOptions` carries the terminal. An entrypoint is invoked with
+/// `run_shell`, and its terminal mode is decided at the handover, as for
+/// `heph run --shell <ep>`. Only an address that is *not* the selection needs
+/// the request-scoped `ShellTarget`.
 fn shell_for_selection(shell: ShellFlag, matcher: &Matcher) -> ShellFlag {
     match shell {
         ShellFlag::Target(addr) if matches!(matcher, Matcher::Addr(m) if *m == addr) => {
@@ -825,13 +830,12 @@ fn shell_for_selection(shell: ShellFlag, matcher: &Matcher) -> ShellFlag {
     }
 }
 
-/// How looking up a `--shell=ADDRESS` target before the run came out.
+/// The result of looking up a `--shell=ADDRESS` target before the run.
 ///
-/// `heph run` owns both `--shell=` warnings because it owns the whole request:
-/// it is the only place that sees the run start and end. Whether the target
-/// was entered is observed on the terminal it hands the engine
-/// ([`record_entry`]); everything said to the user is decided here, from that
-/// and this lookup. The engine keeps no state about it.
+/// `heph run` gives both `--shell=` warnings because only it sees the run start
+/// and end. It learns whether the target was entered from the terminal it hands
+/// the engine ([`record_entry`]). That and this lookup decide what the user is
+/// told. The engine keeps no state about it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ShellLookup {
     /// A target has the address. Whether the run reaches it is known only
@@ -840,8 +844,8 @@ enum ShellLookup {
     /// No target has it: warned about before the run.
     NotFound,
     /// Resolving it failed some other way: warned about before the run. If
-    /// the address is part of the run, the run hits the same error and reports
-    /// it on its own terms.
+    /// the address is part of the run, the run meets the same error and reports
+    /// it itself.
     Failed,
 }
 
@@ -865,10 +869,10 @@ impl ShellLookup {
 /// Warn, before the run, about a `--shell=ADDRESS` the lookup did not find.
 /// Nothing for one it found.
 ///
-/// A typo is decidable in one memoized spec lookup, so the user hears about it
-/// while the build is still running rather than after waiting one out. Neither
-/// case fails the run: `--shell` is an interactive convenience, and a bad value
-/// for it is no reason to throw away a build that is otherwise what was asked.
+/// One memoized spec lookup finds a typo, so the user hears about it while the
+/// build runs, not after it. Neither case fails the run: `--shell` is an
+/// interactive convenience, and the rest of the build is still what the user
+/// asked for.
 fn warn_shell_lookup(addr: &crate::htaddr::Addr, lookup: &anyhow::Result<impl Sized>) {
     let Err(e) = lookup else {
         return;
@@ -892,19 +896,19 @@ fn warn_shell_lookup(addr: &crate::htaddr::Addr, lookup: &anyhow::Result<impl Si
 
 /// Whether to warn, after the run, that `--shell=ADDRESS` was not part of it.
 ///
-/// Only for an address the lookup found: one it did not was warned about
-/// before the run, so each warning fires at most once by construction. Only
-/// after a run that **succeeded**: an unreached shell target on a failed run is
-/// a consequence of that failure, and a "not part of this run" on top of, say,
-/// the refusal of `--shell=<group>` would talk over the message that names the
-/// group's members.
+/// Only for an address the lookup found: the user was already warned about any
+/// other before the run. Only after a run that **succeeded**: on a failed run,
+/// the failure is why the shell target was not reached. For example, the
+/// refusal of `--shell=<group>` names the group's members, and a "not part of
+/// this run" after it would distract from that message.
 fn warn_not_in_run(lookup: ShellLookup, run_succeeded: bool, entered: bool) -> bool {
     lookup == ShellLookup::Found && run_succeeded && !entered
 }
 
-/// The after-run warning. Loud on purpose: the failure mode a warning permits is
-/// a typo quietly costing the user their shell, so it names the address, says
-/// no shell was opened, and gives the command that lists what the run holds.
+/// The after-run warning. The run succeeds, so without a clear message a user
+/// who made a typo would not know why no shell opened. The warning names the
+/// address, says no shell was opened, and gives the command that lists what the
+/// run holds.
 fn warn_shell_not_in_run(addr: &crate::htaddr::Addr, request: &str) {
     tracing::warn!(
         shell = %addr.format(),
@@ -918,8 +922,8 @@ fn warn_shell_not_in_run(addr: &crate::htaddr::Addr, request: &str) {
 /// The `--shell=` terminal, recording into `entered` when the engine calls it.
 ///
 /// The engine calls a [`ShellTarget`]'s terminal only from the one frame that
-/// takes it for the shell, so a call is exactly "the shell was entered" — a
-/// target that did not exist, or that the run never reached, never calls it.
+/// takes it for the shell, so a call means that the shell was entered. A target
+/// that does not exist, or that the run never reaches, never calls it.
 ///
 /// [`ShellTarget`]: crate::engine::ShellTarget
 fn record_entry(terminal: InteractiveWrapper, entered: Arc<AtomicBool>) -> InteractiveWrapper {
@@ -941,10 +945,10 @@ struct ShellCheck {
 impl ShellCheck {
     /// Look the request's `--shell=` target up and warn now if no target has
     /// it. `None` when the request names none, or has no terminal for it: the
-    /// engine refuses that request outright, and the refusal is the message.
+    /// engine refuses that request, and the refusal is the message.
     ///
-    /// The lookup is not wasted work on the happy path: `mem_spec` is keyed by
-    /// addr, so the run reuses this exact cell.
+    /// The lookup costs no extra work when the run reaches the target:
+    /// `mem_spec` is keyed by addr, so the run reuses this result.
     async fn before(
         engine: &Arc<Engine>,
         rs: &Arc<crate::engine::request_state::RequestState>,
@@ -977,7 +981,7 @@ struct RunApp {
     fail_fast: bool,
     auto_approve: bool,
     /// `--no-scratch`: run with every declared scratch cache absent. Implies a
-    /// forced rebuild — see where `force` is set.
+    /// forced rebuild, which the engine applies.
     scratch_off: bool,
     /// Shared approval queue: attached to the TUI view (so prompts render) and to
     /// the TUI approval handler (so keypresses resolve them). Unused in non-TUI
@@ -1064,17 +1068,20 @@ impl RunApp {
     /// turns into 0, 1 or 130), [`InvokeFailed`] for heph's own failure
     /// after resolution, and an ordinary error before it.
     ///
-    /// Signals (R9): until the tool is about to be spawned — deps building,
-    /// the closure materializing — heph is an ordinary run: Ctrl-C cancels,
-    /// TERM and HUP end it, SIGQUIT dumps diagnostics. The handover makes it
-    /// transparent while the tool runs (it cancels nothing, prints nothing,
-    /// its diagnostic handlers stand down) and installs the relay's
-    /// listeners, which forward every signal heph receives into the run; the
-    /// driver delivers each to the tool. Once the tool exits (R27), signals
-    /// are heph's again: Ctrl-C, TERM and HUP cancel what heph is still
-    /// finishing (uploads), silently, and the exit status stays as the tool
-    /// ended. An INT, TERM or HUP heph received while the tool ran is a
-    /// cancel ([`bootstrap::cancel_requested`]).
+    /// Who handles signals depends on the phase:
+    ///
+    /// - Until the tool is about to be spawned (deps build, the closure
+    ///   materializes), this is an ordinary run: Ctrl-C cancels, TERM and HUP
+    ///   end it, SIGQUIT dumps diagnostics.
+    /// - The handover makes heph transparent while the tool runs: it cancels
+    ///   nothing, prints nothing, and its diagnostic handlers are inactive. It
+    ///   also installs the relay's listeners, which forward every signal heph
+    ///   receives into the run. The driver delivers each to the tool. An INT,
+    ///   TERM or HUP that heph receives in this phase counts as a cancel
+    ///   ([`bootstrap::cancel_requested`]).
+    /// - Once the tool exits, heph handles signals again: Ctrl-C, TERM and HUP
+    ///   silently cancel what heph is still finishing (uploads). The exit
+    ///   status still says how the tool ended.
     async fn invoke(
         self,
         ctx: AppContext,
@@ -1086,10 +1093,10 @@ impl RunApp {
         end_invocation(&ctx, &rs, &shown, invoked).await
     }
 
-    /// [`invoke`](Self::invoke) under `--json-out`: the request's `events`
-    /// folded into the document as the run goes (a dependency that fails is
-    /// a culprit record, `selected: false`), then the entrypoint's own
-    /// record, last, read from how the invocation ended while the request's
+    /// [`invoke`](Self::invoke) under `--json-out`. The request's `events` are
+    /// folded into the document as the run goes; a dependency that fails is a
+    /// culprit record, `selected: false`. The entrypoint's own record comes
+    /// last. It is read from how the invocation ended, while the request's
     /// failures are still there. Only then is the end rendered, as
     /// [`invoke`](Self::invoke) does. The program's stdio is untouched.
     async fn invoke_json(
@@ -1165,16 +1172,17 @@ impl RunApp {
                 e.cancel_all_requests();
             }
         });
-        // This invocation's transparency: taken at the handover, handed to
-        // `tool_exited` once the tool is done — by the driver that reaped it
-        // (the exit hook below, which a cdylib's fires through its `exited`
-        // frame), or here once the run returned when nothing fired it (a run
-        // that failed before the tool, or whose wait was cancelled).
+        // The guard that keeps heph transparent for this invocation. It is taken
+        // at the handover and given to `tool_exited` once the tool is done. The
+        // driver that reaped the tool does that through the exit hook below (a
+        // cdylib's driver through its `exited` frame). When nothing fired the
+        // hook, it is done here once the run returns: the run failed before the
+        // tool, or its wait was cancelled.
         let held: Arc<std::sync::Mutex<Option<hcore::shutdown::TransparencyGuard>>> =
             Arc::default();
         // Whether the request was cancelled when the tool was marked exited: a
-        // TERM after that cancels what heph is finishing (R27), never the
-        // run's own outcome.
+        // TERM after that cancels what heph is finishing, never the run's own
+        // outcome.
         let cancelled_at_exit: Arc<std::sync::OnceLock<bool>> = Arc::default();
         let on_exit = crate::engine::driver::ToolExited::new({
             let held = Arc::clone(&held);
@@ -1257,14 +1265,16 @@ impl RunApp {
                 }
             }));
         // Neither the TUI nor the stall notice may draw over the tool, with or
-        // without a TUI: nothing progresses while it runs, which is what the
-        // watchdog reads as wedged. `Output`, not `Input`: this wraps the
-        // whole driver run, materializing included, and until the handover a
-        // Ctrl-C there must still cancel. From the handover the transparency
-        // hold owns Ctrl-C, for a `--shell` session as much as for a tool.
+        // without a TUI. Nothing progresses while the tool runs, and the
+        // watchdog would take that for a stall.
+        //
+        // The pause is `Output`, not `Input`: this wraps the whole driver run,
+        // materializing included, and until the handover a Ctrl-C must still
+        // cancel. From the handover on, the transparency guard decides what
+        // Ctrl-C does, for a `--shell` session as for a tool.
         //
         // A tool has heph's own fds or the PTY the handover picked, so no stream
-        // is handed in, whichever it was.
+        // is passed in either case.
         let pauser = ctx.interactive().then(|| ctx.pauser());
         let pause: InteractiveWrapper = Arc::new(move |inner| {
             let pauser = pauser.clone();
@@ -1280,8 +1290,8 @@ impl RunApp {
                     announce_start(&started);
                 }
                 let _quiet = hengine::engine::diag::global().suppress_stall();
-                // The tool holds the fds itself and is never logged (R22):
-                // there is no tail for a box to leave out.
+                // The tool holds the fds itself and its output is never logged,
+                // so there is no log tail for a failure box to leave out.
                 let result = inner(None, None, None, None)
                     .await
                     .map(|_| crate::engine::TerminalUse::default());
@@ -1317,10 +1327,10 @@ impl RunApp {
     }
 }
 
-/// How an entrypoint's run ended ([`RunApp::invoke_tool`]), rendered, and
-/// handed out of the app: the tool's status (which `main` turns into 0, 1 or
-/// 130), [`InvokeFailed`] for heph's own failure after resolution, and an
-/// ordinary error before it.
+/// Render how an entrypoint's run ended ([`RunApp::invoke_tool`]) and hand it
+/// out of the app: the tool's status (which `main` turns into 0, 1 or 130),
+/// [`InvokeFailed`] for heph's own failure after resolution, and an ordinary
+/// error before it.
 async fn end_invocation(
     ctx: &AppContext,
     rs: &Arc<crate::engine::request_state::RequestState>,
@@ -1330,10 +1340,9 @@ async fn end_invocation(
     let run_json::Invoked { outcome, cancelled } = invoked;
     match outcome {
         Ok(InvokeOutcome::Exited(exit)) => {
-            // heph exits 1 or 130 for any unsuccessful end (U15, U19), so
-            // the tool's own status is said here, on stderr, once. The
-            // line's format is documented (ENTRYPOINTS.md): it is the only
-            // carrier of the tool's status.
+            // Without `--raw`, heph exits 1 or 130 for any unsuccessful end, so
+            // this line on stderr is the only place that gives the tool's own
+            // status. Its format is documented in `docs/ENTRYPOINTS.md`.
             if exit != hcore::process::Exit::Code(0) {
                 tracing::error!("✗ {shown} · {}", exit.tool_end());
             }
@@ -1410,12 +1419,11 @@ impl App for RunApp {
         } else if ctx.interactive() {
             let pauser = ctx.pauser();
             let text = Arc::new(text);
-            // Who owns Ctrl-C while the target holds the terminal. `--shell` puts
-            // the user at a live shell inside the sandbox, and its keystrokes —
-            // Ctrl-C first among them — are for that session, so the trigger stays
-            // suppressed for its duration. A plain run is the opposite: nothing is
-            // reading the keyboard, the terminal is merely on loan for the target's
-            // output, and Ctrl-C must still cancel the run.
+            // Who gets Ctrl-C while the target holds the terminal. With `--shell`
+            // the user types into a shell inside the sandbox. Every keystroke,
+            // Ctrl-C included, is for that shell, so heph does not cancel on it.
+            // In a plain run nothing reads the keyboard. The target has the
+            // terminal only for its output, and Ctrl-C must still cancel the run.
             let pause_for = if display == BuildDisplay::Shell {
                 tui::PauseFor::Input
             } else {
@@ -1426,38 +1434,36 @@ impl App for RunApp {
                 let text = Arc::clone(&text);
                 Box::pin(async move {
                     let _guard = pauser.pause_for(pause_for).await;
-                    // A `--shell` target parks a person at a prompt: nothing
-                    // opens, closes or moves bytes for as long as they think,
-                    // which is exactly what the stall watchdog reads as wedged.
-                    // Without this it prints a stall paragraph over the shell
-                    // they are typing into, and again every threshold after.
+                    // While a person sits at a `--shell` prompt, nothing opens,
+                    // closes or moves bytes, and the stall watchdog would take
+                    // that for a stall. Without this it prints a stall notice
+                    // over the shell, and again after each further threshold.
                     // `PauseFor::Output` is not suppressed: nobody is typing,
-                    // the terminal is only on loan for the target's output, and
-                    // a target that really is stuck there still deserves the
-                    // notice.
+                    // and a target that is stuck there needs the notice.
                     let _quiet = (pause_for == tui::PauseFor::Input)
                         .then(|| hengine::engine::diag::global().suppress_stall());
-                    // Source stdin from the client's /dev/tty via a TtyReader
-                    // rather than tokio::io::stdin(): tokio's stdin spawns a
-                    // global blocking thread parked on read(0, …) that cannot
-                    // be cancelled, keeping the runtime alive past target exit
-                    // until the user produces another keystroke. TtyReader
-                    // also works on macOS PTY-slave fds where mio's AsyncFd
-                    // rejects the registration with EINVAL.
+                    // Read stdin from the client's /dev/tty through a TtyReader,
+                    // not tokio::io::stdin(). Tokio's stdin starts a global
+                    // blocking thread that waits in read(0, …) and cannot be
+                    // cancelled. It would keep the runtime alive after the
+                    // target exits, until the user presses another key.
+                    // TtyReader also works on macOS PTY-slave fds, where mio's
+                    // AsyncFd rejects the registration with EINVAL.
                     //
-                    // Only a `--shell` gets stdin; a plain build's action reads
+                    // Only a `--shell` gets stdin. A plain build's action reads
                     // /dev/null, as it does under `--raw`. Stdin is no input of
-                    // the cache key, so bytes reaching the action — piped, from
-                    // a file, or typed at the terminal — would end up in the
-                    // artifact the next run, with other bytes, gets from the
-                    // cache. An action that prompts during a plain build loses
-                    // its keyboard, and such an action was never hermetic.
+                    // the cache key: bytes that reach the action, from a pipe, a
+                    // file or the keyboard, would end up in the artifact. The
+                    // next run, with other bytes, would get that artifact from
+                    // the cache. So an action cannot prompt during a plain
+                    // build; one that does is not hermetic.
                     let mut stdin = (pause_for == tui::PauseFor::Input)
                         .then(tui::tty::TtyReader::from_stdin)
                         .and_then(Result::ok);
-                    // Tapped: what reaches a terminal is what makes the
-                    // target's output count as streamed (D6.1), and a last
-                    // line left open is ended before the TUI comes back (D6.3).
+                    // The tap sees the bytes that reach a terminal. They make the
+                    // target's output count as streamed, and show whether its
+                    // last line is still open. `finish_run` ends an open line
+                    // before the TUI comes back.
                     let tap = terminal_tap::TerminalTap::new();
                     let mut stdout = terminal_tap::Tapped::new(tokio::io::stdout(), &tap);
                     let mut stderr = terminal_tap::Tapped::new(tokio::io::stderr(), &tap);
@@ -1474,8 +1480,9 @@ impl App for RunApp {
                         winsize.as_ref().map(|w| w.sizes.clone()),
                     )
                     .await;
-                    // The failure's one line, if its process failed, lands
-                    // here, before the TUI comes back over it (D6.1c).
+                    // If the target streamed and its process failed, this prints
+                    // the one line that reports the failure. It must do so
+                    // before the TUI comes back.
                     terminal_tap::finish_run(&tap, &mut stdout, &mut stderr, result, &text).await
                 })
             }))
@@ -1484,26 +1491,24 @@ impl App for RunApp {
         };
 
         // What the selector walk could not resolve. The run builds what it did
-        // resolve, then reports the rest and exits non-zero; `--fail-fast` keeps
-        // today's all-or-nothing walk instead.
+        // resolve, then reports the rest and exits non-zero. With `--fail-fast`
+        // the walk is all or nothing instead.
         let gaps = Gaps::new(crate::htquery::format(&self.matcher));
-        // `--shell=ADDRESS` names its target on the *request* instead of in
-        // `ResultOptions` (see `ShellTarget`), because `ResultOptions` does not
-        // reach a target resolved as a dependency — and because the engine's
-        // bare-`--shell` gates exist precisely to refuse the ambiguity that an
-        // address resolves. So the wrapper moves out of `opts` entirely: with a
-        // shell target named, every frame that is not it resolves with no
-        // terminal, and leaving a wrapper in `opts` would only tell
-        // `classify_failure` those targets had streamed their output — which
-        // suppresses the process-log tail of a failing one, the exact regression
-        // #225 fixed for group members.
+        // `--shell=ADDRESS` names its target on the *request*, not in
+        // `ResultOptions` (see `ShellTarget`). `ResultOptions` does not reach a
+        // target resolved as a dependency. The engine also refuses a bare
+        // `--shell` that could mean several targets, and an address leaves no
+        // such doubt.
+        //
+        // So the wrapper moves out of `opts`. With a shell target named, only
+        // that target gets a terminal, and it comes from the request.
         let shell_target = match &self.shell {
             ShellFlag::Target(addr) => Some(addr.clone()),
             ShellFlag::Absent | ShellFlag::Infer => None,
         };
-        // Whether the `--shell=` target was entered is observed here, on the
-        // terminal this command hands over: the engine calls it exactly when a
-        // frame takes the terminal for the shell, and for nothing else.
+        // Whether the `--shell=` target was entered. The terminal this command
+        // hands over records it: the engine calls that terminal only when a
+        // frame takes it for the shell.
         let shell_entered = Arc::new(AtomicBool::new(false));
         let (shell_terminal, interactive) = match &shell_target {
             Some(_) => (
@@ -1523,10 +1528,11 @@ impl App for RunApp {
             discovery: Discovery::keep_going_unless(self.fail_fast, &gaps),
         };
         // In the interactive TUI the prompt renders on the live view and `y`/`n`
-        // resolve it; otherwise the notice is logged to stderr and the answer is
-        // `--auto-approve`, never a prompt: stdin is an entrypoint's program's.
+        // resolve it. Otherwise the notice is logged to stderr and
+        // `--auto-approve` gives the answer. There is never a prompt then,
+        // because stdin belongs to an entrypoint's program.
         let approval: Arc<dyn crate::engine::approval::ApprovalHandler> = if ctx.interactive() {
-            // Decision lines straight to the TUI's sink, so they keep their
+            // Decision lines go directly to the TUI's sink, so they keep their
             // colour and carry no log level.
             self.approval.set_log_sink(ctx.sink().clone());
             Arc::new(crate::commands::approval::TuiApprovalHandler::new(
@@ -1558,21 +1564,21 @@ impl App for RunApp {
         // This command binds params with `--param`: a family it requested is
         // told so, before anything resolves.
         rs.offer_run_param();
-        // The request's first event, before anything resolves: the clock
-        // counts from it, and the lookups below can take as long as a
-        // provider does to evaluate its source (STAGE-18).
+        // The request's first event, before anything resolves. The clock counts
+        // from it, and the lookups below can take as long as a provider takes
+        // to evaluate its source.
         self.engine.announce_request(&rs, self.scratch_off);
-        // Both `--shell=` warnings are this command's: the one before the run
-        // here, the one after it below, on the entrypoint path and the build
-        // path alike.
+        // This command gives both `--shell=` warnings: the one before the run
+        // here, and the one after it below, on the entrypoint path and on the
+        // build path.
         let shell_check = ShellCheck::before(&self.engine, &rs).await;
         let request = self.selection();
 
         // An entrypoint is invoked, not built: it takes its own path from here.
-        // An unresolvable address falls through, so the build path reports it
-        // the way it reports any other. With args nothing will build, and it
-        // is not known to be anything but unresolved: report that error here,
-        // rather than saying a target nobody could read is not an entrypoint.
+        // An address that does not resolve goes on to the build path, which
+        // reports it like any other. With args nothing will build, so that
+        // error is reported here. "Not an entrypoint" would be a guess about a
+        // target that heph could not read.
         if let Matcher::Addr(addr) = &self.matcher {
             match self.engine.is_entrypoint(&rs, addr).await {
                 // Builds the closure and prints where the run will put
@@ -1663,14 +1669,15 @@ impl App for RunApp {
             );
         }
 
-        // Fold both matcher paths into a single `res: Result<Vec<_>>` so the
-        // `finalize` paved road handles rendering and exit uniformly. The engine
-        // already returns `Err` for cancellation and genuine top-level failures;
-        // per-addr failures (default, fail-fast off) live in the request's failure registry.
+        // Fold both matcher paths into a single `res: Result<Vec<_>>`, so that
+        // `finalize` handles rendering and exit for both. The engine already
+        // returns `Err` for a cancellation and for a top-level failure. Without
+        // `--fail-fast`, the failure of one address is in the request's failure
+        // registry.
         let outputs = self.args.output_matcher();
         // An address a composite `-e` names that does not exist fails the
-        // run before anything builds (D7, GRAPH-12); `--json` prints `[]`,
-        // since nothing matched. A lone address fails on its own path.
+        // run before anything builds. `--json` prints `[]`, since nothing
+        // matched. A lone address fails on its own path.
         if !matches!(self.matcher, crate::htmatcher::Matcher::Addr(_))
             && let Err(missing) =
                 crate::commands::utils::require_named_targets(&self.engine, &rs, &self.matcher)
@@ -1710,9 +1717,9 @@ impl App for RunApp {
                 let mut list = self.args.out.printer().start_list()?;
                 let collected =
                     run_json::collect(run, events, ctx.event_sender(), &src, &mut list).await;
-                // Closed only when whole (D10): fail-fast, a skip, Ctrl-C, a
-                // closed stdout or an entry left unwritten leaves it without
-                // its `]`, and the exit below says why.
+                // The document is closed only when it is whole. Fail-fast, a
+                // skip, Ctrl-C, a closed stdout or an entry left unwritten
+                // leaves it without its `]`, and the exit below says why.
                 let close = collected.may_close(&gaps);
                 let run_json::Collected {
                     res,
@@ -1753,11 +1760,11 @@ impl App for RunApp {
         // On success print `--cat-out` / `--list-out`; failures/cancellation are
         // rendered and turned into the right exit by `finalize`.
         let finalized = crate::commands::errors::finalize(&ctx, &rs, res, Some(&gaps), |result| {
-            // Outputs are handed over only for a complete selection, exactly
-            // as for one where a target failed: `--copy-out` into a directory
-            // holding an earlier complete run would otherwise leave the
-            // skipped targets' old outputs next to the new ones. `finalize`
-            // still turns the skips into the exit.
+            // Outputs are handed over only for a complete selection. A skipped
+            // target has the same effect as a failed one. Otherwise
+            // `--copy-out` into the directory of an earlier complete run would
+            // leave the skipped targets' old outputs next to the new ones.
+            // `finalize` still turns the skips into the exit.
             let result = if gaps.is_empty() { result } else { Vec::new() };
             if self.args.cat_out {
                 for (_, r) in &result {
@@ -1812,7 +1819,8 @@ impl App for RunApp {
 /// Where a request's events go. Under `--json` (`json`), a channel of the
 /// command's own: the entry fold reads it first and forwards each event to
 /// the display. Otherwise the display's own sender (`display`) and no
-/// receiver, so nothing changes: no fold, no per-target state (I4).
+/// receiver, so a run without `--json` pays for no fold and no per-target
+/// state.
 pub fn request_events(
     json: bool,
     display: Option<hcore::events::EventSender>,
@@ -1840,8 +1848,8 @@ pub async fn build(
 ) -> anyhow::Result<Vec<(Addr, Arc<crate::engine::EResult>)>> {
     match matcher {
         Matcher::Addr(addr) => {
-            // A credential named on its own: acquired for its consumers,
-            // never run. A selection of packages still passes over it inertly.
+            // A credential named on its own is refused: it is acquired for its
+            // consumers, never run. A selection of packages skips it silently.
             engine.refuse_credential_run(&rs, &addr).await?;
             engine
                 .result_addr(rs, &addr, outputs, opts)
@@ -1853,12 +1861,14 @@ pub async fn build(
                 .result(Arc::clone(&rs), &m, outputs, opts)
                 .await?;
             let (families, first_family) = (batch.families_skipped, batch.first_family.clone());
-            // NOT `batch.ok`: keep-going failures ride inside the Ok and
-            // must fold into `res`, or an error the registry didn't record
-            // exits 0 in silence. See `fold_batch`.
+            // Do not read `batch.ok` alone: in keep-going mode the failures are
+            // inside the `Ok` and must fold into `res`. Otherwise an error that
+            // the registry did not record exits 0 without a message. See
+            // `fold_batch`.
             let results = crate::commands::errors::fold_batch(batch)?;
-            // A selection that matched only families ran nothing, and says
-            // how to run one (I2), not "check your selector".
+            // A selection that matched only families (targets with a required
+            // param) ran nothing. The error says how to run one, not "check your
+            // selector".
             if results.is_empty()
                 && gaps.is_empty()
                 && let Some(family) = first_family
@@ -1869,10 +1879,10 @@ pub async fn build(
                         .into(),
                 );
             }
-            // A selector that chose nothing is a failed run, not a
-            // successful empty one — see `require_non_empty`. Unless the
-            // walk skipped something: then the skips are the answer, not
-            // "check your selector".
+            // A selector that chose nothing is a failed run, not a successful
+            // empty one (see `require_non_empty`). If the walk skipped
+            // something, the skips are reported instead of "check your
+            // selector".
             crate::commands::errors::require_non_empty_unless_incomplete(results, gaps)
         }
     }
@@ -1904,12 +1914,14 @@ impl RunArgs {
     /// `--json`'s `outputs` field (which reads the same set, through the same
     /// memoized result). Without one, the selected targets are resolved for
     /// their hashouts alone, as dependencies are, so a remote hit transfers no
-    /// blob. Asking for every output instead downloaded each selected
-    /// target's bytes into the local cache for nobody: a fully cached CI run
-    /// over 91 container images, each archive carrying its base's layers, spent
-    /// minutes pulling them. Execution and the codegen write-back do not
-    /// depend on this: a miss still runs and caches the full output set, and
-    /// a codegen target still writes its tree.
+    /// blob. Asking for every output would download each selected target's
+    /// bytes into the local cache for no reader. A fully cached CI run over 91
+    /// container images, each archive with its base's layers, would spend
+    /// minutes on that.
+    ///
+    /// Execution and the codegen write-back do not depend on this: a miss still
+    /// runs and caches the full output set, and a codegen target still writes
+    /// its tree.
     pub fn reads_outputs(&self) -> bool {
         self.cat_out
             || self.list_out
@@ -1931,8 +1943,8 @@ impl RunArgs {
     }
 }
 
-/// The two ways tool args end up where heph cannot use them (R18), refused
-/// with what to type instead:
+/// The two ways tool args end up where heph cannot use them, refused with what
+/// to type instead:
 ///
 /// - `--` with no target before it (`heph run -- a b`): with `last = true`
 ///   everything after `--` is the tool's, so nothing names a target.
@@ -1986,9 +1998,9 @@ async fn execute_async(
     global: GlobalOptions,
 ) -> anyhow::Result<()> {
     refuse_raw_with_shell(args.raw, args.shell.is_some())?;
-    // Raw, before anything else reads either: what an entrypoint runs with.
-    // Not the engine's memoized cwd — the caller's cwd may be outside the
-    // workspace, and an entrypoint runs there.
+    // What an entrypoint runs with, unprocessed and read before anything else
+    // reads either. The engine's memoized cwd is not used: the caller's cwd may
+    // be outside the workspace, and an entrypoint runs there.
     let caller = Caller {
         cwd: std::env::current_dir().context("read the current directory")?,
         env: std::env::vars_os().collect(),
@@ -1997,10 +2009,10 @@ async fn execute_async(
     refuse_misplaced_tool_args(&args, &base_pkg)?;
     let (shell, m) = selection(&args, &base_pkg)?;
     let shell = shell_for_selection(shell, &m);
-    // Opened (created, truncated) before anything builds: a path it cannot
-    // be is a usage error, exit 2. Relative to the process's cwd, as
+    // Opened (created, truncated) before anything builds: a path that cannot
+    // be opened is a usage error, exit 2. Relative to the process's cwd, as
     // `--copy-out` is, not `HEPH_CWD`. On a blocking thread: opening a FIFO
-    // waits for its reader, which must not park a runtime worker.
+    // waits for its reader, which must not block a runtime worker.
     if let Some(path) = args.json_out.clone() {
         let mut out = std::mem::take(&mut args.out);
         args.out = tokio::task::spawn_blocking(move || {
@@ -2013,8 +2025,8 @@ async fn execute_async(
     let (engine, shutdown) = bootstrap::new_engine(&global, session)?;
     bootstrap::cancel_on_term_and_hup(&shutdown);
     let raw = args.raw;
-    // The document on stdout keeps it to itself (I1); one sent to a file
-    // leaves the display as it was.
+    // When the document goes to stdout, nothing else may write there. One sent
+    // to a file does not change the display.
     let json = args.out.on_stdout();
     let dashboard = args.dashboard.dashboard;
     let app = RunApp {
@@ -2029,22 +2041,22 @@ async fn execute_async(
         approval: tui::ApprovalCenter::new(),
         label: SharedLabel::new(String::new()),
     };
-    // Under `--json` stdout is the document's alone (I1): no TUI. Under
-    // `--json-out` the document is in a file, and the TUI stays.
+    // Under `--json` only the document may go to stdout, so there is no TUI.
+    // Under `--json-out` the document is in a file, and the TUI stays.
     let interactive = tui::should_use_tui(global.no_tui || raw) && !json;
 
     // Stall watchdog. Registered before the run so it observes the whole stream.
     //
-    // The paragraph goes to `<home>/diag/stall-<pid>.log` and the terminal gets
-    // one `warn!` naming it. Inline, the table repeated on every escalation
-    // buries the build output it is meant to annotate — and it grows exactly when
-    // the terminal is least readable. The `warn!` goes through `tracing`, hence
-    // the same `LogSink` as every other log, so while the TUI owns the terminal
-    // it lands as a proper line instead of interleaving mid-frame.
+    // The report goes to `<home>/diag/stall-<pid>.log` and the terminal gets one
+    // `warn!` that names it. On the terminal, the table would repeat at every
+    // escalation and hide the build output. The `warn!` goes through `tracing`,
+    // and so through the same `LogSink` as every other log. While the TUI owns
+    // the terminal it is then a line of its own, not text in the middle of a
+    // frame.
     //
-    // It runs in both TUI and `--no-tui` mode: the CI backend creates the same
-    // event channel, so the fold is already paid for, and a hung CI build is
-    // precisely where nobody is watching a progress bar.
+    // The watchdog runs in both TUI and `--no-tui` mode. The CI backend creates
+    // the same event channel, so the fold costs nothing more, and nobody
+    // watches the progress of a CI build that hangs.
     let watchdog = (!global.stall_notice.is_zero()).then(|| {
         let threshold = global.stall_notice;
         let diag_sink = sink.clone();
@@ -2055,10 +2067,10 @@ async fn execute_async(
             threshold,
             tokio::runtime::Handle::current().metrics(),
             move |report, snapshot| {
-                // Best-effort and first: the paragraph points at this file, and
-                // a hang that ends with the process being killed takes every
-                // byte of in-flight state with it unless it was already on disk.
-                // A failure here must not cost us the paragraph itself.
+                // Written first, because the report points at this file, and
+                // because the in-flight state is lost if the hung process is
+                // killed before it is on disk. A failure here must not prevent
+                // the report itself.
                 if let Err(e) =
                     inflight.write(&hengine::engine::diag::InflightLog::render(snapshot))
                 {
@@ -2070,9 +2082,9 @@ async fn execute_async(
                 }
                 let text = hengine::engine::diag::render_stall(report);
                 if let Err(e) = log.append(&text) {
-                    // Read-only fs, full disk, gc'd home. The paragraph is the
-                    // whole point of the watchdog, so print it rather than lose
-                    // it to the failure of its own delivery mechanism.
+                    // The file cannot be written: a read-only filesystem, a full
+                    // disk, a home that was removed. Print the report instead of
+                    // losing it.
                     tracing::warn!(
                         path = %log.path().display(),
                         error = %e,
@@ -2092,13 +2104,13 @@ async fn execute_async(
     });
 
     let result = tui::run_app_with(app, sink, session, interactive, dashboard, shutdown).await;
-    // Stop before teardown so no paragraph races the final summary.
+    // Stop before teardown, so that no report mixes with the final summary.
     if let Some(w) = &watchdog {
         w.stop();
     }
     // Hooks' final writes are awaited by `bootstrap::block_on`, as for every
-    // command. An entrypoint's tool ended: heph exits as it did, now that the
-    // TUI has torn down.
+    // command. The TUI is down here, so heph can exit for a tool that ended
+    // without success ([`ToolExit`] says with which status).
     match result? {
         None | Some(hcore::process::Exit::Code(0)) => Ok(()),
         Some(exit) => Err(ToolExit {
@@ -2127,12 +2139,12 @@ mod tests {
             .run
     }
 
-    /// `--invocation`'s ID is `[a-z0-9_-]{1,64}` (ED13), checked as the flag
-    /// parses: what could leave the parent (`..`, `/`), an empty or 65-char
-    /// ID, upper case (one directory on a case-insensitive volume would be
-    /// two IDs), non-ASCII and NUL are refused, and `-x` as a separate
-    /// argument is a flag, never eaten as the ID. After `--` it is the
-    /// target's argument, not heph's.
+    /// `--invocation`'s ID is `[a-z0-9_-]{1,64}`, checked as the flag parses.
+    /// Refused are what could leave the parent directory (`..`, `/`), an empty
+    /// or 65-char ID, non-ASCII and NUL. Upper case is refused because on a
+    /// case-insensitive volume two IDs would be one directory. `-x` as a
+    /// separate argument is a flag, never the ID. After `--` it is the target's
+    /// argument, not heph's.
     #[test]
     fn invocation_id_charset() {
         let try_parse = |argv: &[&str]| {
@@ -2176,9 +2188,9 @@ mod tests {
         assert_eq!(args.args, ["--invocation", "x"]);
     }
 
-    /// `--endpoint NAME=PORT` parses strictly (EP8): the port is ASCII
-    /// decimal 1..=65535 with no sign, space, separator or leading zero, the
-    /// name an endpoint name, and exactly one `=` between them. A name given
+    /// `--endpoint NAME=PORT` parses strictly. The port is ASCII decimal
+    /// 1..=65535 with no sign, space, separator or leading zero, the name is an
+    /// endpoint name, and there is exactly one `=` between them. A name given
     /// twice, or the flag with a selection, is refused before anything
     /// resolves.
     #[test]
@@ -2395,8 +2407,8 @@ mod tests {
         );
     }
 
-    /// Everything after `--` is the program's, in order and verbatim — heph's
-    /// own flag names included, so `-- --quiet` reaches the tool (D18).
+    /// Everything after `--` is the program's, in order and verbatim. That
+    /// includes heph's own flag names, so `-- --quiet` reaches the tool.
     #[test]
     fn args_after_double_dash_are_the_programs() {
         let args = parse(&["//t:go", "--", "--quiet", "", "-e", "--force", "x y"]);
@@ -2419,9 +2431,9 @@ mod tests {
             .map(|e| format!("{e:#}"))
     }
 
-    /// The selection parser rows (R18): what parses, what is refused with a
-    /// hint before anything resolves, and what reaches the run (where the
-    /// selection decides).
+    /// What the selection parser accepts, what is refused with a hint before
+    /// anything resolves, and what reaches the run (where the selection
+    /// decides).
     #[test]
     fn selection_parser_rows() {
         // `-e` with args: parses; refused at run time unless the expression is
@@ -2658,8 +2670,9 @@ mod tests {
         }
     }
 
-    /// The host's half; the engine's, that `offered` reflects the driver that
-    /// spawns, is the test of this name in `crates/e2e/tests/entrypoint.rs`.
+    /// This tests what the command does with `offered`. The test of the same
+    /// name in `crates/e2e/tests/entrypoint.rs` tests that the engine sets
+    /// `offered` from the driver that spawns.
     #[test]
     fn pty_fallback_warns_when_plugin_offers_none() {
         let on_a_terminal = [true, true, true];
@@ -2700,9 +2713,9 @@ mod tests {
         assert_eq!(args.args, [raw]);
     }
 
-    /// `--shell=ADDRESS` must reach the command as a value. The whole feature
-    /// rests on clap keeping it: strip `num_args`/`require_equals` and this
-    /// invocation stops parsing altogether.
+    /// `--shell=ADDRESS` must reach the command as a value. Without
+    /// `num_args`/`require_equals` on the flag, clap does not parse this command
+    /// line.
     #[test]
     fn shell_captures_its_value() {
         let args = parse(&["--shell=//pkg:a", "//pkg:g"]);
@@ -2753,9 +2766,9 @@ mod tests {
     }
 
     /// The three states are distinct, and only the addressed one names a target
-    /// on the request. Collapsing `Absent` and `Infer` would make a plain
-    /// `heph run` try to open a shell; collapsing `Infer` and `Target` would put
-    /// the run back to discarding the value.
+    /// on the request. If `Absent` and `Infer` were one, a plain `heph run` would
+    /// try to open a shell. If `Infer` and `Target` were one, the run would
+    /// ignore the address.
     #[test]
     fn resolve_shell_target_distinguishes_the_three_forms() -> anyhow::Result<()> {
         let pkg = PkgBuf::from("cmd/server");
@@ -2780,17 +2793,11 @@ mod tests {
         Ok(())
     }
 
-    /// The after-run warning fires only for an address that exists, on a run
-    /// that succeeded, when no frame entered it. Each other row is a case where
-    /// it would be wrong: the address was entered; the run failed (an unreached
-    /// target is then a consequence, and a `--shell=<group>` refusal must not
-    /// be talked over); the address was already warned about before the run.
-    /// The engine calling the handed-over terminal is the only signal that the
-    /// `--shell=` target was entered, so the wrapper must record the call and
-    /// still hand the target the real terminal: a wrapper that records but does
-    /// not pass through would open no shell, and one that passes through
-    /// without recording would warn "not part of this run" over a shell the
-    /// user just used.
+    /// The only signal that the `--shell=` target was entered is the engine's
+    /// call of the terminal it was given. So the wrapper must record the call
+    /// and still hand the target the real terminal. Without the second, no shell
+    /// opens. Without the first, heph warns "not part of this run" about a shell
+    /// the user just used.
     #[tokio::test]
     async fn record_entry_records_the_call_and_passes_it_through() -> anyhow::Result<()> {
         let reached = Arc::new(AtomicBool::new(false));
@@ -2824,6 +2831,10 @@ mod tests {
         Ok(())
     }
 
+    /// Each row that does not warn is a case where the warning would be wrong:
+    /// the address was entered, or the run failed and that is why the target was
+    /// not reached, or the user was already warned about the address before the
+    /// run.
     #[test]
     fn warn_not_in_run_only_for_a_found_target_a_successful_run_never_entered() {
         use ShellLookup::{Failed, Found, NotFound};
@@ -2861,10 +2872,9 @@ mod tests {
         assert_eq!(ShellLookup::of(&broken), ShellLookup::Failed);
     }
 
-    /// The warnings are really emitted, with the address, the consequence and
-    /// the command that finds the right address — and the before/after pair
-    /// says each thing once: a target the lookup did not find is warned about
-    /// before the run, and never again after it.
+    /// Each warning is emitted with the address, the consequence and the command
+    /// that finds the right address. A target the lookup did not find is warned
+    /// about before the run, and not again after it.
     #[test]
     fn shell_warnings_are_emitted_once_each() {
         let typo = crate::htaddr::parse_addr("//pkg:typo").expect("addr");
@@ -2913,8 +2923,8 @@ mod tests {
         );
     }
 
-    /// An unparseable value fails, with the value in the message — never a
-    /// silently ignored flag, which is the defect this feature fixes.
+    /// An unparseable value fails, with the value in the message. heph never
+    /// ignores the flag silently.
     #[test]
     fn unparseable_shell_target_is_rejected() {
         let err = resolve_shell_target(Some("not an address"), &PkgBuf::from(""))
@@ -3031,8 +3041,8 @@ mod tests {
         }
     }
 
-    /// The old spelling is gone, with no alias: clap refuses it as an
-    /// unknown argument before anything resolves.
+    /// `--allow-all` is not an alias of `--dangerously-allow-all`: clap refuses
+    /// it as an unknown argument before anything resolves.
     #[test]
     fn allow_all_is_no_longer_accepted() {
         let err = Cli::try_parse_from(["run", "-e", "//some/...", "--allow-all"])

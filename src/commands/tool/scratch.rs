@@ -1,14 +1,10 @@
-//! `heph tool scratch …` — inspect and reclaim persistent cache directories.
-//!
-//! Sits in `heph tool` alongside `cache`, `gc` and `clean`, which is the group for
-//! commands that inspect or repair heph's own state rather than build anything.
-//! A scratch slot is exactly that kind of state.
+//! `heph tool scratch …`: inspect and reclaim persistent cache directories.
 //!
 //! `ls`, `path`, `rm` and `push` pick their slots from the store and resolve no
-//! BUILD file for it, so they keep working when the targets that produced a slot
-//! have been deleted or renamed — the same property `heph tool clean` has for
-//! addr-only selections. `push`, `pull` and `head` may still build: a remote
-//! cache's credential can have tools of its own.
+//! BUILD file for it. So they keep working when the targets that produced a slot
+//! are deleted or renamed, as `heph tool clean` does for addr-only selections.
+//! `push`, `pull` and `head` may still build: a remote cache's credential can
+//! have tools of its own.
 
 use crate::tui::session::SessionSlot;
 use std::io::Write as _;
@@ -40,7 +36,7 @@ pub enum ScratchCommands {
     ///
     /// One row per declared cache, largest first, with the lineages (branches)
     /// present and the total size on disk. Reads no BUILD files, so a cache whose
-    /// declaring target is gone still shows up — and can still be removed.
+    /// declaring target is gone still shows up, and can still be removed.
     ///
     /// Example: `heph tool scratch ls`
     Ls {
@@ -50,9 +46,9 @@ pub enum ScratchCommands {
     /// Explain which lineage a cache would be restored from
     ///
     /// Prints the resolution walk: every candidate lineage in the order it is
-    /// consulted, what each holds, and which one wins. This is the answer to
-    /// "why did my branch build start cold?" — a question the local directory
-    /// alone cannot answer, because the interesting part is what was *not* found.
+    /// consulted, what each holds, and which one wins. This answers "why did my
+    /// branch build start cold?". The local directory alone cannot answer that,
+    /// because it does not show what was *not* found.
     ///
     /// Example: `heph tool scratch head //build:gocache`
     Head {
@@ -65,7 +61,7 @@ pub enum ScratchCommands {
     },
     /// Print the on-disk path of a scratch cache
     ///
-    /// For pointing another tool at it, or `du`-ing it by hand.
+    /// Use it to point another tool at the cache, or to run `du` on it.
     ///
     /// Example: `heph tool scratch path //build:gocache`
     Path {
@@ -76,15 +72,14 @@ pub enum ScratchCommands {
     },
     /// Publish scratch caches to the remote
     ///
-    /// The command CI runs as its last step. Publishing is **never** a side
-    /// effect of building: it is expensive, it mutates shared state, and whether
-    /// a given job's cache state deserves to become the branch's published head
-    /// is a CI-policy question — one answered far better by an `if:` condition in
-    /// a workflow than by a heuristic inside heph.
+    /// CI runs this command as its last step. Publishing is **never** a side
+    /// effect of building: it is expensive and it changes shared state. Whether
+    /// a job's cache becomes the branch's published head is a decision for the
+    /// CI workflow, for example in an `if:` condition.
     ///
     /// Writes into the current branch's lineage and never into a fallback, even
-    /// the one the cache was seeded from. That isolation is what makes this safe
-    /// to enable on untrusted PR CI at all.
+    /// the one the cache was seeded from. Without that isolation, this would not
+    /// be safe to enable on untrusted PR CI.
     ///
     /// Example: `heph tool scratch push --all --producer "$CI_RUN_ID"`
     Push {
@@ -106,8 +101,8 @@ pub enum ScratchCommands {
     },
     /// Fetch scratch caches from the remote without building
     ///
-    /// Builds do this on their own when a cache is cold, so this is for warming a
-    /// machine ahead of time, or recovering after a local cache went bad.
+    /// Builds do this on their own when a cache is cold. Use this command to warm
+    /// a machine ahead of time, or to recover from a bad local cache.
     ///
     /// Example: `heph tool scratch pull --all`
     Pull {
@@ -123,16 +118,15 @@ pub enum ScratchCommands {
     },
     /// Delete scratch cache directories
     ///
-    /// The remedy when a cache has gone bad: the next build starts cold and
-    /// repopulates it. Deleting a scratch is always safe — a target's outputs are
-    /// identical whether its scratch is warm, cold or absent, so this costs time
-    /// and nothing else.
+    /// Use it when a cache has gone bad: the next build starts cold and fills it
+    /// again. Deleting a scratch is always safe and costs only time. A target's
+    /// outputs are identical whether its scratch is warm, cold or absent.
     ///
     /// Examples:
     ///
-    /// `heph tool scratch rm //build:gocache` — one cache
+    /// `heph tool scratch rm //build:gocache`: one cache
     ///
-    /// `heph tool scratch rm --all` — every cache
+    /// `heph tool scratch rm --all`: every cache
     Rm {
         /// Address of the `scratch` target to delete.
         addr: Option<String>,
@@ -153,11 +147,11 @@ macro_rules! outln {
 }
 
 impl ScratchArgs {
-    /// `head` and `pull` resolve every spec in the workspace to find the
-    /// declarations, and a provider may run a target to answer that; they and
-    /// `push` also fetch the remote caches' credentials, whose tools may need
-    /// building. So the three run under the TUI like `run` does. The rest read
-    /// the store and build nothing.
+    /// `head`, `pull` and `push` can build, so they run under the TUI like `run`
+    /// does. `head` and `pull` resolve every spec in the workspace to find the
+    /// declarations, and a provider may run a target to answer that. All three
+    /// fetch the remote caches' credentials, whose tools may need building. The
+    /// other commands read the store and build nothing.
     pub fn execute(
         &self,
         sink: LogSink,
@@ -225,7 +219,7 @@ impl ScratchArgs {
 }
 
 /// Name a lineage for a human. The default lineage has an empty name, and
-/// printing `` for it reads like something went wrong.
+/// printing `` for it looks like an error.
 fn describe_scope(scope: &str) -> String {
     if scope.is_empty() {
         "the default lineage".to_string()
@@ -237,10 +231,9 @@ fn describe_scope(scope: &str) -> String {
 fn describe(slot: &SlotEntry) -> (String, String) {
     match &slot.meta {
         Some(m) => {
-            // A mountless cache has no path, and `exclusive @ ` with nothing
-            // after it reads like a truncated line rather than a deliberate
-            // absence. The env-var-only form is the common one, so this is not
-            // a rare case worth tolerating.
+            // A cache without a mount has no path, and `exclusive @ ` with
+            // nothing after it looks like a truncated line. Most caches are
+            // announced only through a variable, so this case is common.
             let mut detail = if m.path.is_empty() {
                 format!("{} (env {})", m.access, m.env)
             } else {
@@ -254,9 +247,9 @@ fn describe(slot: &SlotEntry) -> (String, String) {
             }
             (m.addr.clone(), detail)
         }
-        // An orphan: a slot from a format heph no longer reads, or one whose meta
-        // never landed. Say so rather than hiding it — it is occupying disk and
-        // `rm --all` is how it goes.
+        // An orphan: a slot in an older format that heph does not read, or one
+        // whose meta was never written. List it, because it uses disk space and
+        // `rm --all` removes it.
         None => (format!("<unknown> ({})", slot.slot), String::new()),
     }
 }
@@ -363,8 +356,8 @@ async fn ls(
 
 /// The local lineages a build would consult, in order, each with whether it is
 /// warm. Stops at the first warm one, exactly as
-/// `engine::scratch::resolve_scope_dir` does — this walk is an explanation of
-/// that one, so any divergence is a lie rather than a cosmetic difference.
+/// `engine::scratch::resolve_scope_dir` does. This walk explains that one, so
+/// if the two differ, `head` reports something false.
 fn local_trace(
     home: &Path,
     slot: &str,
@@ -383,8 +376,7 @@ fn local_trace(
         return out;
     }
     for fb in fallbacks {
-        // The own scope is already reported; a fallback repeating it is not a
-        // second chance.
+        // The own scope is already reported, and a fallback can repeat it.
         if fb == scope {
             continue;
         }
@@ -398,8 +390,8 @@ fn local_trace(
 }
 
 /// What `head` found: the local walk, then the remote one when it was
-/// consulted. Both renderings — the text and the JSON record — read this, so
-/// they cannot disagree about what was found.
+/// consulted. The text and the JSON record both read this, so they cannot
+/// disagree about what was found.
 struct HeadTrace {
     addr: Addr,
     slot: String,
@@ -457,11 +449,10 @@ impl HeadTrace {
         let scope = &self.scope;
         let mut lines = vec![format!("{}  (slot {})", self.addr, self.slot)];
 
-        // Local first, and with its *own* fallbacks — a build seeds a cold
-        // lineage from a warm sibling before it ever looks at the remote, so a
-        // trace that skipped straight to the network would name the wrong
-        // winner in exactly the case this command exists for: a fresh branch
-        // on a machine that has built its base.
+        // Local first, with its *own* fallbacks: a build seeds a cold lineage
+        // from a warm sibling before it looks at the remote. Without these
+        // lines, the trace would name the wrong winner for a new branch on a
+        // machine that has built its base.
         for c in &self.local {
             if !c.warm {
                 lines.push(format!("    local {}: cold", describe_scope(&c.scope)));
@@ -482,9 +473,9 @@ impl HeadTrace {
         }
         let warm = self.warm_locally();
         if warm {
-            // Resolution stops here; everything below is printed for context,
-            // not as a prediction. Saying so beats letting the remote section
-            // imply a fetch that will not happen.
+            // Resolution stops here, and everything below is only context.
+            // Without this line, the remote section would suggest a fetch that
+            // does not happen.
             lines.push("  (warm locally — a build here does not consult the remote)".to_string());
         }
 
@@ -502,8 +493,8 @@ impl HeadTrace {
             RemoteTrace::Consulted(trace) => trace,
         };
 
-        // Before the walk they are missing from: "nothing published" below
-        // says nothing about a cache that was never asked.
+        // These come before the walk, which leaves them out: "nothing published"
+        // below says nothing about a cache that was never asked.
         for off in &self.caches_off {
             lines.push(format!("  not consulted: {off}"));
         }
@@ -517,13 +508,13 @@ impl HeadTrace {
                 ));
                 continue;
             };
-            // The first scope with anything is the one a build takes; the rest
-            // are printed so the ordering is visible rather than implied.
+            // A build takes the first scope that has a head. The others are
+            // printed to show the order.
             let wins = !winner_shown && !warm;
             winner_shown = true;
-            // `bytes` is the unpacked size; `push` reports what it uploaded.
-            // Saying which this is stops the two commands from looking like
-            // they disagree about one snapshot.
+            // `bytes` is the unpacked size, but `push` reports what it uploaded.
+            // Without the word "unpacked", the two commands would seem to
+            // disagree about one snapshot.
             let mut line = format!(
                 "  {} remote {}: generation {} ({} unpacked, from `{}`",
                 if wins { "*" } else { " " },
@@ -537,15 +528,13 @@ impl HeadTrace {
             }
             line.push(')');
             lines.push(line);
-            // Only for the entry that would actually be restored — the others
-            // are never unpacked, so where they were produced says nothing
-            // about this machine.
-            // Compare against where *its own* lineage lives here: the tail
-            // differs by scope on every cross-branch restore, which is
-            // ordinary, so comparing full paths would warn constantly. A
-            // difference against its own scope's path means a different
-            // workspace or home — the case that actually breaks a cache whose
-            // contents embed absolute paths.
+            // Only for the entry that a build would restore: the others are
+            // never unpacked, so where they were produced does not matter.
+            // Compare with where *its own* lineage lives here, not with the
+            // current one: the end of the path holds the scope, so it differs on
+            // every restore from another branch. A difference from its own
+            // scope's path means another workspace or home, and that breaks a
+            // cache whose contents hold absolute paths.
             let native = head_dir(home, &self.slot, &h.meta.scope);
             if wins && h.meta.produced_at != native.to_string_lossy() {
                 lines.push(format!(
@@ -557,9 +546,8 @@ impl HeadTrace {
             }
         }
         if !winner_shown && !warm {
-            // Only cold if the local head is cold too — resolution consults the
-            // remote *because* local missed, so an empty remote with a warm
-            // local is a perfectly good build.
+            // The build starts cold only if the local head is cold too. With a
+            // warm local head, an empty remote does not matter.
             lines.push(if self.caches_off.is_empty() {
                 "  nothing published in any candidate lineage — a build here starts cold"
                     .to_string()
@@ -807,7 +795,7 @@ async fn head_trace(
         .into_iter()
         .find(|(a, _)| a.format() == addr);
     let Some((found_addr, def)) = found else {
-        // It may be behind what the walk could not resolve.
+        // The target may be in a part of the workspace that did not resolve.
         crate::commands::errors::require_complete_selection(&gaps)?;
         anyhow::bail!(
             "no `scratch` target named {addr}. `heph query -e '//...'` lists what the \
@@ -880,8 +868,8 @@ async fn path(
         .iter()
         .find(|s| s.meta.as_ref().is_some_and(|m| m.addr == addr));
     let Some(slot) = found else {
-        // Not an error to be cold — a cache that has never been built has no
-        // directory yet, and saying "no such thing" would be wrong.
+        // A cache that has never been built has no directory yet, so the message
+        // must not say that the cache does not exist.
         anyhow::bail!(
             "no scratch cache on disk for {addr}. It may simply never have been built; \
              `heph tool scratch ls` shows what is there"
@@ -936,8 +924,8 @@ async fn rm(
 
 /// Pick the slots a `push`/`pull` selection names.
 ///
-/// A slot with no readable meta is never selected: it cannot be named, and it
-/// cannot say whether it is `remote` either, so publishing it would be a guess.
+/// A slot with no readable meta is never selected: neither its address nor
+/// whether it is `remote` is known.
 fn select(slots: Vec<SlotEntry>, addr: Option<&str>, all: bool) -> anyhow::Result<Vec<SlotEntry>> {
     if all == addr.is_some() {
         anyhow::bail!("pass either an address or --all, not both or neither");
@@ -946,8 +934,8 @@ fn select(slots: Vec<SlotEntry>, addr: Option<&str>, all: bool) -> anyhow::Resul
         .into_iter()
         .filter(|s| match (&s.meta, addr) {
             (Some(m), Some(want)) => m.addr == want,
-            // `--all` means every cache that opted into travelling, not every
-            // cache: a local-only one has nowhere to go.
+            // `--all` means every cache declared `remote = True`, not every
+            // cache.
             (Some(m), None) => m.remote,
             (None, _) => false,
         })
@@ -1101,8 +1089,9 @@ async fn push_selected<W: std::io::Write>(
 ) -> anyhow::Result<()> {
     let scope = engine.scratch_scope().to_string();
     let mut failed = 0usize;
-    // The target a cache's credential needs and that failed: the command's
-    // error, so its report has the target's log. A row has only its message.
+    // The error of a failed target that a cache's credential needs. The command
+    // returns it, so that its report has the target's log. A row has only the
+    // message.
     let mut broken = None;
     for slot in selected {
         let name = slot
@@ -1116,9 +1105,9 @@ async fn push_selected<W: std::io::Write>(
             let parent = if force { None } else { parent };
             let push =
                 engine.scratch_push(&rs, &slot.slot, &scope, &dir, parent.as_ref(), producer);
-            // An upload watches no token of its own: Ctrl-C drops it here. What
-            // it leaves has no meta, so no reader ever finds it, and the
-            // caches already done are recorded.
+            // An upload watches no cancellation token, so Ctrl-C drops it here.
+            // What it leaves has no meta, so no reader finds it. The caches
+            // already published stay recorded.
             let res = tokio::select! {
                 biased;
                 () = rs.ctoken().cancelled() => Err(hplugin::error::CancelledError.into()),
@@ -1127,10 +1116,10 @@ async fn push_selected<W: std::io::Write>(
             match res {
                 Ok((generation, 0)) => Pushed::Unchanged(generation),
                 Ok((generation, bytes)) => Pushed::Published { generation, bytes },
-                // The person's stop, not this cache's failure.
+                // The user stopped the command; this cache did not fail.
                 Err(err) if rs.ctoken().is_cancelled() => return Err(err),
-                // Reported per slot and counted, rather than aborting: one
-                // unpublishable cache should not silently drop the rest.
+                // Report and count the failure, and go on: one cache that cannot
+                // be published must not stop the others.
                 Err(err) => {
                     failed += 1;
                     Pushed::Failed(err)
@@ -1141,7 +1130,7 @@ async fn push_selected<W: std::io::Write>(
         };
         match &mut list {
             Some(list) => {
-                // A closed stdout stops the publishing: nobody reads on.
+                // A closed stdout stops the publishing: nobody reads the rest.
                 if list.push(&pushed.row(name))? == output::Flow::Stop
                     || list.flush()? == output::Flow::Stop
                 {
@@ -1157,7 +1146,7 @@ async fn push_selected<W: std::io::Write>(
         }
     }
     if let Some(list) = list {
-        // Whole even when a publish failed: every row is in it.
+        // The list is complete even when a publish failed: every row is in it.
         list.finish(&|| rs.ctoken().is_cancelled())?;
     }
     if let Some(err) = broken {
@@ -1174,28 +1163,25 @@ fn skip_line(addr: &Addr, err: &anyhow::Error) -> String {
     format!("{addr}: skipped — {err:#}")
 }
 
-/// Under the output flags stdout is the document's (I1): a skipped
-/// declaration is a warning on stderr instead.
+/// Under the output flags, stdout holds only the JSON document, so a skipped
+/// declaration is a warning on stderr.
 fn warn_skip(addr: &Addr, err: &anyhow::Error) {
     tracing::warn!(addr = %addr, error = %format!("{err:#}"), "skipped a scratch declaration that does not parse");
 }
 
 /// Every `scratch` declaration in the workspace, resolved from the graph.
 ///
-/// **Not from the local store.** A machine that has never built has no slots, and
-/// warming exactly that machine is what `pull` exists for — reading the store
-/// would make the command useless in its only real use case. Costs a spec
-/// resolution per target, which is why this is a rare explicit command and not
-/// something a build does.
+/// **Not from the local store.** `pull` exists to warm a machine that has never
+/// built, and that machine has no slots. This costs a spec resolution per
+/// target, so only an explicit command does it, never a build.
 ///
-/// Keeps going past what will not resolve, into `gaps`: one broken package must
-/// not make the whole workspace unwarmable, and the caller reports what was
-/// skipped once it has acted on the rest. A declaration that does not parse is
-/// handed to `report_skip`.
+/// When `discovery` keeps going, it records what does not resolve and the walk
+/// continues: one broken package must not stop the rest of the workspace from
+/// being warmed. The caller reports what was skipped after it has acted on the
+/// rest. A declaration that does not parse goes to `report_skip`.
 ///
-/// `rs` decides fail-fast for anything the walk builds, which says nothing
-/// about whether this walk may come up short: `discovery` decides that, from
-/// `--fail-fast`.
+/// `rs` decides fail-fast only for what the walk builds. `discovery` decides,
+/// from `--fail-fast`, whether the walk itself may be incomplete.
 async fn declared_scratches(
     engine: &Arc<Engine>,
     rs: Arc<RequestState>,
@@ -1204,8 +1190,7 @@ async fn declared_scratches(
 ) -> anyhow::Result<Vec<(Addr, hbuiltins::pluginscratch::ScratchDef)>> {
     use futures::TryStreamExt as _;
 
-    // Every package: the workspace-wide selector `clean` and the gitignore walk
-    // already use.
+    // Every package.
     let matcher = crate::htmatcher::Matcher::PackagePrefix(crate::htpkg::PkgBuf::from(""));
     let mut stream = Box::pin(Arc::clone(engine).query_spec(rs, &matcher, discovery));
 
@@ -1380,17 +1365,16 @@ async fn pull_selected<W: std::io::Write>(
     .await?
     .into_iter()
     .filter(|(a, def)| match addr {
-        // Naming one is an explicit instruction; honour it whatever the
-        // declaration says about travelling.
+        // An address is an explicit instruction, so it selects the cache even
+        // when the declaration says `remote = False`.
         Some(want) => a.format() == want,
-        // `--all` means every cache that opted in, not every cache: a
-        // local-only one has nowhere to fetch from.
+        // `--all` means every cache declared `remote = True`, not every cache.
         None => def.remote,
     })
     .collect();
 
     if selected.is_empty() {
-        // Nothing found may only mean it was behind what could not resolve.
+        // The cache may be in a part of the workspace that did not resolve.
         crate::commands::errors::require_complete_selection(&gaps)?;
         if let Some(want) = addr {
             anyhow::bail!(
@@ -1411,9 +1395,10 @@ async fn pull_selected<W: std::io::Write>(
     let scope = engine.scratch_scope().to_string();
     let fallbacks = engine.scratch_restore_scopes().to_vec();
     for (addr, def) in &selected {
-        // Per cache, not once: the material can lapse during a long transfer,
-        // and a cache that went off would read as `nothing_published`. Free
-        // while it is on; a failure is remembered, not fetched again.
+        // For each cache, not once: a credential can expire during a long
+        // transfer, and a cache that went off would be reported as
+        // `nothing_published`. This costs nothing while the credential is
+        // valid, and a failure is remembered, not fetched again.
         let off = engine.fetch_cache_credentials(&rs, CacheNeed::Read).await?;
         let slot = crate::engine::scratch::ResolvedScratch {
             addr: addr.clone(),
@@ -1421,7 +1406,7 @@ async fn pull_selected<W: std::io::Write>(
         }
         .slot();
         let pulled = match engine.scratch_remote_head(&slot, &scope, &fallbacks).await {
-            // A cache that was never asked may hold one.
+            // A cache that was never asked may hold a head.
             None if !off.is_empty() => Pulled::Failed {
                 head: None,
                 err: anyhow::anyhow!("{}", CacheOff::list(&off)),
@@ -1437,12 +1422,10 @@ async fn pull_selected<W: std::io::Write>(
                             &scope,
                             &head.meta,
                         );
-                        // Record what the slot came from, exactly as a build
-                        // would. A machine warmed purely by `pull` would
-                        // otherwise hold a cache that `ls` cannot name and `rm
-                        // <addr>` cannot find — the store stops describing
-                        // itself the moment it is populated any way but by
-                        // building.
+                        // Record what the slot came from, as a build does.
+                        // Without this, a machine warmed only by `pull` holds a
+                        // cache that `ls` cannot name and `rm <addr>` cannot
+                        // find.
                         crate::engine::scratch_store::write_slot_meta(
                             &engine.home,
                             &slot,
@@ -1467,7 +1450,7 @@ async fn pull_selected<W: std::io::Write>(
         };
         match &mut list {
             Some(list) => {
-                // A closed stdout stops the fetching: nobody reads on.
+                // A closed stdout stops the fetching: nobody reads the rest.
                 if list.push(&pulled.row(addr))? == output::Flow::Stop
                     || list.flush()? == output::Flow::Stop
                 {
@@ -1477,7 +1460,8 @@ async fn pull_selected<W: std::io::Write>(
             None => text.println(pulled.line(addr)),
         }
     }
-    // Closed only when the walk is whole (D10).
+    // An incomplete walk leaves the list without its `]`, so that no reader
+    // takes it for the whole answer.
     if let Some(list) = list.filter(|_| gaps.is_empty()) {
         list.finish(&cancelled)?;
     }
@@ -1495,8 +1479,6 @@ mod tests {
     #[test]
     fn a_lineage_is_named_for_a_human() {
         assert_eq!(describe_scope("main"), "`main`");
-        // The default lineage has an empty name; printing `` for it reads like
-        // something went wrong.
         assert_eq!(describe_scope(""), "the default lineage");
     }
 
@@ -1532,10 +1514,9 @@ mod tests {
         assert!(!detail.contains("remote"), "{detail}");
     }
 
-    /// A mountless cache is the common shape, and `exclusive @ ` with nothing
-    /// after it reads like a line that got cut off. It names the variable
-    /// instead — which is how a consumer finds it, and the only locating
-    /// information there is.
+    /// Without this, a cache that has no mount shows `exclusive @ ` with nothing
+    /// after it, which looks like a truncated line. A consumer finds such a
+    /// cache only through its variable, so the line names that.
     #[test]
     fn a_mountless_cache_names_its_variable_instead_of_an_empty_path() {
         let mut m = meta();
@@ -1600,8 +1581,8 @@ mod tests {
         );
     }
 
-    /// Without `seedOnFork` a cold lineage stays cold — the fallbacks are not
-    /// consulted, so reporting them would invent a restore that cannot happen.
+    /// Without `seedOnFork` a build does not consult the fallbacks. Reporting
+    /// them would show a restore that cannot happen.
     #[test]
     fn seeding_off_means_the_walk_never_leaves_its_own_lineage() {
         let home = tempfile::tempdir().expect("tempdir");
@@ -1615,8 +1596,8 @@ mod tests {
         );
     }
 
-    /// A fallback list that names the current scope must not report it twice —
-    /// it would read as a second, separate chance at the same directory.
+    /// A fallback list that names the current scope must not report it twice:
+    /// both entries would be the same directory.
     #[test]
     fn a_fallback_repeating_the_current_scope_is_not_a_second_chance() {
         let home = tempfile::tempdir().expect("tempdir");
@@ -1649,8 +1630,7 @@ mod tests {
         }
     }
 
-    /// `--all` means every cache that opted into travelling, not every cache: a
-    /// local-only one has nowhere to go.
+    /// `--all` means every cache declared `remote = True`, not every cache.
     #[test]
     fn select_all_takes_only_remote_slots() {
         let slots = vec![slot("//a:remote", true), slot("//a:local", false)];
@@ -1659,8 +1639,8 @@ mod tests {
         assert_eq!(got[0].meta.as_ref().expect("meta").addr, "//a:remote");
     }
 
-    /// Naming a cache is an explicit instruction, so it is honoured even for one
-    /// that has not opted into `--all`.
+    /// An address is an explicit instruction, so it selects a cache that `--all`
+    /// leaves out.
     #[test]
     fn select_by_addr_finds_it_regardless_of_the_remote_flag() {
         let slots = vec![slot("//a:local", false)];
@@ -1672,8 +1652,7 @@ mod tests {
         );
     }
 
-    /// An unnameable slot cannot say whether it is `remote` either, so publishing
-    /// it would be a guess.
+    /// Without its meta, nothing says whether a slot is `remote`.
     #[test]
     fn select_never_picks_a_slot_with_no_meta() {
         let slots = vec![entry(None)];
@@ -1691,8 +1670,8 @@ mod tests {
         assert!(select(vec![], Some("//a:b"), true).is_err(), "both");
     }
 
-    /// An orphan is occupying disk. Hiding it would make `ls` disagree with `du`
-    /// and leave no way to find what to remove.
+    /// An orphan uses disk space. Without its line, `ls` would disagree with `du`
+    /// and nothing would show what to remove.
     #[test]
     fn an_unreadable_slot_is_still_named_by_its_id() {
         let (name, _) = describe(&entry(None));
@@ -1737,8 +1716,7 @@ mod tests {
         }
     }
 
-    /// The text `head` printed before it computed a [`HeadTrace`] first, line
-    /// for line, in every branch of the walk.
+    /// The exact text of `head`, line for line, in every branch of the walk.
     #[test]
     fn head_text_is_unchanged() {
         let home = Path::new("/h");
@@ -1859,8 +1837,8 @@ mod tests {
         serde_json::to_value(value).expect("serialize")
     }
 
-    /// A cache that is off is named, in the text and the record: "nothing
-    /// published" alone would blame an empty cache nobody asked.
+    /// The text and the record name a cache that is off. "Nothing published"
+    /// alone would say that the cache is empty, although nobody asked it.
     #[test]
     fn head_names_the_caches_it_could_not_consult() {
         let mut t = trace(
@@ -2037,8 +2015,8 @@ mod tests {
         Ok(Arc::new(engine))
     }
 
-    /// `head` and `pull` under the line backend an agent gets: the exit is the
-    /// one they had before they moved behind the progress app.
+    /// `head` and `pull` run in the progress app, here with the line backend that
+    /// an agent gets. The app must pass on their success or their error.
     #[tokio::test]
     async fn head_and_pull_keep_their_exits_under_the_progress_app() -> anyhow::Result<()> {
         let root = tempfile::tempdir()?;
@@ -2249,8 +2227,8 @@ mod tests {
         std::fs::read_to_string(ran).map_or(0, |s| s.lines().count())
     }
 
-    /// Run `body` under the line backend an agent gets, bounded: a fetch that
-    /// waits on itself hangs.
+    /// Run `body` under the line backend an agent gets, with a time limit: a
+    /// fetch that waits on itself hangs.
     async fn bounded<F, Fut>(body: F) -> anyhow::Result<()>
     where
         F: FnOnce(AppContext) -> Fut + Send + 'static,
@@ -2387,8 +2365,8 @@ mod tests {
         Ok(())
     }
 
-    /// Ctrl-C while the credential's source hangs is the person's stop: no
-    /// row blames the cache, and nothing is recorded as published.
+    /// Ctrl-C while the credential's source hangs is not a failure of the cache:
+    /// no row reports one, and nothing is recorded as published.
     #[tokio::test]
     async fn push_cancelled_during_the_fetch_is_not_a_failed_cache() -> anyhow::Result<()> {
         let root = tempfile::tempdir()?;
@@ -2478,10 +2456,9 @@ mod tests {
         Ok(())
     }
 
-    /// `declared_scratches` walks on `Engine::new_state()`, whose request is
-    /// fail-fast. Keep-going is decided at the call site, not read from that
-    /// flag, so one broken package still leaves the rest of the workspace
-    /// warmable — and is reported rather than silently dropped.
+    /// The request of `Engine::new_state()` is fail-fast, but `discovery` decides
+    /// whether `declared_scratches` keeps going. So one broken package is
+    /// reported, and the rest of the workspace can still be warmed.
     #[tokio::test]
     async fn scratch_keeps_going_under_the_default_request_state() -> anyhow::Result<()> {
         let root = tempfile::tempdir()?;

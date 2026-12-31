@@ -1,25 +1,25 @@
-//! `heph auth` — the preflight, and the one place a human signs in.
+//! `heph auth`: checks credentials before a build, and is the one place a human
+//! signs in.
 //!
 //! # Why this is top-level and not `heph tool auth`
 //!
-//! It is a command a developer runs directly and often, which is the line the
-//! `tool` group is on the other side of, and it matches the shape of every vendor
-//! CLI a user already has muscle memory for. That also makes it frozen once
-//! shipped: moving it later would need a permanent alias.
+//! A developer runs this command directly and often, and the `tool` group holds
+//! the commands that are not used that way. The vendor CLIs that users know have
+//! the same shape. The name is frozen: moving the command would need a permanent
+//! alias.
 //!
 //! # A build never signs anyone in
 //!
-//! It fails with the exact command to run, and a human runs it here, in the
-//! foreground, where heph owns the terminal because it is the only thing using
-//! it. That removes a whole seam — nothing has to hand a child process the
-//! terminal mid-build — and it removes an event: with no prompt during a build,
-//! no login URL can reach the hook stream and end up in a pull-request comment.
+//! A build fails with the exact command to run, and a human runs it here, in the
+//! foreground, where nothing else uses the terminal. So no build has to hand its
+//! terminal to a child process. A build also has no login URL that could reach
+//! the hook stream and end up in a pull-request comment.
 //!
-//! # And even `login` does not require a tty
+//! # `login` does not require a terminal
 //!
-//! An agent's stderr is not a terminal. It runs the command, relays the URL and
-//! code a human needs, and the human finishes elsewhere. Demanding a terminal
-//! would strand the agent with no path forward.
+//! An agent's stderr is not a terminal. The agent runs the command and relays the
+//! URL and the code, and a human finishes elsewhere. If `login` demanded a
+//! terminal, an agent could not sign in at all.
 
 use crate::commands::GlobalOptions;
 use crate::commands::bootstrap;
@@ -57,17 +57,18 @@ pub enum AuthCommands {
     /// One row per root credential: is it available here, from where, and
     /// until when
     ///
-    /// The preflight. Exits non-zero unless every credential is `ok`, so a
-    /// caller can branch without parsing and then parse to learn what to run.
+    /// Run it before a build. It exits non-zero unless every credential is
+    /// `ok`, so a caller can branch without parsing and then parse to learn
+    /// what to run.
     ///
     /// A derived credential (a source of it names another credential) is
-    /// listed only under `--all` or when named by its address; a line under
-    /// the table counts those left out, and its exit still counts them.
+    /// listed only under `--all` or when named by its address. A line under
+    /// the table counts those left out, and the exit code still counts them.
     ///
-    /// Probes each chain; it does not acquire anything, so it runs no vendor CLI
-    /// and signs nobody in. An `ok` row says `held` with its expiry when heph
-    /// holds material from the source, or `not checked` when it does not: a
-    /// session behind the source that has ended then still reads `ok`.
+    /// It probes each chain and acquires nothing, so it runs no vendor CLI and
+    /// signs nobody in. An `ok` row says `held` with its expiry when heph
+    /// holds material from the source, or `not checked` when it does not. A
+    /// `not checked` source still reads `ok` when its session has ended.
     ///
     /// Examples:
     ///
@@ -79,30 +80,31 @@ pub enum AuthCommands {
     Status(StatusArgs),
     /// The whole chain walk: every source, why each was skipped, which won
     ///
-    /// What to run when `status` says something is unavailable and the reason is
-    /// not obvious. Prints the same structure the "no source applies" build
-    /// failure does, so the diagnostic and the failure can never drift apart.
+    /// Run it when `status` says something is unavailable and the reason is
+    /// not obvious. It prints the same structure as the "no source applies"
+    /// build failure.
     ///
     /// Example: `heph auth explain //auth:cloud`
     Explain(ExplainArgs),
     /// Run the sign-in commands of every source that is stale
     ///
-    /// Stale is a source the probe skipped, or the chosen source when
-    /// acquiring from it fails — the probe only checks that its tool is there,
-    /// so an expired session behind an installed tool shows up here. `--force`
-    /// signs in to the chosen source regardless.
+    /// A source is stale when the probe skipped it, or when it is the chosen
+    /// source and acquiring from it fails. The probe only checks that the
+    /// source's tool is there, so only the acquire finds an expired session
+    /// behind an installed tool. `--force` signs in to the chosen source
+    /// regardless.
     ///
     /// With no address, only root credentials are checked, as `heph auth
     /// status` lists them; `--all` checks derived ones too, after the roots.
     ///
-    /// Never requires a terminal: it runs the vendor's own command with this
+    /// Never requires a terminal. It runs the vendor's own command with this
     /// process's stdio attached, so a browser flow works interactively and an
     /// agent sees the URL and code on its own output.
     ///
     /// A source that signs in itself (a plugin's, such as a cloud account)
     /// prints what it signed in to, each choice it made and where the choice
-    /// came from, and where its state is. A choice it cannot ask without a
-    /// terminal fails with the variable that answers it.
+    /// came from, and where its state is. Without a terminal, a choice it
+    /// would have to ask fails with the variable that answers it.
     ///
     /// Examples:
     ///
@@ -122,17 +124,16 @@ pub enum AuthCommands {
     /// With credentials named: drops what heph holds for each, in this process
     /// and in `<home>/auth`, then removes the sign-in state of each of its
     /// sources that signs in itself. Every other credential is left alone,
-    /// except one that signs in through the same state: a state is a session
-    /// (one sign-in session behind several accounts), not a credential, so signing
-    /// out of it signs out every credential using it.
+    /// except one that signs in through the same state. A state is a session,
+    /// and several credentials can share one (several accounts behind one
+    /// sign-in, say). Signing out of it signs out every credential using it.
     ///
     /// With `--all`: clears `<home>/auth`, then removes every sign-in state
     /// under `~/.heph/auth-state`.
     ///
     /// Sign-in states are per user, so either form signs you out in every
-    /// checkout. The vendor CLIs' own sessions are untouched — heph does not own
-    /// those, and signing you out of a cloud CLI because you asked heph to forget a
-    /// cache entry would be a surprise.
+    /// checkout. The vendor CLIs' own sessions are untouched, because they do
+    /// not belong to heph.
     ///
     /// Naming nothing is a usage error (exit 2): forgetting everything takes
     /// `--all`.
@@ -228,11 +229,11 @@ pub struct LogoutArgs {
 }
 
 impl AuthArgs {
-    /// `status`, `explain` and `login` can build targets — a source's `runner`
-    /// is one, and probing under it builds it — so they run under the TUI like
-    /// `run` does, rather than sitting silent for as long as a devenv shell
-    /// takes to build. `logout` touches only the credential store and the
-    /// sign-in states, and resolves only the credentials it names.
+    /// `status`, `explain` and `login` run under the TUI like `run` does,
+    /// because they can build targets: probing a source builds its `runner`.
+    /// Without the TUI they would print nothing while a devenv shell builds.
+    /// `logout` touches only the credential store and the sign-in states, and
+    /// resolves only the credentials it names.
     pub fn execute(
         &self,
         sink: LogSink,
@@ -256,9 +257,8 @@ impl AuthArgs {
 
 /// What `status` says about one credential.
 ///
-/// Three states, and the distinction between the last two is the whole value of
-/// the command: "you need to run something" is actionable, "nothing here can
-/// work" is a configuration bug.
+/// The last two states are separate because their fixes differ: the user can
+/// sign in to repair `NeedsSignIn`, and `Unavailable` is a configuration bug.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, output::Shape)]
 #[serde(rename_all = "snake_case")]
 pub enum State {
@@ -292,9 +292,9 @@ pub enum Checked {
     NotChecked,
     /// The credential store holds material for the credential, but not
     /// under the key `status` computes for the chosen source, or that key
-    /// cannot be computed: it depends on [`Row::parents`], which `status`
-    /// does not acquire, so whether a run would be handed that material is
-    /// known only by acquiring them ([`StoreLookup::DependsOn`]).
+    /// cannot be computed. The key depends on [`Row::parents`], which `status`
+    /// does not acquire. Only acquiring them tells whether a run would be
+    /// handed that material ([`StoreLookup::DependsOn`]).
     DependsOnParent,
 }
 
@@ -313,26 +313,25 @@ pub struct Row {
     /// by their address.
     derived: bool,
     /// When the cached material expires, RFC 3339; absent when unknown.
-    // Absolute, never a relative `expires_in` — which is only true at the
-    // moment it was emitted, and a caller that stores the answer would be
-    // wrong by however long it took to get there.
+    // Absolute, because a relative `expires_in` is true only at the moment
+    // it is printed, and a caller may store the answer.
     #[serde(skip_serializing_if = "Option::is_none")]
     expires_at: Option<String>,
-    /// On `ok`, what the state rests on: `held` when the credential store
-    /// holds material from `source` that a run would still be handed
-    /// (`expires_at` says until when), `not_checked` when it holds none and
-    /// only the source's probe ran, `depends_on_parent` when it holds some
-    /// but whether a run would be handed it depends on the credentials in
-    /// `parents`, which `status` does not acquire. Absent otherwise.
-    // `status` runs no source, so an `ok` that is `not_checked` says the
+    /// On `ok`, what the state rests on. `held`: the credential store holds
+    /// material from `source` that a run would still be handed (`expires_at`
+    /// says until when). `not_checked`: it holds none, and only the source's
+    /// probe ran. `depends_on_parent`: it holds some, but whether a run would
+    /// be handed it depends on the credentials in `parents`, which `status`
+    /// does not acquire. Absent otherwise.
+    // `status` runs no source. An `ok` that is `not_checked` says that the
     // source applies here (its tool is installed), not that the session
     // behind it still works: a CLI whose login has ended reads `ok`.
     #[serde(skip_serializing_if = "Option::is_none")]
     material: Option<Checked>,
-    /// On `material: depends_on_parent`, what the key depends on: the
-    /// credentials the source names whose keys `status` cannot compute, or
-    /// that it computed and found nothing under, or the target the source
-    /// names, in declaration order; absent otherwise.
+    /// On `material: depends_on_parent`, what the key depends on, in
+    /// declaration order; absent otherwise. It is the target the source names,
+    /// or the credentials it names whose keys `status` cannot compute, or
+    /// computed and found nothing under.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     parents: Vec<String>,
     /// The sign-in commands to run, each an argv; absent when there is none.
@@ -341,8 +340,8 @@ pub struct Row {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     login: Vec<Vec<String>>,
     /// The plugin a presentation of this credential needs and the workspace
-    /// does not configure (D7), so the state is `unavailable`; absent
-    /// otherwise. The fix is its entry in `.hephconfig`'s `plugins:`.
+    /// does not configure, so the state is `unavailable`; absent otherwise.
+    /// The fix is its entry in `.hephconfig`'s `plugins:`.
     #[serde(skip_serializing_if = "Option::is_none")]
     needs_plugin: Option<String>,
     /// On `needs_sign_in`, why the source in `source` does not apply, as its
@@ -415,9 +414,9 @@ pub struct StatusSignInView {
     #[serde(skip_serializing_if = "Option::is_none")]
     token_expires: Option<String>,
     /// The other credentials in this listing that share the state, sorted;
-    /// absent when none. Listing-scoped: a credential outside the selection,
-    /// or in another checkout, may share the state too, and logging out any
-    /// of them signs out all. Group rows by `state`, not by this.
+    /// absent when none. A credential outside the selection, or in another
+    /// checkout, may share the state too, and logging out any of them signs
+    /// out all. Group rows by `state`, not by this.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     shared_with: Vec<String>,
 }
@@ -447,7 +446,7 @@ pub enum ChoiceFromView {
     Only,
     /// Asked at the terminal.
     Prompt,
-    /// The plugin named an origin this heph has no word for.
+    /// The plugin named an origin that this heph does not know.
     Other,
 }
 
@@ -618,10 +617,10 @@ impl StatusSignInView {
 /// A row's `sign_in` and `sign_in_error`.
 type SignInRead = (Option<StatusSignInView>, Option<String>);
 
-/// This credential's sign-in, as its state says now; no view for a source
-/// that does not sign in itself, or is signed out. A state that cannot be
-/// read is the row's `sign_in_error`: `status` reports, it does not fail on
-/// one state, and does not read it as signed out either.
+/// This credential's sign-in, as its state says now. There is no view for a
+/// source that does not sign in itself, or is signed out. A state that cannot
+/// be read becomes the row's `sign_in_error`: it does not fail `status`, and it
+/// does not count as signed out.
 async fn sign_in_view(
     engine: &Arc<Engine>,
     rs: &Arc<crate::engine::request_state::RequestState>,
@@ -697,8 +696,8 @@ async fn status_body(
     let listing = status_rows(&engine, &rs, &creds, &m, args.all).await;
 
     if args.out.enabled() {
-        // The TUI is off: the document goes straight to stdout, and the line
-        // counting what it leaves out to stderr.
+        // The TUI is off. The document goes straight to stdout, and the line
+        // that counts what it leaves out goes to stderr.
         let cancelled = || rs.ctoken().is_cancelled();
         status_json(
             args.out.printer(),
@@ -710,8 +709,8 @@ async fn status_body(
             ctx.sink().write_diagnostic(&note);
         }
     } else {
-        // Rendered whole, then printed with the TUI paused: the table must not
-        // land inside a live frame.
+        // Printed whole with the TUI paused, so that the table does not land
+        // inside a live frame.
         let out = render_listing(&listing, gaps.is_empty())?;
         if !out.is_empty() {
             tui::paused!(ctx, { std::io::stdout().write_all(out.as_bytes()) })
@@ -744,7 +743,7 @@ impl Listing {
     }
 }
 
-/// The rows of `creds` (sorted by address), split as [`Listing`] says: a
+/// The rows of `creds` (sorted by address), split as [`Listing`] says. A
 /// derived credential is listed under `all`, or when `m` names its address.
 async fn status_rows(
     engine: &Arc<Engine>,
@@ -773,8 +772,8 @@ async fn status_rows(
     listing
 }
 
-/// Whether `m` names `addr` by its address, alone or among others: `heph
-/// auth status //auth:child` lists `//auth:child` derived or not, where a
+/// Whether `m` names `addr` by its address, alone or among others. `heph
+/// auth status //auth:child` lists `//auth:child` even when it is derived. A
 /// package matcher lists only the roots under it.
 fn names_address(m: &Matcher, addr: &Addr) -> bool {
     match m {
@@ -843,7 +842,7 @@ fn render_listing(listing: &Listing, complete: bool) -> anyhow::Result<String> {
 }
 
 /// `status --json`: the rows, closed only when the walk reached the whole
-/// selection (D10).
+/// selection. An unclosed document tells the reader that rows are missing.
 fn status_json<W: std::io::Write>(
     printer: output::Printer<'_, Row, W>,
     rows: &[Row],
@@ -863,8 +862,8 @@ fn render_status(rows: &[Row], complete: bool) -> anyhow::Result<String> {
     use std::fmt::Write as _;
 
     if rows.is_empty() {
-        // "None here" would be a claim the walk cannot make if it skipped
-        // part of the workspace; the incomplete block says that instead.
+        // A walk that skipped part of the workspace cannot say that there
+        // are none. The incomplete-selection error says so instead.
         return Ok(if complete {
             "no `credential` targets in this workspace\n".to_string()
         } else {
@@ -885,7 +884,7 @@ fn render_status(rows: &[Row], complete: bool) -> anyhow::Result<String> {
             }
             (None, State::Ok, _) => match (r.material, &r.expires_at) {
                 (Some(Checked::Held), Some(at)) => format!("held, expires {at}"),
-                // The store refuses material with no expiry; said anyway.
+                // Not expected: the store refuses material with no expiry.
                 (Some(Checked::Held), None) => "held".to_owned(),
                 (Some(Checked::NotChecked) | None, _) => "not checked".to_owned(),
                 (Some(Checked::DependsOnParent), _) => format!(
@@ -938,10 +937,10 @@ fn render_status(rows: &[Row], complete: bool) -> anyhow::Result<String> {
     }
     if !sessions.is_empty() {
         out.push_str("\nsign-in sessions:\n");
-        // "in this listing", always: a state is per user, so credentials
-        // outside the selection, or in another checkout, may share it, and
-        // logging any of them out signs out every one. No listing can say
-        // it is all of them, the unnarrowed one included.
+        // The text always says "in this listing". A state is per user, so
+        // credentials outside the selection, or in another checkout, may
+        // share it, and logging any of them out signs out every one. Even a
+        // listing of the whole workspace cannot say that it has them all.
         for (i, (session, users)) in sessions.iter().enumerate() {
             writeln!(
                 out,
@@ -967,8 +966,8 @@ fn render_status(rows: &[Row], complete: bool) -> anyhow::Result<String> {
 }
 
 /// The exit of `status`: non-zero unless every row is ok, so a caller can
-/// branch on the exit status and only then parse to learn what to run. Every
-/// row counts, the ones `--all` would add included.
+/// branch on the exit code and only then parse to learn what to run. Every
+/// row counts, including the ones that `--all` would add.
 fn status_verdict(listing: &Listing) -> anyhow::Result<()> {
     let not_ok = listing.all().filter(|r| r.state != State::Ok).count();
     if not_ok > 0 {
@@ -994,18 +993,21 @@ async fn row_for(
 }
 
 /// Whether the credential at `addr` is **derived**: some source of it names
-/// another credential — its own `credentials = [...]`, or a target source
-/// naming a credential (delegation) or a producer target whose dependency
-/// closure uses credentials (the ones its key folds in). A credential that
-/// is not derived is a **root**: `heph auth status` and `heph auth login`
-/// without `--all` handle only roots.
+/// another credential. A source does so in one of three ways:
 ///
-/// *Any* source, not the one the chain would choose: which source applies is
-/// decided per host when a run walks the chain, and what is listed must not
-/// depend on it. Judged from the declarations, never from the credential
-/// store, and nothing is acquired. A producer whose closure cannot be
-/// resolved counts as not derived: a credential is never hidden because it
-/// could not be judged.
+/// - its own `credentials = [...]`;
+/// - a target source that names a credential (delegation);
+/// - a target source that names a producer whose dependency closure uses
+///   credentials (the ones its key folds in).
+///
+/// A credential that is not derived is a **root**: `heph auth status` and
+/// `heph auth login` without `--all` handle only roots.
+///
+/// *Any* source counts, not only the one the chain would choose. Which source
+/// applies depends on the host, and what is listed must not. The answer comes
+/// from the declarations, never from the credential store, and nothing is
+/// acquired. A producer whose closure cannot be resolved counts as not
+/// derived, so that no credential is hidden because it could not be judged.
 async fn credential_is_derived(
     engine: &Arc<Engine>,
     rs: &Arc<crate::engine::request_state::RequestState>,
@@ -1046,9 +1048,9 @@ async fn row_state(
     addr: &Addr,
     def: &CredentialDef,
 ) -> Row {
-    // D7 before any source is probed, as `run`, `explain` and `login` check
-    // it: a presenter of an unconfigured plugin makes the credential
-    // unusable here whichever source would win, and no sign-in repairs that.
+    // Checked before any source is probed, as in `run`, `explain` and
+    // `login`. A presenter of an unconfigured plugin makes the credential
+    // unusable whichever source would win, and no sign-in repairs that.
     if let Err(err) = engine.check_presenter_plugins(addr, def) {
         return Row {
             addr: addr.format(),
@@ -1072,8 +1074,8 @@ async fn row_state(
     }
     let walk = match engine.walk_chain(rs, addr, def).await {
         Ok(walk) => walk,
-        // A probe that did not answer: no source is chosen past it, and no
-        // sign-in is offered for a tool that is slow rather than signed out.
+        // A probe did not answer. No source is chosen past it, and no sign-in
+        // is offered, because the tool is slow, not signed out.
         Err(err) => {
             return Row {
                 addr: addr.format(),
@@ -1097,12 +1099,12 @@ async fn row_state(
     match chosen {
         Some(step) => {
             let src = def.sources.get(step.index);
-            // Keyed as a run keys it, a parent's key computed from its
-            // declaration. Status deliberately acquires nothing, so material
-            // the store holds under another key, or under one known only by
-            // acquiring (a target source, a parent keyed on what acquiring
-            // it yields), reads as depending on those parents rather than as
-            // a guessed hit.
+            // Keyed as a run keys it, with a parent's key computed from its
+            // declaration. `status` acquires nothing, and some keys are known
+            // only by acquiring: a target source's, or that of a parent keyed
+            // on what acquiring it yields. Material under such a key, or under
+            // any other key, reads as depending on those parents. `status`
+            // does not guess a hit.
             let found = match src {
                 Some(s) => cached_hit(engine, rs, addr, def, s).await,
                 None => StoreLookup::Nothing,
@@ -1144,13 +1146,14 @@ async fn row_state(
                 .iter()
                 .filter_map(|s| def.sources.get(s.index).map(|src| (s, src)))
                 .find(|(s, src)| {
-                    // Known: the walk asked before it said so.
+                    // `known_sign_in` has the answer: the walk asked before it
+                    // set `sign_in_repairs`.
                     s.sign_in_repairs && engine.known_sign_in(src) || !source_login(src).is_empty()
                 });
             match repairable {
                 Some((step, src)) => {
-                    // Signed in and still not applying (a session that
-                    // ended): what it last signed in to says which.
+                    // A source can be signed in and still not apply, when its
+                    // session ended. The view says which session that was.
                     let (sign_in, sign_in_error) = sign_in_view(engine, rs, addr, src).await;
                     Row {
                         addr: addr.format(),
@@ -1191,12 +1194,11 @@ async fn row_state(
 }
 
 /// The store entry a run acquiring `addr` through `source` would be handed,
-/// or why status and explain cannot tell ([`Engine::stored_hit`]): the key
-/// of a source naming other credentials folds in theirs, computed from
-/// their declarations without acquiring them. Best-effort: a key that
-/// cannot be computed (signed out) holds nothing as far as status and
-/// explain can tell. A `persist = False` credential holds nothing there: a
-/// run neither writes nor reads its entry.
+/// or why `status` and `explain` cannot tell ([`Engine::stored_hit`]). The key
+/// of a source that names other credentials folds in their keys, computed from
+/// their declarations without acquiring them. A key that cannot be computed
+/// (signed out) counts as holding nothing. A `persist = False` credential
+/// holds nothing there: a run neither writes nor reads its entry.
 async fn cached_hit(
     engine: &Arc<Engine>,
     rs: &Arc<crate::engine::request_state::RequestState>,
@@ -1231,20 +1233,19 @@ pub struct ExplainView {
     /// not.
     sources: Vec<ExplainStep>,
     /// Every remote cache that names it (`caches.<name>.credential`), in
-    /// config order, and where it stands in this process: a cache
-    /// credential is acquired lazily, at the cache's first remote lookup, so
-    /// a fresh `explain` reports `not_bootstrapped` (D28).
+    /// config order, and where it stands in this process. A cache credential
+    /// is acquired only at the cache's first remote lookup, so a fresh
+    /// `explain` reports `not_bootstrapped`.
     caches: Vec<ExplainCache>,
     /// What refresh ahead would do with the material held now, in this
     /// process or the credential store, through the presentation of the
-    /// source that acquired it (R-D13). A prediction from the function a
-    /// run's timer uses, not a guarantee. Always present since `explain`
-    /// reports why there is no prediction: mode `not_predicted`, reason
-    /// `nothing_held` (`explain` acquires nothing), `depends_on_parent` (the
-    /// store holds material for it, but whether a run would use it depends
-    /// on what acquiring `parents` yields) or `render_failed` (the
-    /// presentation cannot be rendered without a build). A heph that
-    /// predates `not_predicted` left the object out instead.
+    /// source that acquired it. A prediction from the function a run's timer
+    /// uses, not a guarantee. Always present: with no prediction the mode is
+    /// `not_predicted` and the reason says why. `nothing_held`: `explain`
+    /// acquires nothing. `depends_on_parent`: the store holds material for it,
+    /// but whether a run would use it depends on what acquiring `parents`
+    /// yields. `render_failed`: the presentation cannot be rendered without a
+    /// build. An older heph, without `not_predicted`, leaves the object out.
     #[serde(skip_serializing_if = "Option::is_none")]
     refresh: Option<ExplainRefresh>,
     /// When the held material expires and where that came from; absent when
@@ -1257,10 +1258,10 @@ pub struct ExplainView {
 /// [`ExplainView::refresh`].
 #[derive(Debug, serde::Serialize, output::Shape)]
 pub struct ExplainRefresh {
-    /// How the material is kept current: a presented file `file_rewrite`
-    /// ahead of expiry, a helper fetching `on_demand` on each call, or a
-    /// `snapshot` the target keeps as it started; `not_predicted` when
-    /// `explain` cannot tell, its `reason` saying why.
+    /// How the material is kept current. `file_rewrite`: a presented file is
+    /// rewritten ahead of expiry. `on_demand`: a helper fetches it on each
+    /// call. `snapshot`: the target keeps what it started with.
+    /// `not_predicted`: `explain` cannot tell, and `reason` says why.
     mode: RefreshModeView,
     /// Why, when it is not the plain case: `no_expiry` (nothing to refresh
     /// ahead of), `no_qualifying_file` (no presented file carries the
@@ -1468,11 +1469,14 @@ fn depends_on_parent(parents: &[Addr]) -> ExplainRefresh {
 
 /// [`ExplainView::refresh`] and [`ExplainView::expiry`]: from the material
 /// this process holds, else the store's entry for the chosen source.
-/// `not_predicted` when nothing holds the material (`nothing_held`), when
-/// the store holds some whose key depends on a credential `explain` does not
-/// acquire (`depends_on_parent`), or when the presentation cannot be
-/// rendered for the prediction (`render_failed`, the held material's expiry
-/// still reported).
+///
+/// The mode is `not_predicted` in three cases:
+///
+/// - `nothing_held`: nothing holds the material;
+/// - `depends_on_parent`: the store holds some whose key depends on a
+///   credential `explain` does not acquire;
+/// - `render_failed`: the presentation cannot be rendered for the prediction.
+///   The expiry of the held material is still reported.
 async fn explain_refresh(
     engine: &Arc<Engine>,
     rs: &Arc<crate::engine::request_state::RequestState>,
@@ -1604,8 +1608,8 @@ pub struct ExplainCache {
     /// `closure`; absent otherwise. A newer heph may add one.
     #[serde(skip_serializing_if = "Option::is_none")]
     phase: Option<String>,
-    /// On `disabled`: why, on one line; absent otherwise. Its wording is not
-    /// contract.
+    /// On `disabled`: why, on one line; absent otherwise. Its wording may
+    /// change.
     #[serde(skip_serializing_if = "Option::is_none")]
     reason: Option<String>,
     /// On `disabled`: the command that signs in again, as argv; empty when
@@ -1618,7 +1622,7 @@ pub struct ExplainCache {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, output::Shape)]
 #[serde(rename_all = "snake_case")]
 pub enum CacheState {
-    /// Nothing has needed the cache yet: its credential is acquired lazily.
+    /// Nothing has needed the cache yet, so its credential is not acquired.
     NotBootstrapped,
     /// Its credential's first fetch is running.
     Fetching,
@@ -1681,14 +1685,14 @@ pub struct ExplainStep {
     /// when known only at acquire.
     yields_fields: Vec<String>,
     /// Whether what it yields is known only once it acquires (a target or a
-    /// passthrough source): the kind check runs then, not at parse.
+    /// passthrough source). The kind check then runs at acquire, not at parse.
     yields_at_acquire: bool,
     /// The presenters of the presentation it uses, in call order, each with
     /// the kinds it accepts.
     presenters: Vec<ExplainPresenter>,
     /// Where an `exec` source's program comes from; `None` for every other
-    /// kind. Rendered only: the label names the tools already, and a source
-    /// without them is shown as running from the host PATH (board E1).
+    /// kind. Only the text form uses it: the label already names the tools,
+    /// and a source without them is shown as running from the host PATH.
     #[serde(skip)]
     program: Option<ProgramFrom>,
 }
@@ -1808,9 +1812,9 @@ async fn explain_body(
     Ok(())
 }
 
-/// The `--json` document: a prediction whose render failed is
-/// `not_predicted{render_failed}`, its error logged as a warning since the
-/// document does not carry the wording.
+/// The `--json` document. A prediction whose render failed is
+/// `not_predicted{render_failed}`, and its error is logged as a warning,
+/// because the document does not carry the wording.
 fn explain_view(
     addr: &Addr,
     sources: Vec<ExplainStep>,
@@ -1830,15 +1834,15 @@ fn explain_view(
 }
 
 /// The chain walk of `def`, each source with what it yields and what its
-/// presenters accept (I14).
+/// presenters accept.
 async fn explain_steps(
     engine: &Arc<Engine>,
     rs: &Arc<crate::engine::request_state::RequestState>,
     addr: &Addr,
     def: &CredentialDef,
 ) -> anyhow::Result<Vec<ExplainStep>> {
-    // D7 before any source is probed: a presenter of an unconfigured plugin
-    // names the `.hephconfig` entry to add, as `run` does.
+    // Checked before any source is probed: the error for a presenter of an
+    // unconfigured plugin names the `.hephconfig` entry to add, as `run` does.
     engine.check_presenter_plugins(addr, def)?;
     let walk = engine.walk_chain(rs, addr, def).await?;
     let mut steps = Vec::with_capacity(walk.len());
@@ -1922,8 +1926,8 @@ fn render_explain(addr: &Addr, steps: &[ExplainStep]) -> anyhow::Result<String> 
     };
     line(format_args!("{addr}"))?;
     for s in steps {
-        // E1: an `exec` source without tools runs whatever this host's PATH
-        // resolves, and says so.
+        // An `exec` source without tools or a runner runs whatever this host's
+        // PATH resolves, and says so.
         let source: std::borrow::Cow<'_, str> = match s.program {
             Some(ProgramFrom::HostPath) => format!("{} from host PATH", s.source).into(),
             _ => s.source.as_str().into(),
@@ -1943,8 +1947,8 @@ fn render_explain(addr: &Addr, steps: &[ExplainStep]) -> anyhow::Result<String> 
                 line(format_args!("{:28}→ {}", "", s.hint))?;
             }
         }
-        // The kind check's two sides (I14), after the lines above so those
-        // keep their order.
+        // The kind check's two sides: what the source yields, and what its
+        // presenters accept.
         line(format_args!("{:28}yields {}", "", s.yields_text()))?;
         for p in &s.presenters {
             let accepts = if p.accepts_any {
@@ -1963,8 +1967,8 @@ fn render_explain(addr: &Addr, steps: &[ExplainStep]) -> anyhow::Result<String> 
     Ok(out)
 }
 
-/// `--rechoose` re-asks one credential's choices: a bare one says to name
-/// it, rather than clap's "missing argument".
+/// `--rechoose` asks one credential's choices again. Without an address, the
+/// error says to name the credential, which clap's "missing argument" does not.
 fn rechoose_names_a_credential(args: &LoginArgs) -> anyhow::Result<()> {
     anyhow::ensure!(
         !args.rechoose || args.addr.is_some(),
@@ -2055,9 +2059,9 @@ pub struct LoginRecord {
     choice_unavailable: Option<ChoiceUnavailableView>,
 }
 
-/// How one sign-in ended. An open enum in `--json` (docs/JSON_OUTPUT.md):
-/// a variant may be added, and a consumer accepts one it does not know. A
-/// decoder of it, should one appear, needs a `#[serde(other)]` variant.
+/// How one sign-in ended. An open enum in `--json` (`docs/JSON_OUTPUT.md`):
+/// a later heph may add a variant, and a consumer accepts one it does not
+/// know. A Rust type that decodes it needs a `#[serde(other)]` variant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, output::Shape)]
 #[serde(rename_all = "snake_case")]
 pub enum LoginOutcome {
@@ -2065,8 +2069,8 @@ pub enum LoginOutcome {
     Ran,
     /// A source that signs in itself signed in.
     SignedIn,
-    /// Re-checked under its lock, the source applies: another sign-in
-    /// landed while this one waited.
+    /// The source, checked again under its lock, applies: another sign-in
+    /// finished while this one waited.
     Applies,
     /// A choice needed a terminal and there was none; the command exits 1.
     ChoiceUnavailable,
@@ -2123,10 +2127,10 @@ impl std::fmt::Display for ChoicesUnavailable {
 
 impl std::error::Error for ChoicesUnavailable {}
 
-/// The terminal a source that signs in itself uses, over the TUI: a hold
-/// pauses it (`Input` hands the keys and Ctrl-C to the command, `Output`
-/// keeps Ctrl-C heph's), a question is read from the terminal, and a
-/// notice goes through the sink so it never lands inside a frame.
+/// The terminal of a source that signs in itself, while the TUI runs. A hold
+/// pauses the TUI: `Input` hands the keys and Ctrl-C to the command, and with
+/// `Output` heph keeps Ctrl-C. A question is read from the terminal. A notice
+/// goes through the sink, so it never lands inside a frame.
 struct CliTerminal {
     pauser: tui::app::Pauser,
     sink: LogSink,
@@ -2171,9 +2175,9 @@ impl LoginTerminal for CliTerminal {
             write!(err, "{}", prompt.question).context("printing the choice")?;
             err.flush().context("printing the choice")?;
         }
-        // An async reader of its own, not a blocking read of fd 0: dropped
-        // when a cancel ends the question, it leaves no thread parked on the
-        // terminal, and the TUI reads the keys again once it resumes.
+        // An async reader, not a blocking read of fd 0. A cancel drops the
+        // reader, and no thread stays blocked on the terminal. So the TUI
+        // reads the keys again once it resumes.
         let mut reader =
             tui::tty::TtyReader::from_stdin().context("reading the answer from the terminal")?;
         let mut line = Vec::new();
@@ -2272,22 +2276,22 @@ async fn login_body(
     };
     let mut ran = 0usize;
     // Sign-ins this invocation already ran, so one that several credentials
-    // share runs once. Without `--force` the walk below already mostly sees to
-    // that — each credential is probed and acquired *after* the previous one
-    // signed in, so seven credentials on one sign-in session find it fresh — but
-    // `--force` signs in to every chosen source regardless, and one credential
-    // can list a command on two stale sources.
+    // share runs once. The walk below prevents most repeats: each credential
+    // is probed and acquired *after* the previous one signed in, so it finds
+    // a shared session fresh. Two cases remain: `--force` signs in to every
+    // chosen source regardless, and one credential can list a command on two
+    // stale sources.
     let mut signed_in: std::collections::HashSet<LoginKey> = std::collections::HashSet::new();
-    // The states of sources that sign in themselves this invocation signed
-    // in to, by (component, state digest): `--force` re-authenticates only
-    // the first login of each, so seven accounts behind one session get one
-    // device code, and every login still makes its own account's choices.
+    // The states this invocation signed in to, by (component, state digest),
+    // for sources that sign in themselves. `--force` authenticates again only
+    // for the first login of each state, so several accounts behind one
+    // session get one device code. Every login still makes its own choices.
     let mut states: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
     // Choices heph could not ask: each is reported, the other credentials
     // are still tried (unless `--fail-fast`), and the command exits 1.
     let mut unavailable: Vec<ChoiceUnavailable> = Vec::new();
-    // Credentials a sign-in did not repair ([`SignedInAndStillFails`]): the
-    // same, each kept and returned once every credential was tried.
+    // Credentials a sign-in did not repair ([`SignedInAndStillFails`]). Each
+    // is kept and returned once every credential was tried.
     let mut still_fails: Vec<anyhow::Error> = Vec::new();
     // Whether `--fail-fast` stopped the walk before every credential was
     // tried.
@@ -2296,34 +2300,33 @@ async fn login_body(
         let walk = engine.walk_chain(&rs, addr, def).await?;
         let chosen = walk.iter().position(|s| s.skipped.is_none());
         // Sources the probe found *stale*: the ones it skipped before reaching
-        // the chosen one. Running a login for a source that already works would
-        // re-open a browser for nothing — and a cloud CLI's two independent logins
-        // are exactly why this is per-source rather than per-credential. A
-        // source after the chosen one was never probed, so it is not stale.
+        // the chosen one. A login for a source that already works would open a
+        // browser for nothing. This is per source, not per credential, because
+        // one cloud CLI can have two independent logins. A source after the
+        // chosen one was never probed, so it is not stale.
         let mut due: Vec<usize> = walk
             .iter()
             .take(chosen.unwrap_or(walk.len()))
             .map(|s| s.index)
             .collect();
         // The chosen source's probe only asks whether its tool is *there*, so
-        // an expired session behind a tool that is installed reads as fine. If
-        // it has a sign-in to offer, find out the way a build would — by
-        // acquiring, and judging the material as a run does — and sign in
-        // when that fails or hands back material no run would be handed (a
-        // CLI serving its cached token, expired, exits 0). `--force` signs in
-        // regardless, and forgets what the old session minted so the next
-        // build does not keep serving it. `--rechoose` makes a source that
-        // signs in itself choose again, which needs its login.
+        // it does not see an expired session behind an installed tool. If the
+        // source has a sign-in, acquire from it and judge the material as a
+        // run does. Sign in when that fails, or when no run would be handed
+        // the material: a CLI that serves its expired cached token exits 0.
+        // `--force` signs in regardless, and forgets the old session's
+        // material so the next build does not use it. `--rechoose` makes a
+        // source that signs in itself choose again, which needs its login.
         //
-        // The chosen source, when it has a sign-in: once that sign-in runs
-        // below, the source is judged again, and `login` fails if it still
-        // does not work. Exiting 0 there would send the next run's failure
-        // straight back to `heph auth login`, a loop.
+        // `rejudge` is the chosen source, when it has a sign-in. Once that
+        // sign-in runs below, the source is judged again, and `login` fails if
+        // it still does not work. With an exit of 0, the next run would fail
+        // and send the user back to `heph auth login`, in a loop.
         let mut rejudge: Option<(usize, &SourceDecl)> = None;
         let mut chosen_signed_in = false;
         if let Some(step) = chosen.and_then(|i| walk.get(i))
             && let Some(src) = def.sources.get(step.index)
-            // Known: the walk that chose it asked.
+            // `known_sign_in` has the answer: the walk that chose it asked.
             && engine.known_sign_in(src)
         {
             rejudge = Some((step.index, src));
@@ -2460,13 +2463,13 @@ async fn login_body(
                     .await?;
                     continue;
                 }
-                // The vendor command gets the terminal for as long as it runs:
-                // the TUI steps aside — cooked mode, and its key reader torn
-                // down so it cannot eat the keystrokes a device-code prompt
-                // reads — and comes back when the command exits. `Input`, not
-                // `Output`: the user is typing at the vendor CLI, so their Ctrl-C
-                // is for it; it dies of the SIGINT and the failure below ends the
-                // command. A no-op on the line backend.
+                // The vendor command gets the terminal for as long as it runs.
+                // The pause puts the terminal in cooked mode and stops the
+                // TUI's key reader, which would otherwise take the keystrokes
+                // a device-code prompt reads. `Input`, not `Output`: the user
+                // types at the vendor CLI, so their Ctrl-C is for it. The CLI
+                // dies of the SIGINT, and the failure below ends the command.
+                // The pause does nothing on the line backend.
                 let status = {
                     let _terminal = pauser.pause_for(tui::PauseFor::Input).await;
                     let line = format!("{addr}: {}", argv.join(" "));
@@ -2476,13 +2479,12 @@ async fn login_body(
                         writeln!(std::io::stdout(), "{line}")
                     }
                     .context("writing the sign-in command")?;
-                    // Through the engine's exec-runner seam, so a source whose
-                    // tool lives in a devenv shell signs in *there* — the same
-                    // place its probe looked. Stdio is inherited: a browser flow
-                    // needs the terminal when there is one, and an agent needs
-                    // to see the URL and code on its own output when there is
-                    // not. Under `--json` the command's stdout goes to stderr,
-                    // so stdout stays the document.
+                    // Run through the engine's exec runner, so a source whose
+                    // tool lives in a devenv shell signs in there, where its
+                    // probe looked. Stdio is inherited: a browser flow needs
+                    // the terminal, and an agent needs the URL and the code on
+                    // its own output. Under `--json` the command's stdout goes
+                    // to stderr, so stdout holds only the document.
                     engine.run_login_with(&rs, addr, src, argv, json).await?
                 };
                 if !status.success() {
@@ -2542,8 +2544,9 @@ async fn login_body(
     if let Some(note) = skipped_note(skipped_derived) {
         say(&ctx, json, &note).await?;
     }
-    // Closed only when every credential was tried (D10): a walk with gaps,
-    // or a `--fail-fast` stop, leaves it open.
+    // Closed only when every credential was tried. A walk with gaps, or a
+    // `--fail-fast` stop, leaves the list open, so the reader sees that it is
+    // incomplete.
     if let Some(list) = list
         && gaps.is_empty()
         && !stopped
@@ -2555,9 +2558,10 @@ async fn login_body(
     login_failures(still_fails, unavailable)
 }
 
-/// `login`'s failures once every credential was tried: none is `Ok`, one
-/// is itself, several are one [`MultiError`](hcore::hmemoizer::MultiError)
-/// whose members each keep their typed frames.
+/// `login`'s failures once every credential was tried. None is `Ok`, and one
+/// is returned as it is. Several are one
+/// [`MultiError`](hcore::hmemoizer::MultiError) whose members each keep their
+/// typed frames.
 fn login_failures(
     mut still_fails: Vec<anyhow::Error>,
     unavailable: Vec<ChoiceUnavailable>,
@@ -2593,8 +2597,8 @@ enum AuthVerb {
 }
 
 /// `heph auth login` or `logout` named a target that is not a credential.
-/// Refused, naming the credentials the target reaches, so the refusal says
-/// which addresses the command does act on.
+/// The error names the credentials the target reaches, which are the
+/// addresses the command does act on.
 #[derive(Debug)]
 pub struct NotACredential {
     /// The target named.
@@ -2628,8 +2632,8 @@ pub struct Reached {
 /// What the walk found at a [`Reached`] address.
 #[derive(Debug)]
 pub enum ReachedAs {
-    /// A credential: `signs_in` when one of its sources has a sign-in, so
-    /// `heph auth login` acts on it; `sources`, how many it declares.
+    /// A credential. `signs_in`: one of its sources has a sign-in, so
+    /// `heph auth login` acts on it. `sources`: how many it declares.
     Credential { signs_in: bool, sources: usize },
     /// Listed above: not walked again.
     Repeat,
@@ -2639,15 +2643,15 @@ pub enum ReachedAs {
     NotACredential { driver: String },
     /// Its declaration could not be resolved.
     Unresolved(anyhow::Error),
-    /// The producer target `via` names, at this address: its definition,
-    /// and so the credentials it uses, could not be resolved.
+    /// The address is the producer target that `via` names. Its definition
+    /// could not be resolved, so the credentials it uses are unknown.
     ProducerUnresolved(anyhow::Error),
 }
 
 /// How deep [`credentials_reached`] walks, in credentials.
 const REACH_DEPTH: usize = 8;
 
-/// The source a credential [`credentials_reached`] meets sits under: its
+/// The source under which [`credentials_reached`] met a credential: its
 /// label, the index of its credential in the walk's list, and its index
 /// among that credential's sources. `None` at depth 0.
 type Under = Option<(String, usize, usize)>;
@@ -2719,9 +2723,9 @@ impl NotACredential {
 
     /// The credentials reached that are not derived under another one
     /// reached, in walk order: those with a source under which the walk met
-    /// no credential. Logging these out drops every other one, since a
-    /// credential made from another is dropped with it. All of them when
-    /// none qualifies (they need each other, in a loop).
+    /// no credential. Logging these out drops every other one, because a
+    /// credential made from another is dropped with it. When none qualifies
+    /// (they need each other, in a loop), all of them.
     fn roots(&self) -> Vec<&Addr> {
         let Ok(reached) = &self.uses else {
             return Vec::new();
@@ -2751,8 +2755,9 @@ impl NotACredential {
         }
     }
 
-    /// What to run instead: for `login`, each credential reached that signs
-    /// in; for `logout`, the ones every other is derived under, at once.
+    /// What to run instead. For `login`: one command for each credential
+    /// reached that signs in. For `logout`: one command that names the
+    /// credentials every other one is derived under.
     fn hints(&self, verb: AuthVerb) -> Vec<hcore::diagnostic::Hint> {
         use hcore::diagnostic::{Hint, HintKind};
         match verb {
@@ -2809,12 +2814,15 @@ async fn not_a_credential(
 }
 
 /// The credentials `addr` (not a credential) reaches: the ones it names, then
-/// under each, depth first, the ones each of its sources needs — the
-/// source's own `credentials`, the credential a target source delegates to,
-/// and the ones a producer target's dependency closure uses (its own and
-/// its deps', transitively, sorted by address). From the parsed references and
-/// declarations; each address is walked once, so a loop ends, and no deeper
-/// than [`REACH_DEPTH`].
+/// under each, depth first, the ones each of its sources needs. A source needs:
+///
+/// - its own `credentials`;
+/// - the credential a target source delegates to;
+/// - the ones a producer target's dependency closure uses (its own and its
+///   deps', transitively, sorted by address).
+///
+/// The walk reads parsed references and declarations. It walks each address
+/// once, so a loop ends, and goes no deeper than [`REACH_DEPTH`].
 async fn credentials_reached(
     engine: &Arc<Engine>,
     rs: &Arc<crate::engine::request_state::RequestState>,
@@ -2824,15 +2832,14 @@ async fn credentials_reached(
     // Targets and credentials already walked.
     let mut seen: std::collections::HashSet<Addr> = std::collections::HashSet::new();
     seen.insert(addr.clone());
-    // Producers already walked, with the credentials each names: a second
-    // credential made by one lists them again, as repeats.
+    // Producers already walked, with the credentials each names. A second
+    // credential made by the same producer lists them again, as repeats.
     let mut producers: std::collections::HashMap<Addr, Vec<Addr>> =
         std::collections::HashMap::new();
     let mut out = Vec::new();
     // Depth first in declaration order: the stack holds the next one last.
-    // Each with the source it sits under (its label, the index of its
-    // credential in `out`, its index among that credential's sources), and
-    // the error of a producer that did not resolve, said in place.
+    // Each entry has its depth, the source it sits under, its address, and
+    // the error of a producer that did not resolve.
     let mut stack: Vec<(usize, Under, Addr, Option<anyhow::Error>)> = named
         .into_iter()
         .rev()
@@ -2891,13 +2898,13 @@ async fn credentials_reached(
             sources: def.sources.len(),
         }));
         // Each source's credentials: an address to walk, or a producer whose
-        // definition did not resolve, said where it sits.
+        // definition did not resolve, with its error.
         let mut under: Vec<(Under, Addr, Option<anyhow::Error>)> = Vec::new();
         for (i, src) in def.sources.iter().enumerate() {
             let at = || Some((src.label(), index, i));
             let parse = |raw: &str| hmodel::htaddr::parse_addr_with_base(raw, &cred.package);
             for raw in &src.credentials {
-                // An address that does not parse is the acquire's to report.
+                // Acquiring the source reports an address that does not parse.
                 if let Ok(a) = parse(raw) {
                     under.push((at(), a, None));
                 }
@@ -2952,8 +2959,8 @@ async fn credential_refs(
         .collect())
 }
 
-/// Add `record` to `login --json`'s list, when there is one. A reader that
-/// left stops nothing: the sign-ins still run, and later pushes are no-ops.
+/// Add `record` to `login --json`'s list, when there is one. When the reader
+/// closes stdout, the sign-ins still run, and later pushes do nothing.
 fn push_login_record<W: std::io::Write>(
     list: &mut Option<output::ListWriter<'_, LoginRecord, W>>,
     record: &LoginRecord,
@@ -2966,8 +2973,9 @@ fn push_login_record<W: std::io::Write>(
     Ok(())
 }
 
-/// A line for whoever runs `login`: stdout, with the TUI out of the way; under
-/// `--json`, stdout is the document, so stderr through the sink.
+/// Print a line for the person who runs `login`, on stdout with the TUI paused.
+/// Under `--json` stdout is the document, so the line goes to stderr through
+/// the sink.
 async fn say(ctx: &AppContext, json: bool, line: &str) -> anyhow::Result<()> {
     if json {
         ctx.sink().write_diagnostic(&format!("{line}\n"));
@@ -2978,16 +2986,17 @@ async fn say(ctx: &AppContext, json: bool, line: &str) -> anyhow::Result<()> {
 }
 
 /// What makes two sign-ins the same one: the command, where it runs, and the
-/// variables its source sets — the same argv under another `runner`, or
-/// reading another `TOOL_CONFIG`, signs in to something else.
+/// variables its source sets. The same argv under another `runner`, or with
+/// another `TOOL_CONFIG`, signs in to something else.
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct LoginKey {
     argv: Vec<String>,
-    /// The runner's address, resolved: `:runner` in two packages is two.
+    /// The runner's address, resolved, because `:runner` in two packages is
+    /// two runners.
     runner: Option<Addr>,
     env: Vec<(String, String)>,
-    /// The tools argv[0] is looked up in, resolved: `:cloud` in two packages is
-    /// two programs, so two sign-ins.
+    /// The tools in which `argv[0]` is looked up, resolved, because `:cloud`
+    /// in two packages is two programs, and so two sign-ins.
     tools: Vec<String>,
 }
 
@@ -3046,8 +3055,8 @@ pub struct LogoutRecord {
 pub struct LoggedOutView {
     /// The credential's address.
     addr: String,
-    /// How many entries the credential store held for it, under any source
-    /// or parent identity, and no longer does.
+    /// How many entries the logout removed from the credential store for it,
+    /// under any source or parent identity.
     forgotten: usize,
     /// The credentials derived under it (whose source, or whose source's
     /// producer target, consumed it, directly or through another) whose
@@ -3064,8 +3073,8 @@ pub struct LoggedOutView {
 pub struct DerivedView {
     /// The derived credential's address.
     addr: String,
-    /// How many of its entries were derived under the one named, and are
-    /// gone.
+    /// How many of its entries were derived under the one named, and were
+    /// removed.
     forgotten: usize,
 }
 
@@ -3074,9 +3083,9 @@ pub struct DerivedView {
 pub struct SignOutView {
     /// The source, as `heph auth status` names it.
     source: String,
-    /// The state's directory, now gone. A state is a session, per user: every
-    /// credential that signs in through it, in every checkout, is signed out
-    /// with it.
+    /// The state's directory, which does not exist after the logout. A state
+    /// is a session, per user: every credential that signs in through it, in
+    /// every checkout, is signed out with it.
     #[serde(serialize_with = "output::ser::path")]
     state: std::path::PathBuf,
     /// Whether this logout signed it out.
@@ -3119,8 +3128,7 @@ async fn logout(
     session: &Arc<SessionSlot>,
     global: &GlobalOptions,
 ) -> anyhow::Result<()> {
-    // Before the engine: an address that does not parse is refused without
-    // touching anything.
+    // Parsed before the engine starts, so a bad address changes nothing.
     let scope = match logout_scope(args) {
         Some(raw) => Some(credential_addrs(raw, &get_cwp()?)?),
         None => None,
@@ -3141,10 +3149,11 @@ async fn logout(
         }
         return writeln!(std::io::stdout(), "{out}").context("printing the cleared store");
     };
-    // Each line as it happens, so a credential that fails part way leaves
-    // what was done before it said. Under `--json` the document is a record,
-    // which cannot be left open as a list is (docs/JSON_OUTPUT.md): a failure
-    // prints none, and the lines of what was done go to stderr instead.
+    // Each line is printed as it happens, so when a credential fails, the
+    // output still says what was done before it. Under `--json` the document
+    // is a record, which cannot be left open as a list can
+    // (`docs/JSON_OUTPUT.md`). A failure prints no record, and the lines of
+    // what was done go to stderr instead.
     let json = args.out.enabled();
     let mut held = Vec::new();
     let signed_out = sign_out_of_with(&engine, &addrs, &mut |line| {
@@ -3160,7 +3169,7 @@ async fn logout(
         Err(e) => {
             let mut stderr = std::io::stderr().lock();
             for line in &held {
-                // Best-effort, as any diagnostic: the error is what counts.
+                // A failed write is ignored: the caller needs the error `e`.
                 drop(writeln!(stderr, "{line}"));
             }
             return Err(e);
@@ -3191,8 +3200,8 @@ async fn sign_out_of(
     Ok((record, lines))
 }
 
-/// Said once after a targeted logout's lines when it removed a sign-in
-/// state, as `--all` says it once.
+/// The note printed once after the lines of a logout that named credentials,
+/// when it removed a sign-in state. `--all` also prints it once.
 fn signed_out_note(record: &LogoutRecord) -> Option<&'static str> {
     record
         .credentials
@@ -3205,8 +3214,8 @@ fn signed_out_note(record: &LogoutRecord) -> Option<&'static str> {
         )
 }
 
-/// The lines a logout hands on: once one cannot be written (stdout closed),
-/// none more is, and the first error waits until the work is done.
+/// The lines a logout prints. Once one cannot be written (stdout closed), no
+/// more are written, and the first error waits until the work is done.
 struct LogoutLines<'a> {
     on_line: &'a mut (dyn FnMut(&str) -> anyhow::Result<()> + Send),
     failed: Option<anyhow::Error>,
@@ -3222,14 +3231,15 @@ impl LogoutLines<'_> {
     }
 }
 
-/// Forget each of `addrs`, in both tiers, then sign out of the sign-in state
-/// of each of its sources that signs in itself, each under its lock. Every
-/// credential is resolved first, so an address that is no credential
-/// forgets nothing. A state two of them share is removed once. Returns the
-/// record, and hands `on_line` each line a human reads as soon as what it
-/// says is done, so a credential that fails part way leaves what was done
-/// before it said. A line `on_line` fails to write stops the lines, not
-/// the logout: its error is returned once every credential is done.
+/// Forget each of `addrs`, in this process and on disk, then sign out of the
+/// sign-in state of each of its sources that signs in itself, each under its
+/// lock. Every credential is resolved first, so when one address is not a
+/// credential, nothing is forgotten. A state two of them share is removed once.
+///
+/// Returns the record. `on_line` gets each line a human reads as soon as what
+/// it says is done, so when a credential fails, the lines still say what was
+/// done before it. When `on_line` fails to write a line, the lines stop but the
+/// logout goes on, and the error is returned once every credential is done.
 async fn sign_out_of_with(
     engine: &Arc<Engine>,
     addrs: &[Addr],
@@ -3300,8 +3310,7 @@ async fn sign_out_of_lines(
                 let digest = state.digest().to_owned();
                 let removed = engine
                     .logout_sign_in_state(&rs, &state, move || {
-                        // Best-effort, as any diagnostic: the wait goes on
-                        // regardless.
+                        // A failed write is ignored: the wait goes on.
                         drop(writeln!(
                             std::io::stderr(),
                             "waiting for a sign-in in progress to finish (state {digest})"
@@ -3309,7 +3318,7 @@ async fn sign_out_of_lines(
                     })
                     .await?;
                 let outcome = if removed {
-                    // What that means is said once, after every line.
+                    // `signed_out_note` explains it once, after every line.
                     lines.say(&format!("{addr}: signed out of {source} ({dir})"));
                     SignOutOutcome::SignedOut
                 } else {
@@ -3342,9 +3351,9 @@ async fn sign_out_of_lines(
 }
 
 /// `//x: forgot 1 cached entry`, then what was derived under it:
-/// `, and 2 derived from it (//a, //b)`. With nothing forgotten,
-/// `//x: nothing cached`, and `, and no sign-in state to remove` when no
-/// source of it keeps one (one that does has a line of its own after this).
+/// `, and 2 derived from it (//a, //b)`. With nothing forgotten, it is
+/// `//x: nothing cached`, then `, and no sign-in state to remove` when no
+/// source of it keeps one. A source that does has its own line after this.
 fn forgot_line(addr: &Addr, forgotten: usize, derived: &[DerivedView], has_state: bool) -> String {
     if forgotten == 0 && derived.is_empty() {
         return if has_state {
@@ -3368,16 +3377,15 @@ fn forgot_line(addr: &Addr, forgotten: usize, derived: &[DerivedView], has_state
 /// and this says so on stderr). Returns the record and how many states
 /// were removed.
 async fn sign_out(engine: &Arc<Engine>) -> anyhow::Result<(LogoutRecord, usize)> {
-    // Both tiers. The process one is empty in a fresh `heph auth logout`, but
-    // clearing only the disk would make this command mean something different
-    // depending on who called it.
+    // Clears the process and the disk. A fresh `heph auth logout` holds nothing
+    // in the process, but another caller of this function may.
     engine.forget_credentials();
     let store = crate::engine::CredentialStore::new(&engine.home);
     store.clear()?;
     let rs = engine.new_state();
     let states = engine
         .logout_sign_in_states(&rs, |digest| {
-            // Best-effort, as any diagnostic: the wait goes on regardless.
+            // A failed write is ignored: the wait goes on.
             drop(writeln!(
                 std::io::stderr(),
                 "waiting for a sign-in in progress to finish (state {digest})"
@@ -3397,8 +3405,8 @@ async fn sign_out(engine: &Arc<Engine>) -> anyhow::Result<(LogoutRecord, usize)>
 /// The selection `credentials_matching` walks: the workspace, or `matcher`.
 fn credential_matcher(matcher: Option<&str>) -> anyhow::Result<Matcher> {
     let cwp = get_cwp()?;
-    // Through the expression slot, not the positional one: the single-positional
-    // form takes an *address*, and the selection here is a package matcher.
+    // Passed as an expression, not as the single positional argument: that one
+    // takes an *address*, and the selection here is a package matcher.
     crate::commands::utils::resolve_matcher(
         &Some(matcher.unwrap_or("//...").to_string()),
         &None,
@@ -3410,15 +3418,15 @@ fn credential_matcher(matcher: Option<&str>) -> anyhow::Result<Matcher> {
 
 /// Every `credential` target under `m`.
 ///
-/// Selects with `driver(auth.credential)`, so a provider that lists each target's
-/// driver (go, buildfile) decides every other target from its listing without
-/// resolving it — no `go list` anywhere. Only a candidate whose driver is
-/// unknown is resolved to decide.
+/// Selects with `driver(auth.credential)`. A provider that lists each target's
+/// driver (go, buildfile) then rules out every other target from its listing,
+/// without resolving it, so no `go list` runs. Only a candidate whose driver is
+/// unknown is resolved.
 ///
-/// Unless `--fail-fast`, keeps going past a candidate that cannot be resolved:
-/// a broken package elsewhere in the workspace must not hide the credentials
-/// that do resolve. The caller reports the skips once it has shown what it
-/// found.
+/// Without `--fail-fast`, the walk goes on past a candidate that cannot be
+/// resolved, because a broken package elsewhere in the workspace must not hide
+/// the credentials that do resolve. The caller reports the skips once it has
+/// shown what it found.
 async fn credentials_matching(
     engine: &Arc<Engine>,
     rs: &Arc<crate::engine::request_state::RequestState>,
@@ -3433,7 +3441,8 @@ async fn credentials_matching(
     tokio::pin!(stream);
     let mut out = Vec::new();
     while let Some(spec) = stream.try_next().await? {
-        // Defensive: a listed Yes is confirmed to exist, not to be a credential.
+        // `query_spec` confirms that a listed match exists, not that it is a
+        // credential.
         if spec.driver != DRIVER_NAME {
             continue;
         }
@@ -3447,8 +3456,8 @@ async fn credentials_matching(
 
 /// `heph auth status`'s row for the credential at `addr`: its line of the
 /// table (with the note under it, when the row needs one) and its `--json`
-/// element. The command without its selection, terminal or exit code, for
-/// tests that drive an engine end to end.
+/// element. For tests that drive an engine end to end: it leaves out the
+/// command's selection, terminal and exit code.
 pub async fn status_row(
     engine: &Arc<Engine>,
     addr: &Addr,
@@ -3478,8 +3487,8 @@ mod tests {
     use hcore::htvalue::Value;
     use hmodel::htpkg::PkgBuf;
 
-    /// Lists `//auth:phantom` and can `get` nothing — the shape of go's
-    /// per-platform variants, which `list` advertises and `get` declines.
+    /// Lists `//auth:phantom` and can `get` nothing. Go's per-platform
+    /// variants behave this way: `list` returns them and `get` declines them.
     struct PhantomLister;
 
     impl Provider for PhantomLister {
@@ -3534,9 +3543,9 @@ mod tests {
         }
     }
 
-    /// `heph auth login` walks the whole workspace for credentials, so one
-    /// listed-but-unresolvable candidate anywhere used to fail it with
-    /// `target not found`.
+    /// `heph auth login` walks the whole workspace for credentials. Without
+    /// this, one candidate anywhere that is listed but does not resolve fails
+    /// the command with `target not found`.
     #[tokio::test]
     async fn an_unresolvable_candidate_does_not_fail_the_credential_walk() -> anyhow::Result<()> {
         let root = tempfile::tempdir()?;
@@ -3695,8 +3704,8 @@ mod tests {
         hmodel::htaddr::parse_addr("//auth:token").expect("addr")
     }
 
-    /// The status body under the line backend an agent gets — the path the
-    /// command takes with no tty.
+    /// The status body under the line backend, which the command uses when it
+    /// has no terminal.
     async fn run_status(engine: Arc<Engine>, json: bool) -> anyhow::Result<()> {
         run_status_with(engine, json, false).await
     }
@@ -3724,9 +3733,9 @@ mod tests {
         .await
     }
 
-    /// Moving `status` under the progress app must not move its exit: zero when
-    /// every row is ok, non-zero — with the count — when one is not, `--json`
-    /// or not.
+    /// The progress app that `status` runs under keeps its exit: zero when
+    /// every row is ok, and an error with the count when one is not, with or
+    /// without `--json`.
     #[tokio::test]
     async fn status_exits_non_zero_unless_every_row_is_ok() -> anyhow::Result<()> {
         let root = tempfile::tempdir()?;
@@ -3760,8 +3769,8 @@ mod tests {
         .await
     }
 
-    /// `explain` fails when nothing applies — except under `--json`, where
-    /// whether a source was chosen is in the document.
+    /// `explain` fails when nothing applies, except under `--json`, where the
+    /// document says whether a source was chosen.
     #[tokio::test]
     async fn explain_fails_when_no_source_applies_unless_json() -> anyhow::Result<()> {
         let root = tempfile::tempdir()?;
@@ -3778,11 +3787,12 @@ mod tests {
         Ok(())
     }
 
-    /// D7 on `explain`, which reads the presenters without resolving a
-    /// consumer: a presentation through an unconfigured plugin's presenter
-    /// (`fixture.helper` is `fixture`'s) names the `.hephconfig` entry to add, as `run`
-    /// does, never the registry's bare "no registered plugin provides". The
-    /// source applies, so only the missing plugin can fail it.
+    /// `explain` reads the presenters without resolving a consumer. When a
+    /// presentation uses the presenter of an unconfigured plugin
+    /// (`fixture.helper` is `fixture`'s), the error names the `.hephconfig`
+    /// entry to add, as `run` does, and not only the registry's "no registered
+    /// plugin provides". The source applies, so only the missing plugin can
+    /// fail it.
     #[tokio::test]
     async fn explain_names_the_plugin_a_presentation_needs() -> anyhow::Result<()> {
         let root = tempfile::tempdir()?;
@@ -3827,11 +3837,11 @@ mod tests {
         )
     }
 
-    /// D7 on `status`, which probes the chain but never presents: a
-    /// credential whose presenter's plugin is not configured is
-    /// `unavailable` (no sign-in repairs it), naming the plugin as data, as
-    /// `run`, `explain` and `login` refuse it. Its source applies, so before
-    /// the check it read `ok`.
+    /// `status` probes the chain but never presents. A credential whose
+    /// presenter's plugin is not configured is `unavailable` (no sign-in
+    /// repairs it), and the row names the plugin as data. `run`, `explain` and
+    /// `login` refuse such a credential. Its source applies, so without the
+    /// check it reads `ok`.
     #[tokio::test]
     async fn status_names_the_plugin_a_presentation_needs() -> anyhow::Result<()> {
         let root = tempfile::tempdir()?;
@@ -3878,10 +3888,10 @@ mod tests {
         Ok(())
     }
 
-    /// `explain` shows the kind check's two sides (I14), in the text and in
+    /// `explain` shows the kind check's two sides, in the text and in
     /// `--json`: what each source yields (known at parse, or only at acquire)
-    /// and what each presenter of its presentation accepts. The fields it had
-    /// before stay as they were.
+    /// and what each presenter of its presentation accepts. The other fields
+    /// do not change.
     #[tokio::test]
     async fn explain_shows_yielded_and_accepted_kinds() -> anyhow::Result<()> {
         let root = tempfile::tempdir()?;
@@ -3911,7 +3921,7 @@ mod tests {
             text.contains("presented by auth.template, which accepts bearer\n"),
             "{text}"
         );
-        // A skipped source's hint is still the line right after it.
+        // A skipped source's hint is the line right after it.
         let lines: Vec<&str> = text.lines().collect();
         let skipped = lines
             .iter()
@@ -3990,7 +4000,7 @@ mod tests {
         }
     }
 
-    /// The output flags as `--json` gives them, or as none does.
+    /// The output flags with `--json`, or with none.
     fn json_args<R: output::Record + 'static>(json: bool) -> output::JsonArgs<R> {
         if json {
             output::JsonArgs::try_parse_from(["--json"]).expect("--json parses")
@@ -3999,7 +4009,7 @@ mod tests {
         }
     }
 
-    /// A choice by somebody that a plugin has a word for and heph hasn't.
+    /// A choice whose origin the plugin names and heph does not know.
     #[test]
     fn a_choice_of_unknown_origin_is_shown() {
         let chosen = Chosen {
@@ -4037,9 +4047,9 @@ mod tests {
             .expect("a credential named");
     }
 
-    /// A bare `logout` is a usage error (exit 2) naming both forms, the
-    /// address and `--all`; credentials and `--all` together are clap's
-    /// conflict; each named credential is forgotten once.
+    /// A bare `logout` is a usage error (exit 2) that names both forms, the
+    /// address and `--all`. Credentials together with `--all` are a conflict
+    /// in clap. Each named credential is forgotten once.
     #[test]
     fn bare_logout_says_to_name_a_credential_or_pass_all() {
         #[derive(clap::Parser)]
@@ -4209,9 +4219,9 @@ mod tests {
         )
     }
 
-    /// The reported bug: the probe only checks that the tool is installed, so
-    /// an expired session behind it read as "nothing to sign in to". `login`
-    /// now acquires from the chosen source and signs in when that fails.
+    /// `login` acquires from the chosen source and signs in when that fails.
+    /// The probe only checks that the tool is installed, so on its own it
+    /// reads an expired session as "nothing to sign in to".
     #[tokio::test]
     async fn login_signs_in_when_the_chosen_source_fails_to_acquire() -> anyhow::Result<()> {
         let root = tempfile::tempdir()?;
@@ -4227,9 +4237,9 @@ mod tests {
         Ok(())
     }
 
-    /// A sign-in that does not repair the chosen source fails `login`, so it
-    /// cannot report success and send the next run back to it: the board's
-    /// "login after a sign-in must not loop".
+    /// A sign-in that does not repair the chosen source fails `login`.
+    /// Otherwise `login` reports success, the next run fails, and its error
+    /// sends the user back to `login`, in a loop.
     #[tokio::test]
     async fn login_fails_when_the_chosen_source_still_fails_after_its_sign_in() -> anyhow::Result<()>
     {
@@ -4259,8 +4269,8 @@ mod tests {
         );
     }
 
-    /// `login --all` is its own flag on `login`, and naming a credential
-    /// with it is clap's conflict; `status --all` parses beside a matcher.
+    /// Naming a credential with `login --all` is a conflict in clap.
+    /// `status --all` parses beside a matcher.
     #[test]
     fn login_all_conflicts_with_an_address() {
         #[derive(clap::Parser)]
@@ -4288,10 +4298,11 @@ mod tests {
         assert_eq!(status.matcher.as_deref(), Some("//auth/..."));
     }
 
-    /// Which credentials are derived, from their declarations: a source
-    /// naming credentials, a target source delegating to a credential, a
-    /// producer whose closure uses one; and which are roots: a plain source,
-    /// a producer using none. Any source counts, not only the first.
+    /// Which credentials are derived, from their declarations: one with a
+    /// source that names credentials, a target source that delegates to a
+    /// credential, or a producer whose closure uses one. A credential with
+    /// only plain sources, or producers that use none, is a root. Any source
+    /// counts, not only the first.
     #[tokio::test]
     async fn derived_is_any_source_naming_another_credential() -> anyhow::Result<()> {
         let root = hcore::fsutil::tempdir()?;
@@ -4353,9 +4364,10 @@ mod tests {
         Ok(())
     }
 
-    /// The parent/child/control workspace for `login`: each one's source is
-    /// stale until its sign-in leaves its marker, and the child's names the
-    /// parent. Returns the engine and the markers, in that order.
+    /// A workspace for `login` with a parent, a child and a control. Each
+    /// one's source is stale until its sign-in leaves its marker, and the
+    /// child's source names the parent. Returns the engine and the markers of
+    /// the parent, the child and the control, in that order.
     fn stale_family(
         root: &std::path::Path,
     ) -> anyhow::Result<(Arc<Engine>, [std::path::PathBuf; 3])> {
@@ -4406,10 +4418,10 @@ mod tests {
         .await
     }
 
-    /// The user's ask, for `login`: with no address it signs in to stale
-    /// root credentials only, and says how many derived ones it did not
-    /// check; `--all` signs in to the derived ones too, after the roots, so
-    /// the child is judged once its parent works.
+    /// With no address, `login` signs in to stale root credentials only, and
+    /// says how many derived ones it did not check. `--all` signs in to the
+    /// derived ones too, after the roots, so the child is judged once its
+    /// parent works.
     #[tokio::test]
     async fn login_signs_in_to_root_credentials_unless_all() -> anyhow::Result<()> {
         let root = tempfile::tempdir()?;
@@ -4505,12 +4517,11 @@ mod tests {
         Ok(())
     }
 
-    /// The other half of that bug: a source can exit 0 and hand back material
-    /// that has already expired (seen from a cloud CLI's config helper, cause
-    /// unknown). A run fails on that material (`CredentialLapsed`), so login must
-    /// count it as "does not work here" and sign in, and the material the
-    /// source hands back after the sign-in is what is served next, not the
-    /// expired one.
+    /// A source can exit 0 and hand back material that has already expired, as
+    /// a cloud CLI's config helper can. A run fails on that material
+    /// (`CredentialLapsed`), so `login` must count it as "does not work here"
+    /// and sign in. The material the source hands back after the sign-in is
+    /// what is served next, not the expired one.
     #[tokio::test]
     async fn login_signs_in_when_the_chosen_source_hands_back_expired_material()
     -> anyhow::Result<()> {
@@ -4568,8 +4579,8 @@ mod tests {
         Ok(())
     }
 
-    /// A chosen source that acquires is left alone — unless `--force`, which
-    /// signs in regardless.
+    /// A chosen source that acquires is left alone, unless `--force` signs in
+    /// regardless.
     #[tokio::test]
     async fn login_leaves_a_working_source_alone_unless_forced() -> anyhow::Result<()> {
         let working = r#"echo '{"t":"tok"}'"#;
@@ -4639,9 +4650,9 @@ mod tests {
         Value::Map(m)
     }
 
-    /// A sign-in runs in its source's `env`, `${workspace}` rendered: a login
-    /// reading another `TOOL_CONFIG` from its command's would sign in to a
-    /// session the command never sees.
+    /// A sign-in runs in its source's `env`, with `${workspace}` rendered. A
+    /// sign-in with another `TOOL_CONFIG` than the source's command would sign
+    /// in to a session the command never sees.
     #[tokio::test]
     async fn a_sign_in_runs_with_its_source_env() -> anyhow::Result<()> {
         let root = tempfile::tempdir()?;
@@ -4667,9 +4678,9 @@ mod tests {
         Ok(())
     }
 
-    /// `login --force` over every credential: one shared sign-in (one
-    /// session behind seven credentials) used to open one browser per
-    /// credential. It runs once; a different command still runs.
+    /// `login --force` over every credential runs a sign-in that several
+    /// credentials share once. Without this, it opens one browser per
+    /// credential. A different command still runs.
     #[tokio::test]
     async fn login_runs_a_shared_sign_in_once() -> anyhow::Result<()> {
         let working = r#"echo '{"t":"tok"}'"#;
@@ -4732,9 +4743,9 @@ mod tests {
         Ok(())
     }
 
-    /// D13: a source with tools signs in with its tools. `login` builds and
-    /// stages them first, and argv[0] runs from the kept sandbox's `bin/`,
-    /// never from the host PATH (the CLI is on no PATH here).
+    /// A source with tools signs in with its tools. `login` builds and stages
+    /// them first, and `argv[0]` runs from the kept sandbox's `bin/`, never
+    /// from the host PATH (the CLI is on no PATH here).
     #[tokio::test]
     async fn login_builds_the_tools_first() -> anyhow::Result<()> {
         const CLI: &str = "heph-auth-test-login-cli";
@@ -4822,9 +4833,9 @@ mod tests {
         Ok(())
     }
 
-    /// `login` runs a stale source's sign-in command with the terminal handed
-    /// over (a no-op pause on the line backend) and takes its exit: a failed
-    /// sign-in fails the command.
+    /// `login` hands the terminal to a stale source's sign-in command (a pause
+    /// that does nothing on the line backend) and takes its exit: a failed
+    /// sign-in fails `login`.
     #[tokio::test]
     async fn login_runs_the_stale_sign_in_and_takes_its_exit() -> anyhow::Result<()> {
         let root = tempfile::tempdir()?;
@@ -4843,7 +4854,7 @@ mod tests {
         .expect_err("a failed sign-in fails the command");
         assert!(err.to_string().contains("`false` exited with"), "{err:#}");
 
-        // Nothing stale: nothing runs, and that is a success.
+        // With nothing stale, nothing runs, and `login` succeeds.
         let root = tempfile::tempdir()?;
         run_login(credential_engine(root.path(), vec![env_source("PATH")])?).await?;
         Ok(())
@@ -4866,7 +4877,7 @@ mod tests {
         }
     }
 
-    /// The table is what it was before it moved behind the TUI, byte for byte.
+    /// Pins the exact bytes of the table and of `--json`.
     #[test]
     fn the_status_table_renders_unchanged() -> anyhow::Result<()> {
         let mut cloud = row("//auth:cloud", State::NeedsSignIn, "exec(cloud)");
@@ -4900,11 +4911,10 @@ mod tests {
         Ok(())
     }
 
-    /// The case the user hit: a CLI whose login had ended handed back expired
-    /// material, and `status` said `ok`. `status` still runs no source, so an
-    /// `ok` it holds no material for says it was not checked — on its row,
-    /// in a line under the table, and as `material` in `--json` — and one
-    /// whose material the store holds says until when.
+    /// `status` runs no source, so it says `ok` for a CLI whose login has
+    /// ended. An `ok` with no material in the store therefore says that it was
+    /// not checked: on its row, in a line under the table, and as `material`
+    /// in `--json`. An `ok` whose material the store holds says until when.
     #[tokio::test]
     async fn status_says_whether_an_ok_was_checked() -> anyhow::Result<()> {
         async fn only_row(engine: &Arc<Engine>) -> anyhow::Result<Row> {
@@ -4933,7 +4943,7 @@ mod tests {
         let make = || stored_engine(root.path(), &present);
         let engine = make()?;
 
-        // Nothing held: the probe passed, and that is all.
+        // Nothing is held: only the probe passed.
         let row = only_row(&engine).await?;
         assert_eq!(row.state, State::Ok);
         assert_eq!(row.material, Some(Checked::NotChecked));
@@ -4950,8 +4960,8 @@ mod tests {
         assert_eq!(v["material"], "not_checked", "{v}");
         assert!(v.get("expires_at").is_none(), "{v}");
 
-        // Material a run left in the store, an hour from now: held, until
-        // then, and no footnote.
+        // A run left material in the store that expires in an hour. The row
+        // says held, with that expiry, and there is no footnote.
         let (expires_at, _) = acquired_elsewhere(make).await?;
         let row = only_row(&engine).await?;
         assert_eq!(row.material, Some(Checked::Held));
@@ -4965,8 +4975,8 @@ mod tests {
         let v = serde_json::to_value(&row)?;
         assert_eq!(v["material"], "held", "{v}");
 
-        // A held row beside a not-checked one: the footnote once, under the
-        // whole table.
+        // With a held row and one that is not checked, the footnote comes
+        // once, under the whole table.
         let mut unchecked = self::row("//auth:zz", State::Ok, "env(ZZ)");
         unchecked.material = Some(Checked::NotChecked);
         let table = render_status(&[row, unchecked], true)?;
@@ -4976,8 +4986,8 @@ mod tests {
             "{table}"
         );
 
-        // The held entry, once it has expired, is no longer held: the row
-        // reads not checked, with no expiry.
+        // An entry that has expired does not count as held: the row reads
+        // not checked, with no expiry.
         engine.advance_wall_clock(std::time::Duration::from_secs(2 * 3600));
         let row = only_row(&engine).await?;
         assert_eq!(
@@ -4998,11 +5008,11 @@ mod tests {
     }
 
     /// A source that needs credentials of its own is keyed under their keys,
-    /// each computed from its declaration: its stored entry is found and
-    /// reads `held`. One whose key is known only by acquiring, a target
-    /// source, reads `depends_on_parent` with what it depends on, even when
-    /// the store holds its material: status acquires nothing, so it never
-    /// guesses a hit.
+    /// each computed from its declaration, so its stored entry is found and
+    /// reads `held`. The key of a target source is known only by acquiring.
+    /// It reads `depends_on_parent` with what it depends on, even when the
+    /// store holds its material: `status` acquires nothing, so it does not
+    /// guess a hit.
     #[tokio::test]
     async fn status_finds_a_derived_entry_and_never_guesses_one_keyed_by_acquiring()
     -> anyhow::Result<()> {
@@ -5107,7 +5117,7 @@ mod tests {
         Ok(())
     }
 
-    /// An `env(var)` source that names `cred`: what makes its credential
+    /// An `env(var)` source that names `cred`, which makes its credential
     /// derived.
     fn env_source_needing(var: &str, cred: &str) -> Value {
         Value::Map(
@@ -5137,10 +5147,10 @@ mod tests {
         rows.iter().map(|r| r.addr.as_str()).collect()
     }
 
-    /// The user's ask: `status` lists root credentials, and a line under the
-    /// table counts the derived ones it leaves out; `--all` lists every one,
-    /// each saying in `--json` whether it is derived; a credential named by
-    /// its address is listed derived or not.
+    /// `status` lists root credentials, and a line under the table counts the
+    /// derived ones it leaves out. `--all` lists every one, and `--json` says
+    /// whether each is derived. A credential named by its address is always
+    /// listed.
     #[tokio::test]
     async fn status_lists_root_credentials_unless_all() -> anyhow::Result<()> {
         let root = tempfile::tempdir()?;
@@ -5210,8 +5220,8 @@ mod tests {
     }
 
     /// A derived credential that is not ok still fails the exit when it is
-    /// not listed, and the line under the table names it: otherwise a broken
-    /// derived credential would be silent.
+    /// not listed, and the line under the table names it. Otherwise nothing
+    /// would report a broken derived credential.
     #[tokio::test]
     async fn status_names_a_hidden_derived_credential_that_is_not_ok() -> anyhow::Result<()> {
         let root = tempfile::tempdir()?;
@@ -5298,7 +5308,7 @@ mod tests {
 
     /// An empty table says "none here" only when the walk reached everything;
     /// otherwise the incomplete-selection block is the answer. Under `--json`
-    /// a walk that left gaps leaves the list unclosed (D10).
+    /// a walk that left gaps leaves the list unclosed.
     #[test]
     fn an_empty_status_claims_none_only_for_a_complete_walk() -> anyhow::Result<()> {
         assert_eq!(
@@ -5352,8 +5362,7 @@ mod tests {
                 program: Some(ProgramFrom::HostPath),
             },
         ];
-        // The lines it printed before the kinds keep their text and order; the
-        // kinds follow each source's.
+        // The lines about the kinds come after each source's other lines.
         assert_eq!(
             render_explain(&token(), &steps)?,
             "//auth:token\n  \
@@ -5401,11 +5410,11 @@ mod tests {
         Ok(())
     }
 
-    /// D28: `explain --json` lists each remote cache whose `credential`
-    /// names the credential, from the engine's own cache set, with where it
-    /// stands in this process. Acquisition is lazy, so a fresh process
-    /// reports `not_bootstrapped`; a cache naming another credential, or
-    /// none, is left out.
+    /// `explain --json` lists each remote cache whose `credential` names the
+    /// credential, from the engine's own cache set, with where it stands in
+    /// this process. A cache credential is acquired only when the cache is
+    /// first used, so a fresh process reports `not_bootstrapped`. A cache
+    /// that names another credential, or none, is left out.
     #[tokio::test]
     async fn explain_json_shows_cache_credential_state() -> anyhow::Result<()> {
         let root = tempfile::tempdir()?;
@@ -5467,8 +5476,8 @@ mod tests {
         Ok(serde_json::from_slice(&out)?)
     }
 
-    /// An `exec` source the probe chooses, yielding `{"token": "t1"}`: under
-    /// a credential with a `ttl`, what it yields is stored.
+    /// An `exec` source the probe chooses, which yields `{"token": "t1"}`.
+    /// Under a credential with a `ttl`, what it yields is stored.
     fn stored_exec_source() -> Value {
         Value::Map(
             [
@@ -5486,8 +5495,8 @@ mod tests {
         )
     }
 
-    /// `//auth:token` from [`stored_exec_source`], living an hour, presented
-    /// through `present`.
+    /// `//auth:token` from [`stored_exec_source`], with a `ttl` of an hour,
+    /// presented through `present`.
     fn stored_engine(root: &std::path::Path, present: &Value) -> anyhow::Result<Arc<Engine>> {
         presenting_engine_with(
             root,
@@ -5497,10 +5506,10 @@ mod tests {
         )
     }
 
-    /// What a run in another process leaves: `//auth:token` acquired by a
-    /// second engine `make` builds on the same workspace, its material filed
-    /// in the store by acquisition itself. Its expiry and when it was
-    /// acquired, in unix seconds.
+    /// Does what a run in another process does: a second engine, which `make`
+    /// builds on the same workspace, acquires `//auth:token`, and that writes
+    /// the material to the store. Returns its expiry and when it was acquired,
+    /// in unix seconds.
     async fn acquired_elsewhere(
         make: impl FnOnce() -> anyhow::Result<Arc<Engine>>,
     ) -> anyhow::Result<(u64, u64)> {
@@ -5521,11 +5530,12 @@ mod tests {
         Ok((expires_at, acquired_at))
     }
 
-    /// R-D13: `explain --json` carries the refresh prediction and the expiry
-    /// for material the store holds: a presented file is rewritten ahead of
-    /// a ttl expiry, by the timer's lead; an environment-only presentation
-    /// is a snapshot, as no file carries the material. Nothing held, the
-    /// refresh is `not_predicted{nothing_held}` and the expiry absent.
+    /// `explain --json` carries the refresh prediction and the expiry for
+    /// material the store holds. A presented file is rewritten ahead of a
+    /// `ttl` expiry, by the timer's lead. A presentation with only environment
+    /// variables is a snapshot, because no file carries the material. With
+    /// nothing held, the refresh is `not_predicted{nothing_held}` and the
+    /// expiry is absent.
     #[tokio::test]
     async fn auth_explain_json_has_refresh_and_expiry() -> anyhow::Result<()> {
         let root = tempfile::tempdir()?;
@@ -5554,7 +5564,8 @@ mod tests {
         let (expires_at, _) = acquired_elsewhere(make).await?;
         let expires = rfc3339(expires_at).expect("rfc3339");
         let doc = explain_json(&engine).await?;
-        // An hour's life: the 60s skew margin plus the 5 min lead cap.
+        // For a lifetime of an hour, the lead is the 60 s skew margin plus
+        // the 5 min lead cap.
         let lead = 360;
         assert_eq!(
             doc["refresh"],
@@ -5616,9 +5627,9 @@ mod tests {
         }
     }
 
-    /// PV3: a render that failed is `not_predicted{render_failed}` from where
-    /// the material is held, and still reports the material's expiry, in
-    /// both forms; the `--json` document leaves the error's wording out.
+    /// A render that failed is `not_predicted{render_failed}` from where the
+    /// material is held, and still reports the material's expiry, in both
+    /// forms. The `--json` document leaves the error's wording out.
     #[test]
     fn a_failed_render_is_not_predicted_and_keeps_the_expiry() -> anyhow::Result<()> {
         let material = hplugin::credential::Material {
@@ -5660,9 +5671,9 @@ mod tests {
         Ok(())
     }
 
-    /// R-D13's text form: each prediction, phrased as one, names where the
-    /// material it was made from is held; nothing held and a failed render
-    /// say why there is none.
+    /// The refresh prediction in the text form. Each prediction is worded as a
+    /// prediction, and names where the material it was made from is held. With
+    /// nothing held, or after a failed render, the text says why there is none.
     #[test]
     fn the_explain_refresh_lines_render_unchanged() {
         let at = "2026-12-11T10:00:00+00:00";
@@ -5751,9 +5762,9 @@ mod tests {
         );
     }
 
-    /// Board E1: only an `exec` source with neither tools nor a runner is
-    /// explained as running from the host PATH; with tools the label names
-    /// them, and a runner owns its own PATH.
+    /// Only an `exec` source with neither tools nor a runner is explained as
+    /// running from the host PATH. With tools, the label names them, and a
+    /// runner has its own PATH.
     #[test]
     fn explain_names_the_host_path_only_for_an_exec_source_without_tools() -> anyhow::Result<()> {
         let exec = |extra: Vec<(&str, Value)>| -> anyhow::Result<SourceDecl> {
@@ -5864,10 +5875,10 @@ mod tests {
     }
 
     /// A session's clause over every combination a source can report: the
-    /// token's expiry known or not, renewable or not (an expired token that
-    /// cannot be renewed is still only its expiry: status does not judge
-    /// it), and the session's end known or not. The token's expiry is never
-    /// called the session's end.
+    /// token's expiry known or not, the token renewable or not, and the
+    /// session's end known or not. For an expired token that cannot be renewed,
+    /// `status` gives only the expiry and does not judge it. The token's expiry
+    /// is never called the session's end.
     #[test]
     fn a_session_renders_each_expiry_and_renewal() {
         let state = std::path::Path::new("/s/abc");
@@ -6001,12 +6012,12 @@ mod tests {
         Ok(Arc::new(engine))
     }
 
-    /// The user's shape: `deploy` (bash) uses the credential `clusterconf`,
-    /// whose source is the producer `_clusterconf` (bash), which uses `cloud`,
-    /// whose cloud-CLI-like source signs in. `login` and `logout` on either
-    /// bash target are refused, naming the credentials reached and which
-    /// sign in, and saying what to run instead; on a target that uses none,
-    /// saying so. Nothing is forgotten.
+    /// `deploy` (bash) uses the credential `clusterconf`. Its source is the
+    /// producer `_clusterconf` (bash), which uses `cloud`, whose source signs
+    /// in as a cloud CLI does. `login` and `logout` on either bash target are
+    /// refused. The refusal names the credentials reached and which sign in,
+    /// and says what to run instead. On a target that uses none, it says so.
+    /// Nothing is forgotten.
     #[tokio::test]
     async fn login_and_logout_on_a_target_name_the_credentials_it_uses() -> anyhow::Result<()> {
         let root = hcore::fsutil::tempdir()?;
@@ -6105,7 +6116,7 @@ mod tests {
         // Only cloud: logging it out drops the clusterconf made from it.
         assert_eq!(hints(&e), ["run `heph auth logout //tools:cloud`"]);
 
-        // The producer, named directly, as the user tried next.
+        // The producer, named directly.
         let e = refused_login(&engine, addr("//tools:_clusterconf")).await;
         assert_eq!(
             refusal(&e).to_string(),
@@ -6125,8 +6136,8 @@ mod tests {
         assert_eq!(refusal(&e).to_string(), plain);
         assert!(hints(&e).is_empty(), "{:?}", hints(&e));
 
-        // A producer whose definition does not resolve is said where it
-        // sits, not dropped.
+        // A producer whose definition does not resolve is reported in its
+        // place in the list, not dropped.
         let e = refused_login(&engine, addr("//tools:badctl")).await;
         let Ok(reached) = &refusal(&e).uses else {
             panic!("resolved: {e:#}");
@@ -6162,8 +6173,8 @@ mod tests {
         Ok(())
     }
 
-    /// The walk ends on a loop, listing the repeat once and not walking it:
-    /// two credentials whose sources need each other.
+    /// The walk ends on a loop, here two credentials whose sources need each
+    /// other. It lists the repeat once and does not walk it.
     #[tokio::test]
     async fn the_credentials_a_target_uses_end_on_a_loop() -> anyhow::Result<()> {
         let root = hcore::fsutil::tempdir()?;
@@ -6212,10 +6223,10 @@ mod tests {
         Ok(())
     }
 
-    /// A producer's credentials are those of its whole dependency closure,
-    /// as its key is: `clusterconf` is made by `_clusterconf`, which uses no
-    /// credential itself but depends on `_token`, which uses `cloud`, which
-    /// signs in. `login` and `logout` on the consumer name `cloud`.
+    /// A producer's credentials are those of its whole dependency closure, the
+    /// same ones its key folds in. Here `_clusterconf` makes `clusterconf`. It
+    /// uses no credential itself, but depends on `_token`, which uses `cloud`,
+    /// which signs in. `login` and `logout` on the consumer name `cloud`.
     #[tokio::test]
     async fn the_walk_follows_a_producers_dependency_closure() -> anyhow::Result<()> {
         let root = hcore::fsutil::tempdir()?;
@@ -6353,8 +6364,8 @@ mod tests {
                 .collect()
         };
 
-        // Eight credentials walked, the ninth said and not walked; the
-        // deepest walked one is the one to log out.
+        // Eight credentials are walked. The ninth is listed and not walked.
+        // The deepest one walked is the one to log out.
         let (r, hints) = refused("//p:deep").await?;
         let mut want: Vec<(usize, String, &str)> = (0..REACH_DEPTH)
             .map(|i| (i, format!("//chain:c{i}"), "credential"))
@@ -6370,8 +6381,8 @@ mod tests {
             )]
         );
 
-        // A source's credential that resolves to nothing: said in place, and
-        // the credential above it is the one to log out.
+        // A source's credential that resolves to nothing is listed in its
+        // place, and the credential above it is the one to log out.
         let (r, hints) = refused("//p:missing").await?;
         assert_eq!(
             shape(&r),
@@ -6401,8 +6412,8 @@ mod tests {
         assert_eq!(via, Some("target(//auth:cloud)"));
         assert_eq!(hints, ["run `heph auth logout //auth:cloud`"]);
 
-        // A producer two credentials share: its credentials walked once,
-        // the second time said as a repeat.
+        // The credentials of a producer that two credentials share are walked
+        // once. The second time they are listed as a repeat.
         let (r, hints) = refused("//p:shared").await?;
         assert_eq!(
             shape(&r),
@@ -6418,7 +6429,8 @@ mod tests {
         assert!(r.to_string().ends_with("uses //auth:cloud (above)"), "{r}");
         assert_eq!(hints, ["run `heph auth logout //auth:cloud`"]);
 
-        // A target whose own definition fails: said, and nothing to run.
+        // A target whose own definition fails: the refusal says so, and has
+        // no hint.
         let (r, hints) = refused("//p:broken").await?;
         assert!(r.uses.is_err(), "{:?}", r.uses);
         assert!(
@@ -6430,10 +6442,10 @@ mod tests {
         Ok(())
     }
 
-    /// `logout` with an address that names no credential forgets nothing,
-    /// and says which: a typo, a relative address resolved against another
-    /// package, a matcher. The same credential named twice, in two
-    /// spellings, is forgotten once; logging it out again says nothing was
+    /// `logout` with an address that names no credential forgets nothing, and
+    /// names that address. The cases are a typo, a relative address resolved
+    /// against another package, and a matcher. A credential named twice, in two
+    /// spellings, is forgotten once. Logging it out again says that nothing was
     /// cached.
     #[tokio::test]
     async fn logout_of_a_wrong_address_forgets_nothing() -> anyhow::Result<()> {
@@ -6638,8 +6650,8 @@ mod tests {
             rechoose: true,
         };
 
-        /// `login` on the line backend with `terminal`; with `json`, the
-        /// document goes to `json`'s file.
+        /// `login` on the line backend with `terminal`. With `json`, the
+        /// document goes to that file.
         async fn login(
             engine: &Arc<Engine>,
             wanted: Wanted,
@@ -6690,9 +6702,9 @@ mod tests {
                 .collect()
         }
 
-        /// `--force` over seven accounts behind one session is one device
-        /// code: `reauth` goes to the first login of the state only, and
-        /// `rechoose` to every one, so each account still makes its choice.
+        /// `--force` over seven accounts behind one session asks for one
+        /// device code. Only the first login of the state gets `reauth`. Every
+        /// login gets `rechoose`, so each account still makes its choice.
         #[tokio::test]
         async fn one_device_code_per_state() -> anyhow::Result<()> {
             let root = hcore::fsutil::tempdir()?;
@@ -6723,11 +6735,12 @@ mod tests {
             Ok(())
         }
 
-        /// A source that signs in itself and hands back material that had
-        /// already expired is signed in to again, with `reauth`: the session
-        /// it serves from is spent, however fresh it looks. Login's acquire
-        /// finds it, and so does the re-check under the state's lock, which
-        /// would otherwise answer "applies" and sign nobody in.
+        /// When a source that signs in itself hands back material that has
+        /// already expired, `login` signs in to it again, with `reauth`,
+        /// because its session is of no use even when it looks valid. The
+        /// acquire of `login` finds this, and so does the second check under
+        /// the state's lock. Without that, the second check would answer
+        /// "applies" and sign nobody in.
         #[tokio::test]
         async fn lapsed_material_signs_in_again_with_reauth() -> anyhow::Result<()> {
             let root = hcore::fsutil::tempdir()?;
@@ -6752,8 +6765,9 @@ mod tests {
             Ok(())
         }
 
-        /// A sign-in whose session still serves lapsed material fails
-        /// `login`, and asks for no further `heph auth login`.
+        /// When the session still serves expired material after a sign-in,
+        /// `login` fails, and the error does not ask for another `heph auth
+        /// login`.
         #[tokio::test]
         async fn lapsed_material_that_survives_reauth_fails_login() -> anyhow::Result<()> {
             let root = hcore::fsutil::tempdir()?;
@@ -6779,9 +6793,9 @@ mod tests {
             Ok(())
         }
 
-        /// `--rechoose` re-asks the stored choice and signs nobody in again:
-        /// `rechoose` without `reauth`, and the new answer is what status
-        /// reports.
+        /// `--rechoose` asks the stored choice again and signs nobody in
+        /// again: the login gets `rechoose` without `reauth`. `status` then
+        /// reports the new answer.
         #[tokio::test]
         async fn rechoose_flag_does_not_reauth() -> anyhow::Result<()> {
             let root = hcore::fsutil::tempdir()?;
@@ -6853,10 +6867,10 @@ mod tests {
             Ok(())
         }
 
-        /// `status` before and after a sign-in: the probe's reason and the
-        /// command while signed out; then what was signed in to, each choice
-        /// and where it came from, whether the token refreshes, and the
-        /// state, in the table and in `--json`.
+        /// `status` before and after a sign-in, in the table and in `--json`.
+        /// While signed out, it gives the probe's reason and the command.
+        /// After the sign-in, it gives what was signed in to, each choice and
+        /// where it came from, whether the token refreshes, and the state.
         #[tokio::test]
         async fn auth_status_shows_sign_in() -> anyhow::Result<()> {
             let root = hcore::fsutil::tempdir()?;
@@ -6921,9 +6935,9 @@ mod tests {
             Ok(())
         }
 
-        /// A sign-in state whose status cannot be read is said in the row,
-        /// with why, rather than read as signed out: a line under the row,
-        /// and `sign_in_error` in `--json`.
+        /// A sign-in state that cannot be read does not count as signed out.
+        /// The reason is a line under the row, and `sign_in_error` in
+        /// `--json`.
         #[tokio::test]
         async fn status_says_when_a_sign_in_state_cannot_be_read() -> anyhow::Result<()> {
             let root = hcore::fsutil::tempdir()?;
@@ -6959,11 +6973,11 @@ mod tests {
             Ok(())
         }
 
-        /// Each place a choice's answer comes from, and two sessions: `a`
-        /// declares its role, `b` was asked at the terminal, both in session
-        /// `s1`; `c` has the only option, in `s2`. The sessions are numbered 1
-        /// and 2 in order of first use, and a token that cannot be renewed
-        /// says when it expires and nothing more.
+        /// Each place a choice's answer comes from, and two sessions. In
+        /// session `s1`, `a` declares its role and `b` was asked at the
+        /// terminal. In `s2`, `c` has only one option. The sessions are
+        /// numbered 1 and 2 in order of first use. For a token that cannot be
+        /// renewed, the text says only when it expires.
         #[tokio::test]
         async fn status_numbers_each_session_and_says_where_each_choice_came_from()
         -> anyhow::Result<()> {
@@ -7052,10 +7066,10 @@ mod tests {
             Ok(())
         }
 
-        /// Three accounts sharing session `s1`, two signed in and one never:
-        /// each row reports its own account and its own stored role (or none
-        /// chosen), never the last sign-in's, and the session they share is
-        /// printed once, naming who uses it.
+        /// Three accounts share session `s1`; two were signed in and one never
+        /// was. Each row reports its own account and its own stored role (or
+        /// that none is chosen), never those of the last sign-in. The session
+        /// is printed once, with the credentials that use it.
         #[tokio::test]
         async fn status_reports_each_credentials_own_account_and_the_shared_session_once()
         -> anyhow::Result<()> {
@@ -7131,9 +7145,9 @@ mod tests {
             Ok(())
         }
 
-        /// No terminal and two roles: `login --json` reports the choice as
-        /// fields (the variable that answers it, the options), still tries
-        /// the other credentials, closes the list, and fails.
+        /// With no terminal and two roles, `login --json` reports the choice
+        /// as fields (the variable that answers it, the options). It still
+        /// tries the other credentials, closes the list, and fails.
         #[tokio::test]
         async fn choice_unavailable_reaches_json_as_fields() -> anyhow::Result<()> {
             let root = hcore::fsutil::tempdir()?;
@@ -7190,8 +7204,8 @@ mod tests {
             Ok(())
         }
 
-        /// Ctrl-C at the prompt ends the login as a cancel, which `main`
-        /// exits 130 with.
+        /// Ctrl-C at the prompt ends the login as a cancel, for which `main`
+        /// exits with 130.
         #[tokio::test]
         async fn cancel_at_the_prompt_is_a_cancel() -> anyhow::Result<()> {
             let root = hcore::fsutil::tempdir()?;
@@ -7201,7 +7215,7 @@ mod tests {
                 &control,
                 vec![("//auth:a", vec![account("s1", "111", &["dev", "ops"])])],
             )?;
-            // No answers: the prompt waits, as a human who never types.
+            // With no answers, the prompt waits, as for a human who never types.
             let terminal = Arc::new(ScriptedTerminal::tty(&[]));
             let running = tokio::spawn(enclose::enclose!((engine, terminal) async move {
                 login(&engine, one("//auth:a"), PLAIN, terminal, None).await
@@ -7219,9 +7233,9 @@ mod tests {
             Ok(())
         }
 
-        /// `logout --all` clears the store and removes every sign-in state,
-        /// and its record always carries the state root, even when nothing
-        /// was there, and no `credentials`.
+        /// `logout --all` clears the store and removes every sign-in state.
+        /// Its record always carries the state root, even when nothing was
+        /// there, and its `credentials` is empty.
         #[tokio::test]
         async fn logout_signs_out_and_reports_the_state_root() -> anyhow::Result<()> {
             let root = hcore::fsutil::tempdir()?;
@@ -7340,7 +7354,8 @@ mod tests {
                     format!("//auth:a: signed out of fake.account ({dir})"),
                 ]
             );
-            // What a removed state means is said once, after the lines.
+            // The note on what a removed state means comes once, after the
+            // lines.
             assert!(
                 signed_out_note(&record).is_some_and(|n| n.contains("per user")),
                 "{:?}",
@@ -7365,7 +7380,7 @@ mod tests {
         }
 
         /// Logging out a credential forgets what was derived under it, and
-        /// the line and `--json` name each derived credential; what was
+        /// the line and `--json` name each derived credential. What was
         /// derived under another credential stays.
         #[tokio::test]
         async fn logout_names_the_credentials_derived_under_it() -> anyhow::Result<()> {
@@ -7431,11 +7446,12 @@ mod tests {
             Ok(())
         }
 
-        /// A state is a session, not a credential: logging out one account
-        /// signs out every other account behind the same session, and keeps
-        /// their stored entries (keyed under the generation now gone, so
-        /// never served). Two credentials named that share it remove it
-        /// once, and the second says whose state it was.
+        /// A state is a session, not a credential, so logging out one account
+        /// signs out every other account behind the same session. The stored
+        /// entries of the others stay, but are never served, because their key
+        /// holds the generation of the removed state. When two credentials
+        /// named share a state, it is removed once, and the second one's line
+        /// says whose state it was.
         #[tokio::test]
         async fn logout_of_a_shared_state_signs_out_every_credential_using_it() -> anyhow::Result<()>
         {
@@ -7504,9 +7520,9 @@ mod tests {
             Ok(())
         }
 
-        /// An address that is no credential is refused the way `login`
-        /// refuses it, and before anything is forgotten: the credential
-        /// named beside it keeps its entry and its sign-in.
+        /// `logout` refuses an address that is not a credential as `login`
+        /// does, and before anything is forgotten: the credential named beside
+        /// it keeps its entry and its sign-in.
         #[tokio::test]
         async fn logout_refuses_a_target_that_is_not_a_credential() -> anyhow::Result<()> {
             let root = hcore::fsutil::tempdir()?;
@@ -7542,9 +7558,9 @@ mod tests {
             Ok(())
         }
 
-        /// A logout of two credentials whose second fails part way still
-        /// says what it did to the first: each line is handed on as it
-        /// happens, not once every credential is done.
+        /// When a logout of two credentials fails on the second, it still says
+        /// what it did to the first: each line is printed as it happens, not
+        /// once every credential is done.
         #[tokio::test]
         async fn logout_says_what_it_did_before_a_later_credential_fails() -> anyhow::Result<()> {
             let root = hcore::fsutil::tempdir()?;
@@ -7565,8 +7581,8 @@ mod tests {
                 None,
             )
             .await?;
-            // //auth:b's state lock cannot be taken: a directory sits where
-            // its lock file goes.
+            // The state lock of `//auth:b` cannot be taken: there is a
+            // directory at the path of its lock file.
             let b = hmodel::htaddr::parse_addr("//auth:b")?;
             let spec = Arc::clone(&engine).get_spec(engine.new_state(), &b).await?;
             let def = parse_for_fetch(&spec)?;
@@ -7612,8 +7628,8 @@ mod tests {
         }
 
         /// A line that cannot be printed (stdout closed: EPIPE) does not stop
-        /// a logout halfway: every credential is still forgotten and signed
-        /// out, and the first write error is the command's, after the work.
+        /// a logout: every credential is still forgotten and signed out. The
+        /// command returns the first write error after the work.
         #[tokio::test]
         async fn logout_finishes_when_its_lines_cannot_be_printed() -> anyhow::Result<()> {
             let root = hcore::fsutil::tempdir()?;

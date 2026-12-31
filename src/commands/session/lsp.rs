@@ -1,8 +1,8 @@
 //! The BUILD-file LSP's view of the sessions (`LspSessions`): what
 //! `heph tool build-lsp` injects, over the same [`SessionSource`] and row
-//! builder `heph session list` uses. It only reads (I10): a stat of each
-//! session's files, a probe of a lock the poller asks about, then `list` and
-//! `snapshot` through the source, never the event log and never
+//! builder `heph session list` uses. It only reads: a stat of each session's
+//! files, a probe of a lock the poller asks about, then `list` and `snapshot`
+//! through the source. It never reads the event log and never writes
 //! `inflight.request`.
 
 use std::io;
@@ -101,8 +101,8 @@ impl LspSessions for SessionsForLsp {
         Ok(out)
     }
 
-    /// By the probe every viewer in this crate uses (docs/SESSIONS.md). A
-    /// probe that fails reads as not held: the read it gates finds the
+    /// Uses the same probe as every viewer in this crate (docs/SESSIONS.md).
+    /// A probe that fails reads as not held. The read it gates finds the
     /// session not live either way, and a later probe that succeeds reads it
     /// again.
     fn lock_held(&self, id: &str) -> bool {
@@ -133,9 +133,9 @@ fn stamp(path: &Path) -> Option<SessionFileStamp> {
     })
 }
 
-/// One session as the editor shows it. Live only while the owner holds the
-/// lock, has not written its end, and its `status.json` (when there is one)
-/// reads: a crashed session, and a torn snapshot, end its progress.
+/// One session as the editor shows it. It is live only while the owner holds
+/// the lock, has not written its end, and its `status.json` (when there is
+/// one) can be read. So a crashed session or a torn snapshot ends its progress.
 fn view(e: &SessionEntry) -> LspSession {
     let status = e.status.as_ref();
     let live = e.live && !e.status_unreadable && status.is_none_or(|s| s.end.is_none());

@@ -195,7 +195,7 @@ mod tests {
             ("exclude_provider".to_string(), "go".to_string()),
         ]);
         let m = build_matcher(&args).expect("matcher should build");
-        // Built purely from the expr — Label only.
+        // Built from the expr alone.
         assert!(matches!(m, Matcher::Label(_)));
     }
 

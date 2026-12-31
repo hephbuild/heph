@@ -133,7 +133,7 @@ impl PluginSweep {
 
 /// The store sweep `tool gc` runs: every stored asset no plugin of this
 /// workspace references and unused for 30 days goes, then the URL-keyed dylib
-/// cache heph kept before the store. Resolving the referenced keys reads each
+/// cache that an older heph left behind. Resolving the referenced keys reads each
 /// manifest (a `url:` one from the store) and fetches nothing else.
 fn sweep_plugin_store(
     load: &crate::engine::PluginLoad,
@@ -142,7 +142,7 @@ fn sweep_plugin_store(
     now: std::time::SystemTime,
 ) -> anyhow::Result<PluginSweep> {
     let removal = load.gc(plugins, root, now)?;
-    // Nothing reads the old cache any more. Never fatal: reclaiming it is an
+    // Only an older heph reads that cache. Never fatal: reclaiming it is an
     // optimization.
     match crate::engine::remove_legacy_plugin_cache() {
         Ok(removed) => tracing::debug!(removed, "removed the old plugin cache"),
@@ -200,15 +200,13 @@ impl App for GcApp {
             .await;
         tracing::debug!(?failures, "swept failure slots");
 
-        // Scratch caches are swept here too, because nothing else bounds them:
-        // they are keyed by a declaration rather than by an input hash, so there
-        // is no `hashin` to age out and no `cache.history` to trim against. A
-        // sweep that only reclaimed target revisions would leave the one part of
-        // the store that grows without limit.
+        // Scratch caches are swept here too, because nothing else bounds them.
+        // They are keyed by a declaration, not by an input hash, so there is no
+        // `hashin` to age out and no `cache.history` to trim against.
         //
-        // Reported separately and never fatal — reclaiming scratch is an
-        // optimization, and failing a GC because one directory would not be
-        // removed would be a worse outcome than leaving it.
+        // Reported separately and never fatal: reclaiming scratch is an
+        // optimization, and leaving one directory is better than failing the
+        // whole GC.
         let scratch = match self
             .engine
             .scratch_sweep(self.scratch_max_bytes, self.scratch_max_age)
@@ -279,7 +277,7 @@ async fn execute_async(
             tracing::warn!(error = %format!("{err:#}"), "sweeping the plugin store");
         })
         .ok();
-    // Under the output flags stdout carries the record alone (I1).
+    // Under the output flags stdout carries the record alone.
     let interactive = tui::should_use_tui(global.no_tui) && !_args.out.enabled();
     let app = GcApp {
         engine,

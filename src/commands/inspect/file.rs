@@ -1,6 +1,6 @@
 //! `inspect file`: the targets attached to one file, and the command each
-//! one runs, from [`Engine::file_targets`], the resolver the editor's lenses
-//! use too (I8).
+//! one runs. Both come from [`Engine::file_targets`], which the editor's
+//! lenses use too, so the CLI and the editor cannot disagree.
 
 use crate::tui::session::SessionSlot;
 use std::fmt::Write as _;
@@ -250,7 +250,8 @@ fn empty_hint(ft: &FileTargets) -> String {
 }
 
 /// `--explain`'s text: the owners, each target's reason, each pattern's
-/// count, and, when rows are entrypoints, what CI runs instead (E3).
+/// count, and, when rows are entrypoints, the cached targets that CI may run
+/// instead.
 fn render_explain(ft: &FileTargets, explain: &Explain) -> Result<String, std::fmt::Error> {
     let mut out = String::from("explain:\n");
     let owners: Vec<String> = explain

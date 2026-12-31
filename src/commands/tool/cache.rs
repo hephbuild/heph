@@ -1,4 +1,4 @@
-//! `heph tool cache …` — remote cache maintenance subcommands.
+//! `heph tool cache …`: remote cache maintenance subcommands.
 
 use anyhow::Context;
 use std::io::Write;

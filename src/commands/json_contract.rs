@@ -2,18 +2,18 @@
 //!
 //! A leaf command opts into `--json`/`--fields`/`--jq` by flattening
 //! `output::JsonArgs` (or `output::DocArgs`), which puts the clap group
-//! `output` on it. Every leaf that does not is on [`NO_JSON`], with the reason,
-//! and the tests here walk the clap tree, hidden commands included, so a new
-//! command is one or the other. Adding a command to the list is a reviewed
-//! decision (the spec's "Accepted exemptions").
+//! `output` on it. Every leaf that does not is on [`NO_JSON`], with the reason.
+//! The tests here walk the clap tree, hidden commands included, so a new
+//! command is one or the other. Adding a command to the list is a decision for
+//! review.
 
 /// How a command without a JSON form refuses the output flags.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Refusal {
     /// It has none of the flags, so clap rejects each one with exit 2.
     NoFlags,
-    /// Its trailing arguments are somebody else's (an applet's argv, a removed
-    /// command's rest): an output flag is one of them, never parsed as heph's.
+    /// Its trailing arguments are not heph's (an applet's argv, what follows a
+    /// removed command): an output flag is one of them, never parsed as heph's.
     Swallowed,
     /// It opts in for one mode only. In the other, a `requires` or
     /// `conflicts_with` on the `output` group refuses the flags with exit 2:
@@ -128,8 +128,9 @@ pub fn opted_in(leaf: &clap::Command) -> bool {
     leaf.get_groups().any(|g| g.get_id() == "output")
 }
 
-/// The field table of an opted-in leaf, read from its own `--fields` parser:
-/// `None` for a leaf with no `--fields` (D11's always-JSON documents).
+/// The field table of an opted-in leaf, read from its own `--fields` parser.
+/// `None` for a leaf with no `--fields`: a command that always prints one JSON
+/// document (`output::DocArgs`).
 pub fn field_table(leaf: &clap::Command) -> Option<&'static [output::Field]> {
     let fields = leaf.get_arguments().find(|a| a.get_id() == "fields")?;
     // Parse `--fields help` with that one argument, so none of the leaf's
@@ -185,10 +186,10 @@ fn without_output_flags(argv: &[std::ffi::OsString]) -> Option<Vec<std::ffi::OsS
     removed.then_some(kept)
 }
 
-/// `err` with a tip naming what to use instead, when it refuses an output
-/// flag on a command of [`NO_JSON`]: `heph log --json` says why `log` has no
-/// JSON form, not only that `--json` is unexpected. Any other error comes
-/// back as it was; the kind, and so the exit code (2), never changes.
+/// Adds a tip to `err` when it refuses an output flag on a command of
+/// [`NO_JSON`]. `heph log --json` then says why `log` has no JSON form and what
+/// to use instead, not only that `--json` is unexpected. Any other error comes
+/// back unchanged. The kind, and so the exit code (2), never changes.
 ///
 /// The flags are the refused part when clap names one as the unexpected
 /// argument, or when `argv` without them parses (`tool build-lsp --json`
@@ -311,8 +312,8 @@ mod tests {
         assert!(problems.is_empty(), "{}", problems.join("\n"));
     }
 
-    /// I2: on a command that has not opted in, each output flag fails to
-    /// parse, and clap's error exits 2 (`main` calls `e.exit()`).
+    /// On a command that has not opted in, each output flag fails to parse,
+    /// and clap's error exits 2 (`main` calls `e.exit()`).
     #[test]
     fn output_flags_rejected_where_not_opted_in() {
         let cli = cli_command();
@@ -369,9 +370,9 @@ mod tests {
         assert!(checked >= 15, "{checked}");
     }
 
-    /// The hint is only for an output flag a [`NO_JSON`] command refuses:
-    /// another unknown flag there, a near-miss flag name, or another mistake
-    /// beside an output flag is clap's error alone.
+    /// The hint is only for an output flag that a [`NO_JSON`] command refuses.
+    /// Another unknown flag, a flag name that is almost right, or another
+    /// mistake beside an output flag gets clap's error alone.
     #[test]
     fn no_json_hint_only_for_output_flags() {
         let cli = cli_command();
@@ -610,10 +611,9 @@ mod tests {
             "KeyedReason" => Derived(crate::engine::key_record::KeyedReason::__OUTPUT_SHAPE),
             "SkippedGroup" => Derived(crate::engine::key_record::SkippedGroup::__OUTPUT_SHAPE),
             "KeySkipReason" => Derived(crate::engine::key_record::KeySkipReason::__OUTPUT_SHAPE),
-            // `hcore::events`', which cannot derive `output::Shape` either:
-            // its `serde` names.
-            // `run --json`'s `credential_refresh` (O-R7): `hcore::events`'
-            // refresh types, their `serde` names.
+            // The types of `credential_refresh` in `run --json`. The ones from
+            // `hcore::events` cannot derive `output::Shape`, so their `serde`
+            // names are written here.
             "CredentialRefreshEntry" => {
                 Derived(crate::commands::run_json::CredentialRefreshEntry::__OUTPUT_SHAPE)
             }
@@ -856,16 +856,17 @@ mod tests {
             .and_then(|n| n.trim().parse().ok())
     }
 
-    /// I3: every JSON path ever shipped is still there with its kind, tier
-    /// and default membership, and every path there is in the snapshot. A
-    /// path is a field, or a key of a type nested in one (`sources[].addr`),
-    /// and each value of a string enum is a line of its own. Run with
-    /// `HEPH_UPDATE_FIELD_SNAPSHOT=1` to add new paths: the update only adds
-    /// lines, so a removed or changed path keeps failing until a human
-    /// deletes its line, in review. The header pins `output::OUTPUT_CONTRACT`:
-    /// only a contract bump may drop lines, and the update then rewrites the
-    /// file from scratch. `inspect spec`, `inspect def` and `tool
-    /// config-schema` have no `--fields` and are not in it (D11).
+    /// Every JSON path shipped within a contract stays, with its kind, its
+    /// tier and whether it is a default field. Every current path is in the
+    /// snapshot. A path is a field, or a key of a type nested in one
+    /// (`sources[].addr`), and each value of a string enum has its own line.
+    ///
+    /// Run with `HEPH_UPDATE_FIELD_SNAPSHOT=1` to add new paths. The update
+    /// only adds lines, so a removed or changed path keeps failing until a
+    /// person deletes its line, in review. The header pins
+    /// `output::OUTPUT_CONTRACT`: only a contract bump may drop lines, and the
+    /// update then rewrites the whole file. `inspect spec`, `inspect def` and
+    /// `tool config-schema` have no `--fields`, so they are not in it.
     #[test]
     fn field_tables_snapshot() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(SNAPSHOT);
@@ -893,7 +894,7 @@ mod tests {
             let mut out = format!(
                 "# contract {}\n\
                  # Every JSON path of every `--json` record: command, path, kind, tier, default.\n\
-                 # A line is never removed or changed within a contract (I3); `HEPH_UPDATE_FIELD_SNAPSHOT=1` only adds.\n\
+                 # A line is never removed or changed within a contract; `HEPH_UPDATE_FIELD_SNAPSHOT=1` only adds.\n\
                  # A contract bump may drop or change lines; docs/JSON_OUTPUT.md lists each change (\"Migrating from contract N\").\n",
                 output::OUTPUT_CONTRACT
             );
@@ -912,7 +913,7 @@ mod tests {
         let gone: Vec<&String> = shipped.difference(&current).collect();
         assert!(
             gone.is_empty(),
-            "shipped fields renamed, removed, retyped or re-tiered (I3; add a new \
+            "shipped fields renamed, removed, retyped or re-tiered (add a new \
              field instead):\n{}",
             gone.iter()
                 .map(|l| l.as_str())
@@ -930,15 +931,19 @@ mod tests {
         );
     }
 
-    /// Contract 2 (error reporting, D5): `run` lost `blocked_by` and the
-    /// `"blocked"` outcome, gained `"skipped"`, and the fields a culprit
-    /// carries are nullable where a record may lack them (a source file that
-    /// did not evaluate has no `addr`; a target with no requested root above
-    /// it has no `root`, `more` or `path`; `root` and `root_file` are each
-    /// null when the culprit is the other kind). `inspect failure` describes a slot
-    /// that may hold no record of its target. Checked over the committed
-    /// snapshot and over the tables it is generated from, so neither side can
-    /// drift back to contract 1 alone.
+    /// How contract 2 differs from contract 1. `run` has no `blocked_by` and no
+    /// `"blocked"` outcome, and has `"skipped"`. The fields a culprit carries
+    /// are nullable where a record may lack them:
+    ///
+    /// - a source file that did not evaluate has no `addr`;
+    /// - a target with no requested root above it has no `root`, `more` or
+    ///   `path`;
+    /// - `root` and `root_file` are each null when the culprit is the other
+    ///   kind.
+    ///
+    /// `inspect failure` describes a slot that may hold no record of its
+    /// target. The test checks the committed snapshot and the tables it is
+    /// generated from, so neither can go back to contract 1 alone.
     #[test]
     fn json_contract_2_snapshot() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(SNAPSHOT);
@@ -1006,8 +1011,8 @@ mod tests {
                     "{source}: `{cmd} {field}` is not nullable: {ks:?}"
                 );
             }
-            // A failure's facts (D5, PR 4), from the record its box is drawn
-            // from: null, empty or false on every other record.
+            // A failure's facts, from the record its box is drawn from. They
+            // are null, empty or false on every other record.
             for (field, kind) in [
                 ("stage", "string?"),
                 ("stage", "\"eval\""),
@@ -1056,9 +1061,9 @@ mod tests {
                 ("family_unbound", "object?"),
                 ("family_unbound.missing", "[string]"),
                 ("family_unbound.attach", "[string]"),
-                // What failed after the exit, typed (U44), on the slot's
-                // object: `inspect failure`'s own keys below.
-                // Each why is an error chain, a frame per error.
+                // What failed after the exit, on the slot's object. `inspect
+                // failure` has the same facts as its own keys, below.
+                // `not_kept` and `detail` are error chains, one entry per error.
                 ("failure.not_kept", "[string]?"),
                 ("failure.fixes_not_written", "object?"),
                 ("failure.fixes_not_written.cause", "\"moved_source\""),
@@ -1161,7 +1166,7 @@ mod tests {
         assert_eq!(hand, serde);
     }
 
-    /// I4: the default set adds no resolved or built work.
+    /// Printing the default fields never makes heph resolve or build more.
     #[test]
     fn default_fields_are_free() {
         for (path, leaf) in leaves(&cli_command()) {

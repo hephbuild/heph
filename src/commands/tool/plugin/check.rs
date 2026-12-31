@@ -1,8 +1,10 @@
-//! `heph tool plugin check <name|dir|manifest|url>`: everything `pack` checks
-//! (except that a key this heph does not know is not refused, as a load
-//! ignores it; a kind of component is listed as skipped), the platforms each
-//! asset covers, then the plugin loaded into a throwaway engine, what its
-//! connection is like, and every module of a Starlark plugin evaluated.
+//! `heph tool plugin check <name|dir|manifest|url>`: checks what `pack` checks
+//! and lists the platforms each asset covers. Then it loads the plugin into a
+//! throwaway engine, says what its connection is like, and evaluates every
+//! module of a Starlark plugin.
+//!
+//! Unlike `pack`, it does not refuse a key this heph does not know, as a load
+//! ignores it. An unknown kind of component is listed as skipped.
 
 use std::io::Write as _;
 use std::path::Path;
@@ -438,8 +440,8 @@ async fn load_and_evaluate(
     }
     checked.loaded(&engine);
     // The check reads and writes no remote cache, and its workspace
-    // configures none: tolerate a missing backend as every command that
-    // uses no cache does (D23).
+    // configures none: tolerate a missing backend, as every command that
+    // uses no cache does.
     engine
         .finish_remote_caches(crate::engine::MissingBackend::Skip)
         .context("building the check's remote caches")?;

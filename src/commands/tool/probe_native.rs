@@ -1,9 +1,11 @@
 //! `heph tool probe-native <library>` (hidden): what a built plugin library
-//! reports, as JSON `{"requires": {"protocol": [1, 1]}, "kinds": [...]}`, for
-//! the author of a native plugin, who writes both in its manifest, and for
-//! `heph-bench`. The library is loaded through `core.native`'s own loader, outside any workspace,
-//! so what heph would not load is an error here, a library from before heph's
-//! plugin protocol among it. `HEPH_PROTOCOL_*` changes nothing.
+//! reports, as JSON `{"requires": {"protocol": [1, 1]}, "kinds": [...]}`. The
+//! author of a native plugin writes both in its manifest. `heph-bench` uses the
+//! command too.
+//!
+//! `core.native`'s own loader loads the library, outside any workspace. So a
+//! library that heph would not load is an error here, for example one built
+//! before heph's plugin protocol. `HEPH_PROTOCOL_*` changes nothing.
 
 use std::io::Write as _;
 use std::path::PathBuf;
@@ -35,8 +37,8 @@ pub fn execute(args: &Args) -> anyhow::Result<()> {
 async fn probe(library: PathBuf, options: Options) -> anyhow::Result<()> {
     let library = std::path::absolute(&library)
         .with_context(|| format!("resolving {}", library.display()))?;
-    // A throwaway workspace: the library's `create` is handed a root and a
-    // home, and must not touch the caller's.
+    // A temporary workspace: the library's `create` gets a root and a home, and
+    // must not touch the caller's.
     let dir = hcore::fsutil::tempdir().context("creating the probe workspace")?;
     let root = dir.path().to_path_buf();
     let home = HomeDir::resolve(&root, None).context("resolving the probe home")?;

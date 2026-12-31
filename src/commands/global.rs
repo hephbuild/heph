@@ -129,9 +129,9 @@ pub fn apply_resource_overrides(
 
 /// Parse `--stall-notice`: a duration, or `off` to disable.
 ///
-/// Zero is the "off" sentinel rather than `Option`, because clap reads a field of
-/// type `Option<T>` as "this flag is optional" and expects the parser to yield
-/// `T` — returning an `Option` from the parser panics at access time.
+/// Zero means "off". The field cannot be an `Option`: clap reads a field of type
+/// `Option<T>` as "this flag is optional" and expects the parser to yield `T`.
+/// A parser that returns an `Option` panics when the value is read.
 fn parse_stall_notice(s: &str) -> Result<std::time::Duration, String> {
     if matches!(s.trim(), "off" | "none") {
         return Ok(std::time::Duration::ZERO);
@@ -239,9 +239,9 @@ pub struct GlobalOptions {
 
 impl GlobalOptions {
     /// The command line's pool capacities: every `--resource`, plus `-j` as
-    /// `cpu`. A pool given twice — `-j 4 --resource cpu=8`, or `--resource`
-    /// twice for one pool — is an error rather than "last wins": the two
-    /// spellings have no order between them that the user would agree on.
+    /// `cpu`. A pool given twice is an error, not "last wins": for example
+    /// `-j 4 --resource cpu=8`, or `--resource` twice for one pool. No order
+    /// between the two spellings would be obvious to the user.
     pub fn resource_overrides(&self) -> anyhow::Result<ResourceOverrides> {
         let jobs = self.jobs.as_ref().map(|value| RawCapacity {
             value: value.clone(),
@@ -280,10 +280,10 @@ impl GlobalOptions {
     }
 }
 
-/// The global build flags on a command that builds nothing (`log`, `version`):
-/// still accepted, for one release, but hidden from its `--help`, ignored, and
-/// each one given named in a warning (D7). Refusing them at once would turn a
-/// script's exit 0 into clap's 2.
+/// The global build flags on a command that builds nothing (`log`, `version`).
+/// Such a command accepts them for one release, but ignores them and hides them
+/// from its `--help`. A warning names each one given. Without this, a script
+/// that passes one would get clap's exit code 2 instead of 0.
 ///
 /// Flattened into the command's args, it defines a hidden copy of every
 /// [`GlobalOptions`] flag under the same id. clap's global propagation skips
@@ -370,9 +370,9 @@ mod tests {
         assert!(parse(&["heph", "--keep-failed-sandboxes"]).keep_failed_sandboxes);
     }
 
-    /// D7: a build flag on `log` or `version` parses before or after the
-    /// subcommand, is reported as given, and is gone from the command's help,
-    /// while `run` keeps taking and showing it.
+    /// A build flag on `log` or `version` parses before or after the
+    /// subcommand, is reported as given, and is not in the command's help.
+    /// `run` takes it and shows it.
     #[test]
     fn build_flags_on_log_and_version_are_hidden_and_reported() {
         use crate::commands::Commands;
@@ -462,8 +462,8 @@ mod tests {
     }
 
     /// A command's `--help` lists its own flags under `Options:` and the global
-    /// ones apart, under an execution and a debug heading — at the top level
-    /// and on a subcommand, in short and long help alike.
+    /// ones apart, under an execution and a debug heading. This holds at the top
+    /// level and on a subcommand, in short and long help.
     #[test]
     fn help_groups_global_flags_apart_from_the_commands_own() {
         let cli = crate::commands::gendocs::cli_command();

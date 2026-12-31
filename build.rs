@@ -2,21 +2,21 @@
 //!
 //! With the default `fuse-sandbox` feature, `fuser` links libfuse on macOS
 //! (there is no pure-Rust mount path there). A normal link makes
-//! `/usr/local/lib/libfuse.2.dylib` a hard dependency: dyld aborts the whole
-//! process at launch if it is missing — before any config or `support_check`
-//! runs. Emitting `-weak-lfuse` turns it into an `LC_LOAD_WEAK_DYLIB`: dyld
-//! tolerates the dylib being absent and binds its symbols to null. Those
-//! symbols are only ever called behind the runtime `support_check` gate (which
-//! requires macFUSE present), so a null is never dereferenced.
+//! `/usr/local/lib/libfuse.2.dylib` a hard dependency. If it is missing, dyld
+//! aborts the process at launch, before any config or `support_check` runs.
+//! `-weak-lfuse` makes it an `LC_LOAD_WEAK_DYLIB`: dyld accepts that the dylib
+//! is absent and binds its symbols to null. heph calls those symbols only after
+//! the runtime `support_check`, which requires macFUSE, so it never calls a
+//! null.
 //!
-//! Linux FUSE is pure-Rust with no libfuse link, so nothing is emitted there.
+//! Linux FUSE is pure Rust with no libfuse link, so nothing is emitted there.
 //!
-//! Also detects whether this build carries frame pointers, for `--pprof-cpu`
-//! (see [`frame_pointers`]).
+//! This script also detects whether the build keeps frame pointers, for
+//! `--pprof-cpu` (see [`frame_pointers`]).
 fn main() {
     println!("cargo::rerun-if-changed=build.rs");
     let macos = std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos");
-    // Only when libfuse is actually linked (the only config that links it).
+    // Only this feature links libfuse.
     let fuse = std::env::var_os("CARGO_FEATURE_FUSE_SANDBOX").is_some();
     if macos && fuse {
         println!("cargo::rustc-link-arg=-weak-lfuse");
@@ -29,24 +29,22 @@ fn main() {
 ///
 /// `--pprof-cpu` walks that chain from its `SIGPROF` handler (`src/pprof_dump.rs`
 /// explains why it cannot use the unwinder). Without frame pointers the walk does
-/// not crash — it reads whatever the register happened to hold and reports a
-/// plausible-looking wrong stack. Nothing downstream can tell the difference, so
-/// the condition is detected here, at the only place that can see the flags, and
-/// `pprof_dump::start` refuses to profile without it rather than emitting
-/// fiction.
+/// not crash. It reads whatever the register holds and reports a wrong stack that
+/// looks plausible, and no later code can tell the difference. Only the build
+/// script can see the flags, so it detects this here, and `pprof_dump::start`
+/// refuses to profile without the cfg.
 ///
 /// `.cargo/config.toml` sets the flag for every build in this workspace. An
 /// explicit `RUSTFLAGS` in the environment *replaces* that config (cargo does not
-/// merge them), which is exactly the case this has to catch — and the reason for
-/// a runtime refusal rather than a build failure: an unrelated
-/// `RUSTFLAGS=-Ctarget-cpu=native` should still build heph, just not silently
-/// turn its profiler into a random-stack generator.
+/// merge them), and this function must catch that case. The refusal is at runtime
+/// and not at build time, because an unrelated `RUSTFLAGS=-Ctarget-cpu=native`
+/// must still build heph.
 fn frame_pointers() {
     println!("cargo::rustc-check-cfg=cfg(heph_frame_pointers)");
     println!("cargo::rerun-if-env-changed=CARGO_ENCODED_RUSTFLAGS");
     println!("cargo::rerun-if-env-changed=RUSTFLAGS");
-    // aarch64-apple-darwin keeps the frame record regardless of the flag — the
-    // platform ABI reserves x29 for it — so the guarantee holds there even if a
+    // aarch64-apple-darwin keeps the frame record whatever the flag, because the
+    // platform ABI reserves x29 for it. So the cfg is right there even when a
     // build overrides RUSTFLAGS.
     let apple_arm = std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos")
         && std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("aarch64");
@@ -60,9 +58,9 @@ fn frame_pointers() {
 /// `force-frame-pointers` on.
 ///
 /// The option reaches rustc as `-Cforce-frame-pointers=yes`, as a bare
-/// `-Cforce-frame-pointers` (implicitly on), as `--codegen force-frame-pointers`
-/// in two tokens, and with `=no` to turn it back off — and the last spelling
-/// wins, so a later `=no` has to lose to nothing earlier.
+/// `-Cforce-frame-pointers` (which means on), as `--codegen force-frame-pointers`
+/// in two tokens, or with `=no`, which turns it off. The last one wins, so a
+/// later `=no` overrides an earlier `=yes`.
 fn forces_frame_pointers(flags: &str) -> bool {
     let mut on = false;
     let mut tokens = flags.split('\u{1f}').filter(|t| !t.is_empty()).peekable();

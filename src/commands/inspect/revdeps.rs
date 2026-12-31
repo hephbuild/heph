@@ -71,8 +71,8 @@ async fn execute_async(
         &args.out,
         args.dashboard.dashboard,
         move |engine, rs, ctx| async move {
-            // A target that does not exist has no dependents to answer with:
-            // "nothing depends on it" would read as a pass (GRAPH-12).
+            // A target that does not exist is an error. An empty answer would
+            // read as "nothing depends on it".
             if let Err(missing) = require_target(&engine, &rs, &addr).await {
                 if json.enabled() {
                     let none = std::iter::empty::<RevdepRow>();
@@ -97,7 +97,8 @@ async fn execute_async(
                 // A closed stdout stops the walk: the stream is dropped unpolled.
                 let res = list.push_stream(rows).await;
                 return crate::commands::errors::finalize(&ctx, &rs, res, Some(&gaps), |flow| {
-                    // Closed only when the walk is whole (D10).
+                    // The array is closed only when the walk is whole, so a
+                    // partial answer does not parse as a complete one.
                     if flow == output::Flow::Continue && gaps.is_empty() {
                         list.finish(&cancelled)?;
                     }

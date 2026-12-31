@@ -311,7 +311,7 @@ mod tests {
         output::check_keys(&record(&addr, &whole())).unwrap();
     }
 
-    /// D8: without `--inputs` the record is the one `bin-e2e` parses,
+    /// Without `--inputs` the record is the one `bin-e2e` parses,
     /// `{addr, hashin}` and nothing else.
     #[test]
     fn without_inputs_the_record_is_unchanged() {

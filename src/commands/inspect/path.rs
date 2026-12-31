@@ -18,7 +18,7 @@ pub struct Args {
     /// One end of the chain (e.g. //cmd/server:bin)
     #[arg(add = ArgValueCompleter::new(complete_target_addr))]
     pub a: String,
-    /// The other end of the chain (e.g. //lib:core) — order does not matter
+    /// The other end of the chain (e.g. //lib:core); the order does not matter
     #[arg(add = ArgValueCompleter::new(complete_target_addr))]
     pub b: String,
     /// Follow only directly declared deps, without applying transitive deps
@@ -55,7 +55,7 @@ async fn execute_async(
 ) -> anyhow::Result<()> {
     let a = resolve_addr(args.a.as_ref())?;
     let b = resolve_addr(args.b.as_ref())?;
-    // Kept for the "no path" log line — the addrs themselves move into the walk.
+    // Kept for the "no path" log line, because the addrs move into the walk.
     let (a_label, b_label) = (a.format(), b.format());
     let no_transitive = args.no_transitive;
     let json = args.out.clone();
@@ -84,8 +84,8 @@ async fn execute_async(
             let cancelled = || rs.ctoken().is_cancelled();
             crate::commands::errors::finalize(&ctx, &rs, res, None, |chain| {
                 // Unconnected targets leave stdout empty (`[]` under --json), so
-                // callers can test the output for emptiness; the reason goes to
-                // the log (stderr) instead.
+                // callers can test the output for emptiness. The reason goes to
+                // the log (stderr).
                 if chain.is_none() {
                     tracing::info!("no path between {a_label} and {b_label}");
                 }

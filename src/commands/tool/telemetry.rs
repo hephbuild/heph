@@ -22,11 +22,10 @@ pub enum TelemetryCommands {
     /// `telemetry.enabled: false` in the config), where the spool of unsent
     /// events lives, how many are pending and how old the oldest is, how the
     /// last flush went, and when the next one is due. The report itself sends
-    /// nothing; after it is printed, this command is handled like any other —
-    /// recorded when telemetry is on, and when it is off, a spool left from
-    /// before the opt-out is sent once and deleted. `--json` emits the same as
-    /// a stable object (see
-    /// docs/TELEMETRY.md for its keys).
+    /// nothing. After it is printed, this command is handled like any other: it
+    /// is recorded when telemetry is on. When telemetry is off, a spool left
+    /// from before the opt-out is sent once and deleted. `--json` emits the
+    /// same as a stable object (see docs/TELEMETRY.md for its keys).
     ///
     /// Example: `heph tool telemetry status --json`
     Status(StatusArgs),
@@ -149,7 +148,7 @@ impl<'a> StatusView<'a> {
 }
 
 /// A difference of two epoch-ms timestamps as a human age (`42s`, `3m05s`). A
-/// negative one — the clock stepped back — reads as `0s`.
+/// negative one, after the clock stepped back, reads as `0s`.
 fn human_ms(ms: i64) -> String {
     hcore::units::human_duration(std::time::Duration::from_millis(
         u64::try_from(ms).unwrap_or(0),
@@ -213,8 +212,8 @@ fn render_text(s: &Status) -> Vec<String> {
     lines.push(format!("last flush:  {last}"));
 
     let next = match (s.flush_mode, s.next_flush_due_ms) {
-        // Opted out with events left from before: this very command hands them
-        // off as it exits, sent once and the spool deleted after
+        // Events left from before the opt-out: this command hands them off as
+        // it exits. They are sent once, then the spool is deleted
         // (`telemetry::flush_on_opt_out`).
         (FlushMode::Off, _) if s.pending_events > 0 => {
             "once, as this command exits, then the spool is deleted (disabled)".to_string()
@@ -303,8 +302,8 @@ mod tests {
         assert!(lines.contains(&"next flush:  never (disabled)".to_string()));
     }
 
-    /// Opted out with events spooled from before: the report says they go out
-    /// once and the spool is then deleted, not that nothing is ever sent.
+    /// With events spooled from before the opt-out, the report says they are
+    /// sent once and the spool is then deleted, not that nothing is ever sent.
     #[test]
     fn text_report_says_a_disabled_spool_is_sent_once() {
         let s = Status {
@@ -330,8 +329,8 @@ mod tests {
         output::check_keys(&StatusView::of(&status()))
     }
 
-    /// The view is `Status` key for key, in order: the `--json` keys
-    /// docs/TELEMETRY.md promises did not move.
+    /// The view is `Status` key for key, in order: the `--json` keys that
+    /// docs/TELEMETRY.md promises.
     #[test]
     fn json_keeps_the_status_keys() -> anyhow::Result<()> {
         let s = status();
@@ -348,7 +347,7 @@ mod tests {
 
     #[test]
     fn human_ages() {
-        // The formatting itself is `hcore::units::human_duration`'s; this pins
+        // `hcore::units::human_duration` does the formatting. This test covers
         // the conversion, a negative difference included.
         assert_eq!(human_ms(-5), "0s");
         assert_eq!(human_ms(i64::MIN), "0s");

@@ -49,10 +49,10 @@ fn render_command(cmd: &clap::Command, parent_path: &str, out: &mut String) {
 
     // clap's auto usage starts with the command's own leaf name, so prefix the
     // parent path to read `heph <path> <args…>`. An explicit override_usage already
-    // spells out the full `heph …` invocation, so it must NOT be re-prefixed — detect
-    // that by the line already leading with the bin name. Continuation lines are
-    // indented to align under clap's `Usage: ` column in `--help`; strip that
-    // alignment whitespace for clean markdown.
+    // spells out the full `heph …` invocation, so it must NOT get the prefix again.
+    // Such a line starts with the bin name. Continuation lines are indented to align
+    // under clap's `Usage: ` column in `--help`; strip that whitespace for clean
+    // markdown.
     let bin_prefix = format!("{BIN} ");
     let usage = cmd.clone().render_usage().to_string();
     let usage = usage.trim_start_matches("Usage:").trim();
@@ -76,8 +76,8 @@ fn render_command(cmd: &clap::Command, parent_path: &str, out: &mut String) {
     }
 
     // The after-help block (e.g. `run`/`query`'s query-language reference) is
-    // help-only in clap; surface it in the generated docs as a fenced block so
-    // the markdown reference is as complete as `--help`.
+    // help-only in clap. Add it to the generated docs as a fenced block, so the
+    // markdown reference is as complete as `--help`.
     if let Some(after) = cmd.get_after_long_help().or_else(|| cmd.get_after_help()) {
         out.push_str(&format!("```text\n{after}\n```\n\n"));
     }
@@ -111,8 +111,8 @@ fn flags_table(cmd: &clap::Command) -> Option<String> {
             format!("`<{}>`", arg.get_id().as_str().to_uppercase())
         };
 
-        // Boolean flags (SetTrue/Count/…) carry a value-name placeholder but take no
-        // value — leave their Value column blank.
+        // Boolean flags (SetTrue/Count/…) have a value-name placeholder but take no
+        // value, so their Value column stays blank.
         let takes_value = arg.get_action().takes_values();
         let value = if takes_value {
             arg.get_value_names()
@@ -273,11 +273,10 @@ mod tests {
 
     /// Every command line the help advertises must be one the CLI accepts.
     ///
-    /// `heph query //...` shipped in the `query` help while the single-positional
-    /// form parses its argument as an *address*, so the advertised command could
-    /// not run at all — the whole-workspace selection needs `-e '//...'`. Copying
-    /// an example out of `--help` is the first thing anyone does, so an example
-    /// that does not parse is a bug in the CLI, not just in its prose.
+    /// Users copy examples out of `--help`, so an example that does not parse is a
+    /// bug in the CLI. `heph query //...` is such an example: the form with one
+    /// positional parses its argument as an *address*, so the command cannot run.
+    /// The whole-workspace selection needs `-e '//...'`.
     #[test]
     fn documented_examples_are_accepted() {
         use crate::commands::utils::resolve_matcher;
@@ -470,12 +469,11 @@ mod tests {
     const MAX_HELP_LINES: usize = 2;
     const MAX_HELP_LINE: usize = 160;
 
-    /// `--help` says how to use a flag in one or two lines; why it is shaped the
-    /// way it is lives in `docs/` (CLI-23). `heph run --help` was 349 lines, with
-    /// allocator deadlocks and a unit test's name in it, and the usage line was
-    /// hard to find. clap does not wrap (no `wrap_help`), so a doc paragraph is
-    /// one line of `--help`, and the width cap keeps one paragraph from holding
-    /// what used to be five.
+    /// `--help` says how to use a flag in one or two lines. The reasons for its
+    /// design belong in `docs/`. Without a cap, `heph run --help` grows to hundreds
+    /// of lines, and the usage line is hard to find. clap does not wrap (no
+    /// `wrap_help`), so a doc paragraph is one line of `--help`. The width cap
+    /// stops one paragraph from holding the text of several.
     #[test]
     fn help_has_at_most_two_lines_per_flag() {
         let mut long = Vec::new();
@@ -489,7 +487,7 @@ mod tests {
     }
 
     /// A script reading `heph run --json` must learn from `--help` that a list
-    /// cut short has no `]`, and that the exit code says so (P8, P16).
+    /// cut short has no `]`, and that the exit code says so.
     #[test]
     fn run_json_help_says_an_incomplete_list_is_left_open() {
         let root = cli_command();

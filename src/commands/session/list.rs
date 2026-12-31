@@ -1,6 +1,6 @@
 //! `heph session list`: one row per session, from `meta.json` and
-//! `status.json` alone — never the event log (I3: listing costs a few small
-//! reads per session, however long each one ran).
+//! `status.json` alone. It never reads the event log, so listing costs a few
+//! small reads per session, however long each one ran.
 
 use std::io::Write;
 
@@ -46,9 +46,9 @@ pub struct ListRow {
     /// The PROGRESS column's numbers; `null` before the session wrote its
     /// first `status.json`.
     progress: Option<Progress>,
-    /// The NOW column for a live session: the lock, pool or (with nothing
-    /// else running) cache credential or plugin asset it waits on, else its
-    /// oldest running target. `null` once it ended, or with nothing on.
+    /// The NOW column for a live session: the pool it waits on or, when every
+    /// running target waits, the lock, cache credential or plugin asset. Else
+    /// its oldest running target. `null` once it ended, or with nothing on.
     /// Human text, not a stable field: an agent reads `blocked_on` and
     /// `progress`.
     now: Option<String>,
@@ -327,9 +327,10 @@ fn row(e: &SessionEntry, every: &[&SessionEntry], opts: ViewOpts) -> [String; 7]
     ]
 }
 
-/// What a live session is on: the lock it waits for and who holds it, else the
-/// pool, else (while every running target waits) the cache credential or the
-/// plugin asset, else its oldest running target.
+/// What a live session is on, the first of these that applies: the lock it
+/// waits for and who holds it, the pool, the cache credential, the plugin
+/// asset, its oldest running target. The lock, the credential and the asset
+/// apply only while every running target waits.
 fn now_cell(
     s: &crate::tui::session::SessionSnapshot,
     e: &SessionEntry,
@@ -352,7 +353,8 @@ fn now_cell(
     if let Some(w) = s.admission_waits.first() {
         return format!("{} waits for {}", escape(&w.addr), escape(&w.pool));
     }
-    // Announced from its first instant, so a target that runs comes first.
+    // A credential wait is announced from its first instant, so a target that
+    // runs comes first.
     if super::every_running_waits(s)
         && let Some(w) = s.credential_waits.first()
     {

@@ -2,25 +2,27 @@
 //! credential-helper protocol the presenter it names speaks.
 //!
 //! A tool that supports a *credential helper* asks for a credential whenever it
-//! needs one, instead of being handed a snapshot at spawn. That is the only
-//! presentation that survives an expiry mid-run, and it is why it is the preferred
-//! one: a three-hour `terraform apply` under a one-hour token simply works.
+//! needs one, instead of getting a copy when it starts. This is the preferred
+//! presentation, because it is the only one that survives an expiry during the
+//! run: a three-hour `terraform apply` works with a one-hour token.
 //!
-//! Each protocol is a **third-party grammar heph must produce byte-exactly**, and
-//! a wrong field name is a silent failure inside somebody else's SDK. The grammars
-//! are presenters, each with a pinned conformance test in its plugin; the answer
-//! is rendered by the main heph process that ran the target, which holds the
-//! material (D6). This process is a thin client: it forwards the calling tool's
-//! operation and stdin to the run's helper socket and passes the answer through
-//! to stdout, byte for byte. It loads no engine, no plugin and no workspace, and
-//! holds no material. Every operation is forwarded, writes included: whether an
-//! operation writes, and what a write is answered with, is the presenter's call.
+//! Each protocol is a **third-party grammar that heph must produce byte for
+//! byte**. A wrong field name is a silent failure inside the SDK of the calling
+//! tool. The grammars are presenters, each with a pinned conformance test in its
+//! plugin. The main heph process that ran the target holds the material and
+//! renders the answer.
+//!
+//! This process is a thin client. It forwards the calling tool's operation and
+//! stdin to the run's helper socket, and copies the answer to stdout, byte for
+//! byte. It loads no engine, no plugin and no workspace, and holds no material.
+//! It forwards every operation, writes included: the presenter decides whether an
+//! operation writes, and what the answer to a write is.
 //!
 //! # Why it is parsed before the argument parser
 //!
 //! Its argv and its stdin belong to the *calling tool*, which appends its own
-//! operation word and may write a request on stdin — none of which is heph's
-//! CLI grammar. Parsing it as flags would misread the caller's own protocol.
+//! operation word and may write a request on stdin. None of that is heph's CLI
+//! grammar. Parsing it as flags would misread the protocol of the calling tool.
 
 use anyhow::Context as _;
 use std::io::Write as _;
@@ -42,10 +44,10 @@ pub struct Invocation {
 
 /// Recognize `heph __auth-helper <presenter> --socket <path> --token <t> [op]`.
 ///
-/// A pure prefix match on `args_os`, like the exec-runner subcommands: nothing
-/// here may pull in logging, a runtime, clap or the TUI, because this process is
-/// a callback inside somebody else's tool and must stay small and predictable.
-/// Whether the flags make sense is [`run`]'s to say, on stderr.
+/// A pure prefix match on `args_os`, like the exec-runner subcommands. Nothing
+/// here may pull in logging, a runtime, clap or the TUI: another tool calls this
+/// process, so it must stay small and predictable. [`run`] checks whether the
+/// flags make sense, and reports on stderr.
 pub fn parse(args: impl IntoIterator<Item = std::ffi::OsString>) -> Option<Invocation> {
     let mut it = args.into_iter().skip(1);
     if it.next()?.to_str()? != crate::engine::credential::AUTH_HELPER_SUBCOMMAND {
@@ -85,9 +87,9 @@ pub fn run(inv: Invocation) -> ! {
     let code = match written {
         Ok(()) => 0,
         Err(e) => {
-            // stderr, always: stdout is the protocol. A calling tool reads
-            // stdout as a document, so a diagnostic there is a parse error
-            // inside the calling tool rather than a message anyone sees.
+            // Always stderr: stdout is the protocol. The calling tool parses
+            // stdout, so a diagnostic there would be a parse error inside that
+            // tool, and nobody would see the message.
             eprintln!("heph auth helper ({}): {e:#}", inv.presenter);
             1
         }
@@ -121,9 +123,9 @@ fn target(inv: &Invocation) -> anyhow::Result<(&std::path::Path, &str)> {
 
 fn answer(inv: &Invocation, stdin: impl std::io::Read) -> anyhow::Result<Vec<u8>> {
     let (socket, token) = target(inv)?;
-    // Every operation goes to the presenter, writes included: which words of
-    // its protocol write, and that a write changes nothing, is the presenter's
-    // to say, not this client's.
+    // Every operation goes to the presenter, writes included. The presenter
+    // knows which words of its protocol write, and that a write changes
+    // nothing. This client does not.
     crate::engine::credential_socket::ask(
         socket,
         token,
@@ -185,9 +187,9 @@ mod tests {
         assert_eq!(inv.operation.as_deref(), Some("get"));
     }
 
-    /// D26: `--pin` and `--socket` together, `--pin` alone (an older heph's
-    /// config) and neither are each refused with a message, never answered
-    /// with an empty success.
+    /// `--pin` and `--socket` together, `--pin` alone (the config of an older
+    /// heph) and neither of them are each refused with a message. An empty
+    /// success would read as "no credential".
     #[test]
     fn pin_and_socket_are_mutually_exclusive() {
         let both = parsed(&[
@@ -232,10 +234,10 @@ mod tests {
         assert!(format!("{err:#}").contains("--token"), "{err:#}");
     }
 
-    /// G12: the client decides nothing about an operation. A write word goes to
-    /// the socket like any other, so the presenter is the one that answers it;
-    /// a bogus socket proves the client tried to reach it rather than answering
-    /// on its own.
+    /// The client decides nothing about an operation. A write word goes to the
+    /// socket like any other, and the presenter answers it. The socket here does
+    /// not exist, so the error proves that the client tried to reach it and did
+    /// not answer by itself.
     #[test]
     fn a_write_operation_is_forwarded_to_the_socket() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -256,8 +258,8 @@ mod tests {
         }
     }
 
-    /// D26: a helper whose run has ended fails on stderr, naming why, with
-    /// nothing on stdout.
+    /// A helper whose run has ended fails on stderr with the reason, and writes
+    /// nothing to stdout.
     #[test]
     fn a_helper_whose_socket_closed_fails_loudly() {
         let dir = tempfile::tempdir().expect("tempdir");

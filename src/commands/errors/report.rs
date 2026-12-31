@@ -1,9 +1,8 @@
 //! The interactive failure report: printed once the TUI is torn down, one
-//! box per culprit, drawn by [`render_report`] from each failure's record
-//! (error-reporting D5), so it says what the CI box and the line backend
-//! say. It names a log by a `heph log` command and the kept outputs by
-//! `heph inspect failure`, never by a path into heph's home (two-mode TUI
-//! I8, I9).
+//! box per culprit, drawn by [`render_report`] from each failure's record, so
+//! it says what the CI box and the line backend say. It names a log by a
+//! `heph log` command and the kept outputs by `heph inspect failure`, never by
+//! a path into heph's home.
 //!
 //! ```text
 //! ✗ //web:lint · exit status 1
@@ -62,10 +61,10 @@ impl ReportContext {
         home: Option<&Path>,
         log_lines: usize,
     ) -> Self {
-        // A target a stop ended did not fail: no box, and no word about it.
-        // A process that failed while its output streamed was told then, in
-        // its one line (D6.1c): no box either, only the lines naming what
-        // failed after its exit, when something did (U43).
+        // A target that a stop ended did not fail, so the report leaves it
+        // out. A process that failed while its output streamed gets no box
+        // either, because one line already reported it at that time. It only
+        // gets lines that name what failed after its exit, if anything did.
         let records = failures
             .iter()
             .filter(|f| {
@@ -84,13 +83,13 @@ impl ReportContext {
         }
     }
 
-    /// List what `--fail-fast` stopped after the boxes (RUN-24).
+    /// After the boxes, list what `--fail-fast` stopped.
     pub fn with_stopped(mut self, stopped: Option<FailFastStopped>) -> Self {
         self.stopped = stopped;
         self
     }
 
-    /// Name paths under `root` relative to it in error text (D2), and read
+    /// Name paths under `root` relative to it in error text, and read
     /// excerpts from it. Reads the filesystem once, as
     /// [`gather`](Self::gather) does: call it there.
     pub fn with_workspace(mut self, root: Option<&Path>) -> Self {
@@ -215,8 +214,8 @@ mod tests {
             .render(false)
     }
 
-    /// RUN-24: what `--fail-fast` stopped follows the boxes, a line per
-    /// target that was running, then how many never started.
+    /// What `--fail-fast` stopped follows the boxes: a line per target that
+    /// was running, then how many never started.
     #[test]
     fn report_lists_what_fail_fast_stopped() {
         let out = ReportContext::gather(
@@ -306,11 +305,10 @@ mod tests {
         assert_eq!(out, "");
     }
 
-    /// D6.1c, U6: a process that failed while its output streamed was told
-    /// in its one line, so the report leaves its box out. A streamed target
-    /// that failed after its run, or before it, keeps its box: streaming
-    /// never suppresses a failure, only the log that already reached the
-    /// screen.
+    /// One line already reported a process that failed while its output
+    /// streamed, so the report leaves its box out. A streamed target that
+    /// failed after its run, or before it, keeps its box: streaming never
+    /// hides a failure, only the log that already reached the screen.
     #[test]
     fn gather_drops_told_streamed_keeps_after_run() {
         let streamed = |addr: &str, failed_in| {
@@ -337,7 +335,7 @@ mod tests {
     }
 
     /// The report draws 50 boxes, then one line per further failure, then
-    /// how to read them all (E5; the cap is the user's, 2026-11-27).
+    /// how to read them all.
     #[test]
     fn report_caps_boxes_at_fifty() {
         let failures: Vec<_> = (0..53)
@@ -371,8 +369,8 @@ mod tests {
         );
     }
 
-    /// D2 in the interactive report: the message names workspace paths
-    /// relative and escapes control bytes, through a symlinked root too.
+    /// In the interactive report, the message names workspace paths relative
+    /// and escapes control bytes, through a symlinked root too.
     /// Without a workspace, nothing is rewritten.
     #[test]
     fn report_cause_names_workspace_paths_relative() {
@@ -411,8 +409,8 @@ mod tests {
         );
     }
 
-    /// I9: the report names no path into heph's home but the sandbox the
-    /// user asked to keep, and the kept outputs by `heph inspect failure`.
+    /// The report names no path into heph's home except the sandbox that the
+    /// user asked to keep. It names the kept outputs by `heph inspect failure`.
     #[test]
     fn no_home_path_on_any_screen_report() {
         let kept_at = format!("{HOME}/sandbox/p/__target_t");

@@ -1,25 +1,25 @@
 //! Raise the process's open-file (`RLIMIT_NOFILE`) soft limit at startup.
 //!
-//! heph holds an advisory `flock(2)` fd per in-use cached artifact (the read
-//! lock guarding the cache entry while a consumer reads it — see
-//! [`crate::engine::result_lock`]). A wide build keeps many cache entries live
-//! at once, so the default soft limit (just **256** on macOS) is exhausted
-//! almost immediately with `Too many open files`. Raise the soft limit to the
-//! hard limit, clamped on macOS to the per-process kernel cap.
+//! heph holds one advisory `flock(2)` fd per cached artifact in use: the read
+//! lock that guards the cache entry while a consumer reads it (see
+//! [`crate::engine::result_lock`]). A wide build keeps many cache entries in use
+//! at once, so with the default soft limit (**256** on macOS) it soon fails with
+//! `Too many open files`. This raises the soft limit to the hard limit, clamped
+//! on macOS to the per-process kernel cap.
 
 use libc::rlim_t;
 
 /// Fallback target when the hard limit is unbounded and no per-process cap is
-/// known. 1,048,576 is the common Linux `fs.nr_open` default; if the kernel
-/// rejects it, [`raise_open_file_limit`] steps down rather than staying stuck.
+/// known. 1,048,576 is the common Linux `fs.nr_open` default. If the kernel
+/// rejects it, [`raise_open_file_limit`] tries lower values.
 const UNBOUNDED_FALLBACK: rlim_t = 1_048_576;
 
 /// Decide the new soft limit given the current soft (`cur`) and hard (`max`)
 /// limits and, on macOS, the `kern.maxfilesperproc` cap (`per_proc`). Returns
 /// `Some(new_soft)` when a raise is worthwhile, or `None` to leave it as-is.
 ///
-/// Pure so it can be tested without mutating process-global rlimits (which would
-/// flake parallel tests that open files).
+/// Pure, so a test does not have to change the process-global rlimits, which
+/// could break parallel tests that open files.
 fn compute_target(cur: rlim_t, max: rlim_t, per_proc: Option<rlim_t>) -> Option<rlim_t> {
     let mut target = max;
     match per_proc {
@@ -58,9 +58,8 @@ fn macos_per_proc_cap() -> Option<rlim_t> {
     None
 }
 
-/// Raise the open-file soft limit toward the hard limit. Best-effort: any
-/// failure is logged at debug and otherwise ignored — the caller proceeds with
-/// whatever limit is in effect.
+/// Raise the open-file soft limit toward the hard limit. Best-effort: a failure
+/// is only logged at debug, and the process continues with the limit it has.
 pub fn raise_open_file_limit() {
     let mut lim = libc::rlimit {
         rlim_cur: 0,
@@ -77,10 +76,10 @@ pub fn raise_open_file_limit() {
         return;
     };
 
-    // Try the target, then halve on rejection (the kernel caps an individual
-    // process's fds below the hard limit — e.g. `fs.nr_open` on Linux — and a
-    // too-high request fails outright). Stepping down guarantees we never leave
-    // the soft limit stuck at its low original.
+    // Try the target, then halve it on each rejection. The kernel can cap the fds
+    // of one process below the hard limit (`fs.nr_open` on Linux), and it rejects
+    // a request above that cap instead of lowering it. Without the retries, the
+    // soft limit would stay at its low original value.
     let mut attempt = target;
     while attempt > orig {
         lim.rlim_cur = attempt;

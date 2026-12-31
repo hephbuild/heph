@@ -64,7 +64,7 @@ pub enum InspectCommands {
     /// Print a target's input hash
     ///
     /// Computes and prints the content hash of all the target's declared
-    /// inputs — the key heph uses to decide a cache hit. Does not run the
+    /// inputs. This is the key that decides a cache hit. Does not run the
     /// target.
     ///
     /// To see why a key moved, `diff` the output of `--inputs` from both
@@ -83,8 +83,8 @@ pub enum InspectCommands {
     /// Print the paths a target actually produces
     ///
     /// Runs the target (or reads its cached result) and prints every path in
-    /// its output artifacts, one per line — the paths as a consumer sees them
-    /// in its sandbox, after any filtering or relocation.
+    /// its output artifacts, one per line. These are the paths as a consumer
+    /// sees them in its sandbox, after any filtering or relocation.
     ///
     /// This is the answer to "why did that file land there?" for a `relocate`
     /// target: compare its paths with its dep's to see exactly what
@@ -99,8 +99,8 @@ pub enum InspectCommands {
     Outputs(outputs::Args),
     /// Print a target's spec, as supplied by its provider
     ///
-    /// Prints the raw spec — the unresolved definition a provider returns
-    /// before a driver parses it — as JSON by default (pretty on a terminal,
+    /// Prints the raw spec: the unresolved definition a provider returns,
+    /// before a driver parses it. It is JSON by default (pretty on a terminal,
     /// one line when piped). The shape follows the engine and is not stable.
     ///
     /// Example: `heph inspect spec //cmd/server:bin`
@@ -150,8 +150,8 @@ pub enum InspectCommands {
     /// chain is printed from the dependent to the dependency. Hops follow each
     /// target's resolved deps, so a dep pulled in by another dep's transitives
     /// counts; pass --no-transitive to follow only the directly declared ones.
-    /// When the two are unconnected, nothing is printed on stdout — the reason
-    /// is logged instead.
+    /// When the two are unconnected, nothing is printed on stdout, and the
+    /// reason is logged instead.
     ///
     /// Examples:
     ///
@@ -172,8 +172,9 @@ pub enum InspectCommands {
     /// built: this reads what the last failure recorded, and a pass or cache
     /// hit since has cleared it.
     ///
-    /// --json prints `{addr, slot, hashin, failed_at, log, out, fixes}`, the
-    /// paths absolute and an absent part `null`, so a CI step or an agent can
+    /// --json prints one object that holds, among other fields, `addr`,
+    /// `slot`, `hashin`, `failed_at`, `log`, `out` and `fixes`. Its paths are
+    /// absolute and an absent part is `null`, so a CI step or an agent can
     /// find a failed run's traces without knowing the slot's key. `hashin`
     /// (the failed run's input hash) and `failed_at` (milliseconds since the
     /// Unix epoch) are in the JSON only.
@@ -204,8 +205,8 @@ pub enum InspectCommands {
     ///
     /// A row for a cacheable target carries `--force`, so it re-runs instead
     /// of replaying a hit. A row for an entrypoint runs in your environment,
-    /// uncached: its pass is not what CI runs (--explain names the target
-    /// that is).
+    /// uncached: its pass is not a CI pass. --explain names the cached targets
+    /// attached to the same file, which CI may run instead.
     ///
     /// --json prints `{file, line, rows, skipped, with_entries, explain}`:
     /// each row's `argv` is ready to exec and `cwd` is the workspace root.
@@ -224,15 +225,15 @@ pub enum InspectCommands {
     /// Show the `provider_state(...)` declared across the package tree
     ///
     /// A `provider_state(provider="X", …)` call in a BUILD file configures
-    /// provider `X` for that package and — depending on the provider — its
-    /// descendants. This prints where those declarations live and what they
-    /// carry: a `//pkg` header per package, then one line per state as
+    /// provider `X` for that package and, depending on the provider, its
+    /// descendants. This prints where those declarations are and what they
+    /// hold: a `//pkg` header per package, then one line per state as
     /// `<provider>  <field>=<json> …`. Packages declaring nothing are omitted,
     /// so empty output means "no state here".
     ///
-    /// Pass --inherited to see the whole chain a provider is handed for a
-    /// package — its own declarations plus every ancestor's — each line
-    /// prefixed with the package that declared it, root first. Which of two
+    /// Pass --inherited to see the whole chain a provider gets for a package:
+    /// its own declarations plus every ancestor's, root first. Each line
+    /// starts with the package that declared it. Which of two
     /// declarations wins is the provider's own policy; this only reports what
     /// applies.
     ///

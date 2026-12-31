@@ -31,7 +31,7 @@ impl VersionRecord {
 pub fn execute(args: &Args) -> anyhow::Result<()> {
     let record = VersionRecord::current();
     if args.out.enabled() {
-        // No request, no Ctrl-C handler: SIGINT ends the process as is.
+        // There is no request and no Ctrl-C handler: SIGINT ends the process.
         return args.out.record(&record, &output::never_cancelled);
     }
     writeln!(std::io::stdout(), "{}", record.version).context("printing the version")

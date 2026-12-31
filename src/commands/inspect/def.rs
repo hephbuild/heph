@@ -24,7 +24,7 @@ pub struct Args {
     #[command(flatten)]
     pub dashboard: crate::commands::progress_app::DashboardArgs,
     // JSON either way, with no field table: the shape follows the engine and
-    // is not stable (D11).
+    // is not stable.
     #[command(flatten)]
     pub out: output::DocArgs,
 }
@@ -32,9 +32,9 @@ pub struct Args {
 #[derive(Serialize)]
 struct DefView<'a> {
     /// How `heph run` treats the target, when it is not built like the rest:
-    /// `exec, entrypoint (uncached)` (R20). Omitted for an ordinary target, so
-    /// its output is unchanged. A string for humans: a program keys on
-    /// `target_def.entrypoint` (`accepts_args`, `workdir`) instead.
+    /// `exec, entrypoint (uncached)`. Omitted for an ordinary target. This is a
+    /// string for humans: a program reads `target_def.entrypoint`
+    /// (`accepts_args`, `workdir`) instead.
     #[serde(skip_serializing_if = "Option::is_none")]
     runs_as: Option<String>,
     target_def: &'a TargetDef,
@@ -107,8 +107,8 @@ mod tests {
     use super::*;
     use crate::engine::driver::targetdef::{Entrypoint, Workdir};
 
-    /// An entrypoint says how it runs; an ordinary target's view is unchanged
-    /// (the field is omitted, not null).
+    /// An entrypoint says how it runs. An ordinary target's view omits the
+    /// field; it is not null.
     #[test]
     fn def_view_says_an_entrypoint_runs_uncached() -> anyhow::Result<()> {
         let mut def = TargetDef::default();
@@ -126,8 +126,7 @@ mod tests {
             applied_transitive: None,
         })?;
         assert_eq!(ep["runs_as"], "exec, entrypoint (uncached)");
-        // The machine-readable form agents key on: whether it takes args and
-        // where it runs.
+        // The form that programs read: whether it takes args and where it runs.
         assert_eq!(
             ep["target_def"]["entrypoint"],
             serde_json::json!({"accepts_args": false, "workdir": "caller"}),

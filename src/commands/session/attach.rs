@@ -9,14 +9,14 @@
 //! line or failure report is printed through the sink, and the run's label,
 //! approval prompt and finish instant go into the feed the view reads. What
 //! the run printed below its final summary is printed below this viewer's,
-//! once its TUI is torn down. `q` and Ctrl-C detach — they end this viewer,
-//! never the session — and the viewer records no session of its own.
+//! once its TUI is torn down. `q` and Ctrl-C detach: they end this viewer,
+//! never the session. The viewer records no session of its own.
 //!
 //! When the session ends (or was over when attached), the interactive view
-//! stays up, frozen at the final state with a notice saying how and when it
-//! ended, until `q` or Ctrl-C; only then does `attach` exit, with the code
-//! it always had. The line form exits at the end, as nobody is there to
-//! press a key.
+//! stays up until `q` or Ctrl-C. It is frozen at the final state, with a
+//! notice saying how and when the session ended. Only then does `attach`
+//! exit, with the code for how the session ended ([`outcome_result`]). The
+//! line form exits when the session ends, as nobody is there to press a key.
 
 use crate::tui::session::SessionSlot;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -101,9 +101,9 @@ pub(crate) async fn attach(
 /// Pulls `trigger` on every `kind` signal, from a spawned task.
 ///
 /// The listener is armed here, on the calling thread, before the task is
-/// spawned: `tokio::signal::ctrl_c()` arms nothing until it is first polled,
-/// so a ctrl-c that landed before a worker polled the task kept SIGINT's
-/// default action and killed heph instead of detaching. The kind is a
+/// spawned. `tokio::signal::ctrl_c()` arms nothing until it is first polled:
+/// a Ctrl-C that lands before a worker polls the task would get SIGINT's
+/// default action, and kill heph instead of detaching. The kind is a
 /// parameter only so the test can prove this with a signal nobody else in
 /// the test binary listens for.
 pub(crate) fn trigger_on(
@@ -119,9 +119,9 @@ pub(crate) fn trigger_on(
 }
 
 /// The stderr line saying why `attach` exits as it does, when the code alone
-/// would mislead (U1): a session that recorded a code other than 0, 1 or 130
-/// (an older heph's, or not an exit status at all) mirrors as 1, and this
-/// names the code it recorded. An `End` with no code is an error of its own,
+/// would mislead. A session that recorded a code other than 0, 1 or 130 (an
+/// older heph's, or not an exit status at all) mirrors as 1, and this names
+/// the code it recorded. An `End` with no code is an error of its own,
 /// rendered with its reason.
 pub(crate) fn exit_note(id: SessionId, outcome: Outcome) -> Option<String> {
     let Outcome::Ended(Some(code)) = outcome else {
@@ -133,7 +133,7 @@ pub(crate) fn exit_note(id: SessionId, outcome: Outcome) -> Option<String> {
     }
 }
 
-/// The command's result for how the follow ended (A14).
+/// The command's result for how the follow ended.
 pub(crate) fn outcome_result(id: SessionId, outcome: Outcome) -> anyhow::Result<()> {
     match outcome {
         Outcome::Detached | Outcome::Ended(Some(0)) => Ok(()),
@@ -167,15 +167,16 @@ impl AfterTeardown {
 
 /// What the attached dashboard reads logs and outputs through.
 ///
-/// The viewer runs nothing, so it has no in-process run to read: an engine
-/// over the run's own home (built from the workspace root the session
-/// recorded, so attach works from any directory) reads what that heph
-/// wrote, through the same log API and listings the run's dashboard uses.
+/// The viewer runs nothing, so it has no in-process run to read. An engine
+/// over the run's own home reads what that heph wrote, through the same log
+/// API and listings the run's dashboard uses. The engine is built from the
+/// workspace root the session recorded, so attach works from any directory.
+///
 /// The LAST LINE column finds a running target's live file through the
 /// session's own `RunLog` records ([`FeedRunLogLocator`]), and only if the
-/// session was live when it was resolved; the Log tab through every live
-/// session under HOME, as the run's own Log tab does. Attached to a session
-/// that is already over, neither names a live file.
+/// session was live when it was resolved. The Log tab finds it through every
+/// live session under HOME, as the run's own Log tab does. Attached to a
+/// session that is already over, neither names a live file.
 enum Readers {
     Engine {
         tails: Arc<crate::commands::log::EngineTails>,
@@ -477,11 +478,13 @@ impl App for AttachApp {
 }
 
 impl AttachApp {
-    /// The session is over: the outcome `attach` exits with, and, unless the
-    /// user asked to leave as the end arrived, the end in the feed, so the
-    /// interactive view holds it on screen, saying how it ended, until `q`
-    /// or Ctrl-C. The line backend never holds: nobody is there to press a
-    /// key. `last_at`: the time of the session's last record read.
+    /// The session is over: returns the outcome `attach` exits with.
+    ///
+    /// It also puts the end in the feed, unless the user asked to leave as
+    /// the end arrived. The interactive view then stays on screen, saying how
+    /// the session ended, until `q` or Ctrl-C. The line backend never holds:
+    /// nobody is there to press a key. `last_at` is the time of the session's
+    /// last record read.
     pub(super) fn ended(&mut self, exit: Option<i32>, lost: bool, last_at: Option<u64>) -> Outcome {
         use crate::tui::session::{EndKind, SessionEnd};
         let (outcome, kind) = if lost {

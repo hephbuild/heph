@@ -170,7 +170,7 @@ impl ViewText {
 
 /// The failure recorded in `addr`'s own slot in `slots`, read from the slot
 /// alone: nothing is built or resolved. `None` when there is no complete
-/// slot for it — the target never failed, or passed or resolved from cache
+/// slot for it: the target never failed, or it passed or resolved from cache
 /// since. Its text is not scrubbed: [`inspect_view`] is what the command
 /// prints.
 pub fn failure_view(slots: &FailureSlots, addr: &Addr) -> anyhow::Result<Option<FailureView>> {
@@ -181,8 +181,9 @@ pub fn failure_view(slots: &FailureSlots, addr: &Addr) -> anyhow::Result<Option<
 }
 
 /// What `heph inspect failure <addr>` reports: `addr`'s own slot, else the
-/// slot of the source file its package did not evaluate in (D5, Q5). `None`
-/// for a target with neither: it never failed, passed since, or was skipped.
+/// newest slot of a source file whose failed evaluation covers its package.
+/// `None` for a target with neither: it never failed, passed since, or was
+/// skipped.
 pub fn inspect_view(engine: &Engine, addr: &Addr) -> anyhow::Result<Option<FailureView>> {
     let slots = engine.failure_slots();
     let found = match slots.read(addr) {
@@ -224,10 +225,10 @@ fn slot_view(dir: &Path, manifest: SlotManifest, text: &ViewText) -> anyhow::Res
         });
         rec
     });
-    // The slot says whether the target ran, never the record (compat F2): a
-    // cdylib's failure after its run can be recorded `before_run`, and an
-    // older slot has no record. A run leaves a revision or a log; a failure
-    // before it leaves neither.
+    // The slot says whether the target ran, never the record: a cdylib's
+    // failure after its run can be recorded `before_run`, and an older slot
+    // has no record. A run leaves a revision or a log; a failure before it
+    // leaves neither.
     let before_run = file.is_some() || (manifest.hashin.is_none() && log.is_none());
     let (stage, message, location, hints, causes, truncated, log_replaced) = match &record {
         Some(rec) => {
@@ -316,13 +317,14 @@ fn slot_view(dir: &Path, manifest: SlotManifest, text: &ViewText) -> anyhow::Res
     })
 }
 
-/// What failed after `rec`'s process exited, from its typed fields alone
-/// (U44), each frame put through `scrub`, as the caller's `causes` are; the
-/// record already capped them. `run --json` reads the event's record,
-/// `inspect failure` the slot's. The `failure_out` keep's error chain, then
-/// why the write-back wrote nothing: a cause the record does not name (one
-/// from before causes were typed) reads as `unknown`. A chain with no frame
-/// is no fact, `None`.
+/// What failed after `rec`'s process exited, from its typed fields alone.
+/// `run --json` reads the event's record, `inspect failure` the slot's.
+///
+/// Returns the error chain of the `failure_out` keep, then why the write-back
+/// wrote nothing. Each frame goes through `scrub`, as the caller's `causes`
+/// do; the record already capped them. An older record does not name the
+/// cause, which then reads as `unknown`. A chain with no frame is no fact:
+/// `None`.
 pub(crate) fn after_exit(
     rec: &FailureRecord,
     scrub: impl Fn(&str) -> String,
@@ -387,8 +389,8 @@ fn render_text(view: &FailureView) -> String {
             out.push_str(&format!("{label}: {}\n", p.display()));
         }
     }
-    // What failed after the exit, from the record's typed facts (U43); a
-    // chain's frames are joined only here, to print.
+    // What failed after the exit, from the record's typed facts. A chain's
+    // frames are joined only here, to print.
     if let Some(why) = &view.not_kept {
         out.push_str(&format!("failure_out not kept: {}\n", JoinedFrames(why)));
     }
@@ -420,15 +422,15 @@ async fn execute_async(
 ) -> anyhow::Result<()> {
     let addr = parse_addr_arg(&args.addr)?;
     // Reads local failure slots only: a missing cache backend is no reason to
-    // fail (D23).
+    // fail.
     let (engine, _shutdown) = bootstrap::new_lenient_engine(&global, session)?;
     // The slot first: a recorded failure prints without resolving anything,
     // a stale slot of a since-deleted target included.
     let view = inspect_view(&engine, &addr)?;
     if view.is_none() {
         // No record: a target that does not exist reads as in every other
-        // `inspect` (GRAPH-13), and under `--json` prints `null` first, as
-        // `inspect spec` does. Cancelled by the first ctrl-c.
+        // `inspect`, and under `--json` prints `null` first, as `inspect
+        // spec` does. Cancelled by the first ctrl-c.
         let rs = engine.new_state();
         if let Err(missing) = require_target(&engine, &rs, &addr).await {
             if args.out.enabled() {
@@ -449,7 +451,7 @@ async fn execute_async(
 }
 
 /// The text-mode error for a target with no recorded failure. It does not
-/// read as "never failed": a skipped target has no record either (U16).
+/// read as "never failed": a skipped target has no record either.
 pub fn no_record_message(addr: &Addr) -> String {
     format!(
         "no failure recorded for {} (skipped targets keep no record; the run's --json carries root and path)",
@@ -541,9 +543,9 @@ mod tests {
         assert!(view.before_run(), "a file's failure is before any run");
     }
 
-    /// "Before the run" is the slot's to say, not the record's (compat F2):
-    /// a slot with a revision and a log ran, though its record (a cdylib's
-    /// after-run failure) says `before_run`. Its revision and time are kept.
+    /// The slot says whether the target ran, not the record: a slot with a
+    /// revision and a log ran, though its record (a cdylib's after-run
+    /// failure) says `before_run`. Its revision and time are kept.
     #[test]
     fn before_run_comes_from_the_slot() {
         let addr = htaddr::parse_addr("//web:lint").expect("addr");
@@ -890,7 +892,7 @@ mod tests {
         );
         assert!(shown.ends_with("\nfixes not written: frozen\n"), "{shown}");
 
-        // A record from before causes were typed: told as unknown.
+        // An older record has no typed cause: it reads as unknown.
         let (_, not_written, _) = view_of(serde_json::json!({
             "fixes": {"kind": "not_written", "reason": "the write failed", "detail": ["quota"]},
         }));

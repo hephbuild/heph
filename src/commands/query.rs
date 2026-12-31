@@ -141,7 +141,8 @@ impl Wants {
     }
 }
 
-/// The [`QueryRow`] for `addr`, computing only what `wants` names (I4).
+/// The [`QueryRow`] for `addr`. It computes only what `wants` names, so a field
+/// nobody selected costs nothing.
 async fn query_row(
     engine: Arc<Engine>,
     rs: Arc<RequestState>,
@@ -154,8 +155,8 @@ async fn query_row(
     } else {
         None
     };
-    // A family `addr` does not bind has no def and no hash: both are null
-    // for it rather than its refusal failing the whole query.
+    // A family that `addr` does not bind has no def and no hash. Both are null
+    // for it, so that one family does not fail the whole query.
     let family = spec.as_ref().is_some_and(|s| {
         s.meta
             .as_ref()
@@ -178,7 +179,7 @@ async fn query_row(
     } else {
         None
     };
-    // The meta sits beside the spec (D14): read, never resolved again.
+    // The meta sits beside the spec, so it is read without another resolve.
     let meta = spec.as_ref().map(|s| s.meta.as_deref());
     let meta_field = |wanted: bool| meta.filter(|_| wanted);
     Ok(QueryRow {
@@ -203,10 +204,11 @@ async fn query_row(
 }
 
 /// Push `query --json`'s row for each of `addrs` into `list` as it is found,
-/// computing only the fields `out` selects (I4). Rows are filled in a
-/// bounded window and yielded in the walk's order, the text output's (D9). A
-/// closed stdout stops the walk: `addrs` is dropped unpolled. The list is
-/// left open; the caller closes it when the walk was whole (D10).
+/// computing only the fields `out` selects. Rows are filled in a bounded window
+/// and yielded in the walk's order, which is the order of the text output. A
+/// closed stdout stops the walk: `addrs` is dropped unpolled. The list is left
+/// open. The caller closes it only when the walk was whole, so a partial answer
+/// does not parse as a complete one.
 pub async fn push_json_rows<W: std::io::Write>(
     engine: &Arc<Engine>,
     rs: &Arc<RequestState>,
@@ -269,9 +271,10 @@ async fn execute_async(
         move |engine, rs, ctx| async move {
             // What matched goes to stdout as it is found; what the walk could not
             // resolve is reported on stderr at the end, and fails the command.
-            // One address whose source file did not evaluate: the file's box
-            // and exit 1, as `run` gives, not a gap; `--json` prints `[]`,
-            // since nothing matched (D5).
+            //
+            // One address whose source file did not evaluate is not a gap. It
+            // gives the file's box and exit 1, as `run` does. `--json` prints
+            // `[]`, because nothing matched.
             if !candidates
                 && let Matcher::Addr(addr) = &m
                 && Arc::clone(&engine)
@@ -286,11 +289,10 @@ async fn execute_async(
                 return crate::commands::errors::finalize(&ctx, &rs, Ok(()), None, |()| Ok(()))
                     .await;
             }
-            // An exact address that names no target, alone or in a
-            // composite `-e` (`//p:a || //p:typo`): `error: no target …` and
-            // exit 1, as every `inspect` gives (GRAPH-12); `--json` prints
-            // `[]`. A selector that matches nothing is still an answer,
-            // exit 0.
+            // An exact address that names no target, alone or in a composite
+            // `-e` (`//p:a || //p:typo`), gives `error: no target …` and exit 1,
+            // as in every `inspect`. `--json` prints `[]`. A selector that
+            // matches nothing is still an answer, with exit 0.
             if !candidates && let Err(missing) = require_named_targets(&engine, &rs, &m).await {
                 if json.enabled() {
                     json.printer()
@@ -312,7 +314,7 @@ async fn execute_async(
                 let mut list = json.printer().start_list()?;
                 let res = push_json_rows(&engine, &rs, &json, candidates, stream, &mut list).await;
                 return crate::commands::errors::finalize(&ctx, &rs, res, Some(&gaps), |flow| {
-                    // Closed only when the walk is whole (D10).
+                    // The array is closed only when the walk is whole.
                     if flow == output::Flow::Continue && gaps.is_empty() {
                         list.finish(&cancelled)?;
                     }

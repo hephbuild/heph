@@ -1,17 +1,17 @@
 //! `heph tool codegen`: the commands that decide what happens to the files a
 //! `codegen = copy` target writes into the tree, and to the managed section of
-//! the root `.gitignore` (spec: codegen file index, Commands).
+//! the root `.gitignore`.
 //!
 //! Each subcommand's logic is a `pub async fn` returning a report (text, the
 //! `--json` record and exit code), so a test can drive it in-process against
 //! a real engine; the clap layer only parses, runs it inside the TUI app and
 //! prints.
 //!
-//! Exit codes are heph's: 0, 1 for findings or a failure, 130 for a cancel
-//! (error-reporting U15). Findings end in a typed [`CodegenExit`], which
-//! `main.rs` downcasts to exit 1 without rendering anything; a failure is an
-//! ordinary error. Under `--json` they differ by stdout: findings print their
-//! record, a failure prints nothing.
+//! Exit codes are heph's: 0, 1 for findings or a failure, 130 for a cancel.
+//! Findings end in a typed [`CodegenExit`], which `main.rs` downcasts to exit 1
+//! without rendering anything; a failure is an ordinary error. Under `--json`
+//! they differ by stdout: findings print their record, a failure prints
+//! nothing.
 
 pub mod gitignore;
 pub mod import;
@@ -142,9 +142,9 @@ impl CodegenArgs {
     }
 }
 
-/// The removed `heph tool gen-gitignore`: kept only to fail (Decision 7).
-/// It has no output flags; `rest` swallows an old `--json` too, so every
-/// invocation reaches the message.
+/// The removed `heph tool gen-gitignore`: kept only to fail with a message
+/// that names its replacement. It has no output flags: `rest` accepts an old
+/// `--json` too, so every invocation reaches the message.
 #[derive(clap::Args, Clone, Debug)]
 pub struct RemovedGenGitignoreArgs {
     /// Accepted and ignored, so an old invocation reaches the message.
@@ -242,15 +242,14 @@ pub(crate) fn read_gitignore(root: &std::path::Path) -> anyhow::Result<Vec<u8>> 
 
 /// Replace `<root>/.gitignore` with `content`, atomically.
 ///
-/// `std::fs::write` truncates and then fills, so a concurrent `heph.fs.glob`
-/// reading the section in between saw an empty file, and a crash in between
-/// left the committed file truncated.
+/// `std::fs::write` truncates and then fills. A concurrent `heph.fs.glob`
+/// that reads the section in between would see an empty file, and a crash in
+/// between would leave the committed file truncated.
 pub(crate) fn write_gitignore(root: &std::path::Path, content: &[u8]) -> anyhow::Result<()> {
     super::replace_file(&root.join(".gitignore"), content)
 }
 
-/// The empty-index hint (spec: Upgrade, Discovery), from a count the caller
-/// already has.
+/// The empty-index hint, from a count the caller already has.
 pub fn import_hint(matching_files: usize) -> String {
     format!(
         "the codegen index is empty but {matching_files} file{} match{} the heph section of .gitignore; if an older heph wrote them, run heph tool codegen import",
@@ -291,8 +290,8 @@ mod tests {
     use super::*;
 
     /// A reader racing the rewrite sees the old bytes or the new ones, never
-    /// the empty or half-written file `std::fs::write` exposed between its
-    /// truncate and its write.
+    /// the empty or half-written file that `std::fs::write` exposes between
+    /// its truncate and its write.
     #[test]
     fn write_gitignore_never_exposes_a_partial_file() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
@@ -351,7 +350,7 @@ mod tests {
         let mode = std::fs::metadata(root.join("real"))?.permissions().mode();
         assert_eq!(mode & 0o777, 0o640);
 
-        // No `.gitignore` yet: created, as `std::fs::write` did.
+        // No `.gitignore` yet: created.
         let fresh = tempfile::tempdir()?;
         write_gitignore(fresh.path(), b"x\n")?;
         assert_eq!(read_gitignore(fresh.path())?, b"x\n");
@@ -470,8 +469,8 @@ mod tests {
         })
     }
 
-    /// The records keep the documents' keys, minus the `schema` envelope
-    /// (docs/CODEGEN.md).
+    /// Scripts read these records, so their keys must not change. They are
+    /// documented in docs/CODEGEN.md.
     #[test]
     fn records_keep_the_document_keys() -> anyhow::Result<()> {
         assert_eq!(

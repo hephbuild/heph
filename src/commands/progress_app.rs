@@ -1,13 +1,13 @@
-//! The paved road for a command that is not *about* building, but may build.
+//! Runs a command whose purpose is not to build, but that may build.
 //!
 //! `heph auth status` probes a credential under its runner, and the runner is a
-//! target — a devenv shell can take minutes to build the first time. A command
-//! that does that without a progress view looks hung. Every command that can
-//! execute a target therefore runs under [`tui::run_app`], like `run` does: the
-//! interactive TUI on a terminal, the line backend everywhere else (CI, agents,
-//! a piped stderr).
+//! target. A devenv shell can take minutes to build the first time, and a
+//! command that does that without a progress view looks hung. So every command
+//! that can execute a target runs under [`tui::run_app`], like `run` does. That
+//! is the interactive TUI on a terminal, and the line backend everywhere else
+//! (CI, agents, a piped stderr).
 //!
-//! The command's own output — a table, `--json` — still belongs on stdout, and
+//! The command's own output (a table, `--json`) still belongs on stdout, and
 //! must never land inside a live frame. Print it with [`tui::paused!`] once it is
 //! computed, or through a [`tui::BufferedStdout`] when it is incremental.
 
@@ -87,10 +87,10 @@ where
 }
 
 /// Run `body` under the TUI (on a terminal, unless `no_tui`) or the line
-/// backend, and return what it returns — the exit code is the body's.
+/// backend, and return what it returns. The exit code is the body's.
 /// `dashboard` is the command's `-D` ([`DashboardArgs`]). Under any of the
 /// output flags the TUI stays off, so stdout carries the document and nothing
-/// else (I1).
+/// else.
 #[expect(
     clippy::too_many_arguments,
     reason = "run_with_progress's arguments plus the output flags"
@@ -139,11 +139,11 @@ where
 /// [`engine_request`]; the exit code is the body's. `dashboard` is the
 /// command's `-D`.
 ///
-/// For a command that has opted into the output
-/// flags: the runner reads them, so under any of `--json`, `--fields`, `--jq`
-/// the TUI is off without the command having to remember (I1). The terminal
-/// and `--no-tui` decide first, as for every other command, and that decision
-/// is the `interactive` telemetry records; the flags override it after.
+/// For a command that has opted into the output flags. This function reads
+/// them, so the TUI is off under any of `--json`, `--fields` and `--jq`, and
+/// each command does not need its own check. The terminal and `--no-tui` decide
+/// first, as for every other command, and telemetry records that decision as
+/// `interactive`. The flags override it after.
 pub(crate) async fn run_engine_command_out<F, Fut>(
     label: impl Into<String>,
     sink: LogSink,
@@ -171,9 +171,9 @@ where
 }
 
 /// [`run_engine_command_out`] for a command that uses no remote cache
-/// (`heph query`, the graph `inspect`s): a cache whose backend plugin is
-/// missing is left out with a warning instead of refusing to start (D23),
-/// as `heph auth` does through [`bootstrap::new_lenient_engine`].
+/// (`heph query`, the graph `inspect`s). A cache whose backend plugin is
+/// missing is left out with a warning, and the command still starts, as
+/// `heph auth` does through [`bootstrap::new_lenient_engine`].
 pub(crate) async fn run_lenient_engine_command_out<F, Fut>(
     label: impl Into<String>,
     sink: LogSink,
@@ -243,11 +243,11 @@ fn unless_json(decide: impl FnOnce() -> bool, json: bool) -> impl FnOnce() -> bo
     move || decide() && !json
 }
 
-/// An engine command past building the engine (strict or lenient about a
-/// missing cache backend, as the command chose): the TUI decision
-/// (`interactive`, made once the engine is up), then `body` under
-/// [`run_progress_app`]. The seam a test drives with an engine of its own,
-/// since `bootstrap::new_engine` reads the workspace the process's cwd is in.
+/// The part of an engine command that comes after the engine is built (strict
+/// or lenient about a missing cache backend, as the command chose). It makes the
+/// TUI decision (`interactive`), then runs `body` under [`run_progress_app`].
+/// It is separate so that a test can pass its own engine, because
+/// `bootstrap::new_engine` reads the workspace the process's cwd is in.
 #[expect(
     clippy::too_many_arguments,
     reason = "a command's arguments plus the engine it built"
@@ -292,9 +292,9 @@ fn engine_request(engine: &Arc<Engine>, fail_fast: bool, ctx: &AppContext) -> Ar
 /// A request whose build events reach `ctx`'s view, and whose sandbox cleanups
 /// the renderer waits on before it tears down.
 ///
-/// Fail-fast, as [`Engine::new_state`] is: these commands decide keep-going for
-/// their discovery walk at the call site (`Discovery::keep_going_unless`), and
-/// moving them onto the TUI is not a reason to change what a failure does.
+/// Fail-fast, as [`Engine::new_state`] is. These commands decide keep-going for
+/// their discovery walk at the call site (`Discovery::keep_going_unless`), so
+/// the TUI does not change what a failure does.
 pub(crate) fn request_state(engine: &Arc<Engine>, ctx: &AppContext) -> Arc<RequestState> {
     engine.new_state_full(
         true,
@@ -342,13 +342,13 @@ mod tests {
     }
 
     /// An engine command's request is fail-fast exactly when the command line
-    /// says so — not always, as [`request_state`]'s is — so `--fail-fast`
-    /// (and its absence) reaches `inspect`, `query` and the rest unchanged.
+    /// says so. ([`request_state`]'s is always fail-fast.) So `--fail-fast`,
+    /// and its absence, reach `inspect`, `query` and the rest unchanged.
     ///
-    /// And `--json` turns the TUI off without hiding the terminal's answer:
-    /// the decision runs, and records, before `json` overrides it. A terminal
-    /// that says yes is only simulated with `json` set, since without it the
-    /// test would start the real TUI.
+    /// `--json` turns the TUI off without hiding the terminal's answer: the
+    /// decision runs, and records, before `json` overrides it. The test
+    /// simulates a terminal that says yes only with `json` set, because without
+    /// it the test would start the real TUI.
     #[tokio::test]
     async fn engine_command_takes_fail_fast_and_json_from_the_command_line() -> anyhow::Result<()> {
         use std::sync::OnceLock;

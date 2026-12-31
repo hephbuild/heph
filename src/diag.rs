@@ -1,56 +1,54 @@
 //! On-demand in-flight state for diagnosing hangs. Always installed.
 //!
-//! When a run hangs in a locked-down CI container, every external tool is blocked:
-//! ptrace is denied (no gdb/perf/`gcore`), the root fs is read-only (kernel core
-//! dumps are dropped), and `--pprof-cpu` only samples a run it was passed on —
-//! which is never the run that turns out to hang. The one channel left is the
-//! process reporting on itself.
+//! When a run hangs in a locked-down CI container, no external tool works:
+//! ptrace is denied (no gdb/perf/`gcore`), and the root fs is read-only (kernel
+//! core dumps are dropped). `--pprof-cpu` only samples a run that was started
+//! with it, and nobody passes it to a run they do not expect to hang. So the
+//! process has to report on itself.
 //!
-//! Dump a stuck process by sending it `SIGQUIT` — which is `Ctrl-\\` at the
-//! terminal, so a human staring at a frozen TUI needs no forethought, no flag,
-//! and no recipe:
+//! To dump a stuck process, send it `SIGQUIT`. At the terminal that is
+//! `Ctrl-\\`, and it needs no flag:
 //! ```sh
 //! kill -QUIT <pid>          # or just press Ctrl-\\
 //! cat <home>/diag/dump-<pid>.txt
 //! ```
 //! `<home>` is the resolved heph home (`.heph` under the workspace root by
-//! default). A process that has not resolved its home yet — still loading the
-//! config — writes to `<temp dir>/heph-diag-<uid>/dump-<pid>.txt` instead; the
-//! warning it logs names the path either way.
-//! `SIGQUIT` follows the Go/JVM convention and, unlike `SIGUSR1`, is not already
-//! taken here (`SIGUSR2` belongs to the pprof sampler). The handler sets one
-//! atomic and returns; the work happens on the sweeper thread, and the process
-//! keeps running.
+//! default). A process that is still loading the config has no resolved home yet.
+//! It writes to `<temp dir>/heph-diag-<uid>/dump-<pid>.txt` instead. The warning
+//! it logs names the path in both cases.
+//!
+//! `SIGQUIT` follows the Go/JVM convention. `SIGUSR1` makes a thread dump its
+//! own stack ([`DUMP_SIGNAL`]), and `SIGUSR2` belongs to the pprof sampler. The
+//! handler sets one atomic and returns. The sweeper thread does the work, and
+//! the process keeps running.
 //!
 //! # What the dump contains, and why backtraces are opt-in
 //!
-//! By default: the **in-flight report** — every memoized computation that is
-//! open, how long it has been open, and what it is waiting on. It is produced by
-//! [`write_inventory`] on an ordinary thread, allocating and locking normally,
-//! and it is the half that names the stuck work. See [`inventory_report`].
+//! By default, the dump holds the **in-flight report**: every memoized
+//! computation that is open, how long it has been open, and what it waits on.
+//! This part names the stuck work. [`write_inventory`] produces it on an
+//! ordinary thread, where allocating and locking are safe. See
+//! [`inventory_report`].
 //!
-//! With `--diag-backtrace`: every thread's stack too. That half is captured
-//! *inside a signal handler* ([`on_dump_signal`]), which calls
-//! `Backtrace::force_capture` — the DWARF unwinder, which takes libgcc's global
-//! `object_mutex` and re-enters `dl_iterate_phdr` — and then `format!`, which
-//! allocates. Neither is async-signal-safe.
+//! With `--diag-backtrace`, the dump also holds the stack of every thread. Each
+//! stack is captured *inside a signal handler* ([`on_dump_signal`]). It calls
+//! `Backtrace::force_capture`, the DWARF unwinder, which takes libgcc's global
+//! `object_mutex` and re-enters `dl_iterate_phdr`. Then it calls `format!`,
+//! which allocates. Neither is async-signal-safe.
 //!
-//! This used to be unconditional, on the reasoning that it "targets a CPU-bound
-//! hang, where the interrupted thread is looping in compute rather than inside
-//! the allocator". That premise does not hold for this engine: a real run
-//! measured ~11% of its CPU in drop glue alone, so at any instant some worker is
-//! very likely inside `malloc`. Signal *that* thread and its handler re-enters
-//! the allocator, deadlocks on the arena lock it already holds, and never
-//! returns — so every other thread blocks on the same lock and the process
-//! freezes with all threads at 0% CPU. Observed in practice, on the very
-//! workload someone reached for `SIGQUIT` to diagnose.
+//! This can deadlock the process. The engine allocates and frees all the time (a
+//! real run spent ~11% of its CPU in drop glue alone), so at any instant some
+//! worker is very likely inside `malloc`. When the signal interrupts that
+//! thread, the handler re-enters the allocator, waits for the arena lock that
+//! its own thread holds, and never returns. Every other thread then blocks on
+//! the same lock, and the process freezes with all threads at 0% CPU.
 //!
-//! Serialising the sweep does not fix it (and the cap and inter-thread gap below
-//! were never able to): the deadlock needs only *one* thread interrupted in the
-//! wrong place, not two overlapping. The same class of bug made `--pprof-cpu`
-//! segfault the process it was diagnosing, fixed there by walking frame pointers
-//! instead of calling the unwinder. Doing that here would make the backtrace
-//! half safe as well; until then it is behind a flag that says what it costs.
+//! Signalling one thread at a time does not prevent this, and neither do
+//! [`MAX_THREADS`] and [`THREAD_GAP`]: *one* thread interrupted in the wrong
+//! place is enough. `--pprof-cpu` avoids the problem because it walks frame
+//! pointers instead of calling the unwinder. The same change here would make
+//! the backtraces safe. Without it, they stay behind a flag that says what they
+//! cost.
 //!
 //! Backtraces resolve to function names only when the binary keeps its symbol
 //! table (the `debug` release flavour; the stripped `std` one yields addresses).
@@ -64,27 +62,27 @@ use tracing::warn;
 
 use crate::tui::session::SessionSlot;
 
-/// File descriptor the handler appends dumps to; `-1` until [`install`] opens it.
+/// File descriptor the handler appends dumps to. It is `-1` until [`sweep`] opens
+/// the first dump.
 static DIAG_FD: AtomicI32 = AtomicI32::new(-1);
 
-/// Whether this run also dumps per-thread backtraces. Set once by [`install`]
-/// from `--diag-backtrace`; read by [`sweep`]. See the module docs for why the
-/// backtrace half can deadlock the process and the in-flight report cannot.
+/// Whether this run also dumps per-thread backtraces. [`install`] sets it from
+/// `--diag-backtrace`, and [`sweep`] reads it. The module docs say why the
+/// backtraces can deadlock the process and the in-flight report cannot.
 static BACKTRACES: AtomicBool = AtomicBool::new(false);
 
 /// Install the `SIGQUIT` → dump handler. Called unconditionally at startup.
 ///
-/// Unconditionally, because the opt-in version could not work: nobody passes a
-/// diagnostic flag on the run they do not yet know will hang, and on a process
-/// started without it `SIGQUIT` defaults to *terminating* — so reaching for the
-/// dump would kill the build being inspected. The cost is one `signal(2)`.
+/// The handler is not opt-in, because nobody passes a diagnostic flag to a run
+/// they do not expect to hang. Without the handler, `SIGQUIT` *terminates* the
+/// process, so asking for a dump would kill the build. The cost is one
+/// `signal(2)`.
 ///
-/// `backtraces` gates only the *contents*, never the handler: `SIGQUIT` always
-/// writes the in-flight report, so the always-on guarantee above still holds for
-/// the half that is safe to produce.
+/// `backtraces` changes only what the dump contains: `SIGQUIT` always writes the
+/// in-flight report, which is safe to produce.
 ///
-/// `session` is the process's session: the sweeper answers its viewers'
-/// in-flight requests once a run has opened it.
+/// `session` is the session of this process. Once a run has opened it, the
+/// sweeper answers the in-flight requests of its viewers.
 pub fn install(backtraces: bool, session: Arc<SessionSlot>) {
     BACKTRACES.store(backtraces, Ordering::Relaxed);
     let handler = on_sigquit as extern "C" fn(libc::c_int);
@@ -100,41 +98,39 @@ pub fn install(backtraces: bool, session: Arc<SessionSlot>) {
 static DUMP_REQUESTED: AtomicBool = AtomicBool::new(false);
 
 /// `SIGQUIT` handler: request a dump and return. Stores to one atomic, so it is
-/// async-signal-safe — and it *returns*, so the process keeps running rather than
-/// taking the default `SIGQUIT` action of terminating.
+/// async-signal-safe. The process keeps running, where the default `SIGQUIT`
+/// action would terminate it.
 extern "C" fn on_sigquit(_sig: libc::c_int) {
     // While an entrypoint holds the terminal, a `Ctrl-\` (or a QUIT sent to
-    // heph) is the tool's, and heph acts on no signal of its own (R9).
+    // heph) is meant for the tool, and heph itself acts on no signal.
     if hcore::shutdown::is_transparent() {
         return;
     }
     DUMP_REQUESTED.store(true, Ordering::Relaxed);
 }
 
-/// The directory dumps land in, once the engine has resolved its home.
+/// The directory dumps go to, once the engine has resolved its home.
 static DUMP_DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
 
-/// Point dumps at the resolved home's `<home>/diag`, so they land beside the
-/// stall log and the in-flight report rather than wherever the process happened
-/// to start.
+/// Send dumps to `<home>/diag` of the resolved home, beside the stall log and the
+/// in-flight report.
 ///
-/// Called once the home is known; before that, [`dump_dir`] falls back to
-/// [`fallback_dump_dir`] under the system temp dir. The fallback matters — a hang
-/// during startup still has to produce a dump somewhere findable — and it is not
-/// a guess at the home: before the config is resolved there is no home to guess.
+/// Called once the home is known. Before that, [`dump_dir`] returns
+/// [`fallback_dump_dir`], under the system temp dir, because a hang during
+/// startup must also produce a dump that can be found.
 pub fn set_dump_dir(home: &hengine::engine::HomeDir) {
     drop(DUMP_DIR.set(home.join("diag")));
 }
 
 /// Where dumps go before [`set_dump_dir`] has run: `<temp dir>/heph-diag-<uid>`.
 ///
-/// Absolute and independent of the cwd. Per-uid, and because the temp dir is
-/// shared it is created `0700` and then *checked* ([`ensure_private_dir`]): a
-/// directory another user pre-created, a symlink in its place, or one with
-/// group/other access means no dump rather than a dump someone else can read or
-/// redirect. Dump files are also opened `O_NOFOLLOW`. Not cleaned by `heph tool gc` (it is outside
-/// every workspace), which is the price of a dump from a process that never got
-/// as far as knowing its workspace.
+/// Absolute and independent of the cwd. There is one per uid. The temp dir is
+/// shared, so the directory is created `0700` and then *checked*
+/// ([`ensure_private_dir`]). If another user created it first, if it is a
+/// symlink, or if it has group/other access, no dump is written: someone else
+/// could read or redirect it. Dump files are also opened `O_NOFOLLOW`.
+///
+/// `heph tool gc` does not clean it, because it is outside every workspace.
 fn fallback_dump_dir() -> std::path::PathBuf {
     // SAFETY: `getuid` cannot fail and has no preconditions.
     let uid = unsafe { libc::getuid() };
@@ -144,9 +140,8 @@ fn fallback_dump_dir() -> std::path::PathBuf {
 /// Make `path` absolute without touching the filesystem.
 ///
 /// `std::path::absolute` rather than `canonicalize`: the directory does not
-/// exist yet on the first dump, and `canonicalize` fails on a path that is not
-/// already there. Symlink resolution is not wanted here anyway — the point is a
-/// path the reader can paste, not the shortest one.
+/// exist yet on the first dump, and `canonicalize` fails on a path that does not
+/// exist. The reader only needs a path to paste, so symlinks can stay.
 fn absolute(path: &std::path::Path) -> std::path::PathBuf {
     std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
 }
@@ -155,15 +150,11 @@ fn dump_dir() -> std::path::PathBuf {
     DUMP_DIR.get().cloned().unwrap_or_else(fallback_dump_dir)
 }
 
-/// Where a dump lands: in the workspace's home once it is resolved (so
-/// `heph tool gc` can sweep it), under the temp dir before that.
+/// The path of a dump: in the home of the workspace once it is resolved (so
+/// `heph tool gc` can clean it), under the temp dir before that.
 ///
-/// **Absolute.** It used to be the literal `.heph3/diag/dump-<pid>.txt`, resolved
-/// against
-/// whatever the process's cwd happened to be — which is not something the person
-/// reading a stall log, or an agent handed the file an hour later, has any way to
-/// know. "Your dump is at a relative path, good luck" costs a round trip in
-/// exactly the situation where the process may already be gone.
+/// **Absolute**, because someone who reads the path in a log later cannot know
+/// the cwd of the process, which may be gone by then.
 fn dump_path() -> std::path::PathBuf {
     dump_dir().join(format!("dump-{}.txt", std::process::id()))
 }
@@ -171,12 +162,11 @@ fn dump_path() -> std::path::PathBuf {
 /// Poll for a requested dump and perform the sweep off the signal handler.
 ///
 /// The sweep must not run *in* the handler: it opens files, allocates, and takes
-/// locks. Doing it on a plain thread is also what keeps the default path — the
-/// in-flight report — entirely free of the re-entrancy hazard that put
-/// `--diag-backtrace` behind a flag (module docs).
+/// locks. On a plain thread, the in-flight report cannot cause the deadlock that
+/// keeps `--diag-backtrace` behind a flag (module docs).
 fn spawn_sweeper(session: Arc<SessionSlot>) {
-    // `install` runs once, from `main`; a second call's session is ignored
-    // along with the rest of it.
+    // `main` calls `install` once. A second call starts no sweeper, so its
+    // session is ignored.
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
         drop(
@@ -205,12 +195,13 @@ fn spawn_sweeper(session: Arc<SessionSlot>) {
     });
 }
 
-/// Answer a session viewer's `heph session inflight` (design amendment A13): a
-/// viewer never signals a process; it drops `inflight.request` in the session
-/// directory, and this — one `stat` per sweeper tick — writes the same
-/// in-flight report a `SIGQUIT` dump carries to `inflight.txt` (temp + rename)
-/// and removes the request. `true` when a request was answered: the caller then
-/// records `InflightWritten` so the viewer knows.
+/// Answer a session viewer's `heph session inflight`.
+///
+/// A viewer never signals a process. It creates `inflight.request` in the session
+/// directory. This function checks for that file, with one `stat` per sweeper
+/// tick. It writes the in-flight report of a `SIGQUIT` dump to `inflight.txt`
+/// (temp + rename) and removes the request. It returns `true` when it answered a
+/// request: the caller then records `InflightWritten`, which tells the viewer.
 fn answer_inflight_request(dir: &std::path::Path, render: impl FnOnce() -> String) -> bool {
     use crate::tui::session::files;
     let request = dir.join(files::INFLIGHT_REQUEST);
@@ -236,9 +227,9 @@ fn answer_inflight_request(dir: &std::path::Path, render: impl FnOnce() -> Strin
     }
 }
 
-/// Max threads dumped in one sweep. A cap is not arbitrary caution: each dump is
-/// an unwind, and a process with hundreds of threads would otherwise spend a long
-/// time with the unwinder lock changing hands.
+/// Max threads dumped in one sweep. Each dump is an unwind that takes the
+/// unwinder lock, so a process with many hundreds of threads would spend a long
+/// time on it.
 const MAX_THREADS: usize = 256;
 
 /// Pause between signalling successive threads.
@@ -246,11 +237,9 @@ const THREAD_GAP: std::time::Duration = std::time::Duration::from_millis(2);
 
 /// Write a dump to `path`.
 ///
-/// The path is a parameter rather than read from [`dump_path`] inside: that
-/// reads a process-global `OnceLock`, so a test wanting its own file had to set
-/// the global and thereby decide where *every other* test in the binary thought
-/// dumps went. That is what it did — silently, ordering-dependent, green
-/// locally and red on CI.
+/// The path is a parameter because [`dump_path`] reads a process-global
+/// `OnceLock`. A test that set the global to get its own file would also change
+/// where every other test in the binary sends its dumps.
 fn sweep(path: &std::path::Path) {
     let fd = match open_dump(path) {
         Ok(fd) => fd,
@@ -261,21 +250,20 @@ fn sweep(path: &std::path::Path) {
     };
     DIAG_FD.store(fd, Ordering::Relaxed);
 
-    // Opt-in, and deliberately *before* the inventory: the backtrace half is the
-    // half that can wedge the process (module docs), so if it does, the reader
-    // still gets a file whose contents show how far it got.
+    // Opt-in, and *before* the inventory. The backtraces can deadlock the process
+    // (module docs). If they do, the file still shows how far the sweep got.
     let n = if BACKTRACES.load(Ordering::Relaxed) && install_dump_handler() {
         sweep_threads()
     } else {
         0
     };
     write_inventory(fd);
-    // `warn!`, not `info!`: someone pressed `Ctrl-\` on a frozen build and the one
-    // thing they need back is where the dump went. At `info!` that line sits in
-    // the same stream as ordinary build chatter and scrolls past unread.
+    // `warn!`, not `info!`: someone who pressed `Ctrl-\` on a frozen build needs to
+    // know where the dump is. At `info!` the line is lost among the ordinary build
+    // output.
     //
-    // Naming the flag matters as much as the path: a reader who needed stacks and
-    // got none has no other way to learn they were available.
+    // The message names the flag because a reader who needed stacks and got none
+    // has no other way to learn that they are available.
     if n == 0 {
         warn!(
             path = %path.display(),
@@ -289,13 +277,13 @@ fn sweep(path: &std::path::Path) {
 
 /// Create the dump's directory and open the dump for writing.
 ///
-/// In the shared temp dir — the [`fallback_dump_dir`] — the directory must be
-/// private to this user: see [`ensure_private_dir`]. Under the resolved home it
-/// is created with default permissions, like the stall log beside it; only the
-/// fallback's own leaf is ever made `0700`, never a parent (a fresh `<home>`
-/// created here must not end up private).
+/// The [`fallback_dump_dir`] is in the shared temp dir, so it must be private to
+/// this user: see [`ensure_private_dir`]. Under the resolved home, the directory
+/// is created with default permissions, like the stall log beside it. Only the
+/// last directory of the fallback is made `0700`, never a parent: a new `<home>`
+/// created here must not become private.
 ///
-/// `O_NOFOLLOW`: never write a dump through a symlink someone else planted.
+/// `O_NOFOLLOW`: never write a dump through a symlink that someone else created.
 fn open_dump(path: &std::path::Path) -> Result<libc::c_int, String> {
     if let Some(dir) = path.parent() {
         if dir == fallback_dump_dir() {
@@ -324,7 +312,7 @@ fn open_dump(path: &std::path::Path) -> Result<libc::c_int, String> {
 /// and check that what is there now is a real directory, owned by this user,
 /// with no group/other access.
 ///
-/// The check, not the create, is what makes it safe: in a shared temp dir
+/// The check is what makes it safe, not the creation. In a shared temp dir,
 /// another user can create the directory first (with any mode) or put a symlink
 /// there, and `mkdir` on an existing path changes nothing.
 fn ensure_private_dir(dir: &std::path::Path) -> Result<(), String> {
@@ -362,25 +350,25 @@ fn ensure_private_dir(dir: &std::path::Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Append the parked-future state to the dump, after the thread backtraces.
+/// Render the state of the parked futures, which the dump holds after the thread
+/// backtraces.
 ///
-/// Thread backtraces answer "what is each *thread* doing", which for this engine
-/// is the wrong question. The work lives in futures parked on the heap: a wedged
-/// build shows every worker idle in `futex_wait` and every blocking-pool thread
-/// on an empty queue, and not one frame names the thousands of awaits that are
-/// actually stuck. The inventory is the other half of the dump, and on a lost
-/// wake-up it is the *only* half that says anything.
+/// Thread backtraces say what each *thread* does, but the work of this engine is
+/// in futures parked on the heap. In a stuck build, every worker is idle in
+/// `futex_wait` and every blocking-pool thread waits on an empty queue. No frame
+/// names the thousands of awaits that are stuck. After a lost wake-up, this
+/// report is the only part of the dump that shows the problem.
 ///
 /// Runs on the sweeper thread, after every signalled thread has written its
-/// frames — never inside the signal handler, and never with a blocking lock (see
-/// `hmemoizer::inventory`).
-/// Takes the sampling rather than doing it, so the caller that owns the timing
-/// decides when the picture is taken — and so the same picture can be handed to
-/// this and to the watchdog's renderer and the two compared.
+/// frames. It never runs inside the signal handler, and never takes a blocking
+/// lock (see `hmemoizer::inventory`).
+///
+/// The caller takes the snapshot, so it decides when. A test can also give one
+/// snapshot to this and to the watchdog's renderer, and compare the two.
 fn inventory_report(snapshot: &hcore::hmemoizer::ReportSnapshot) -> String {
-    // Same renderer the stall watchdog writes to its companion file, so the two
-    // are byte-identical and neither is the "truncated" one. No cap: this is
-    // read once, on a build that has already gone wrong.
+    // The stall watchdog writes its companion file with the same renderer, so the
+    // two texts are identical. There is no size cap: the report is read once, on a
+    // build that has already failed.
     format!("\n{}", hcore::hmemoizer::render_report(snapshot))
 }
 
@@ -393,8 +381,8 @@ fn write_inventory(fd: libc::c_int) {
     }
 }
 
-/// Signal used to make each thread dump itself. `SIGUSR1` is free here —
-/// `SIGUSR2` belongs to the pprof sampler and `SIGQUIT` is the trigger.
+/// Signal used to make each thread dump itself. `SIGUSR1` is free here:
+/// `SIGUSR2` belongs to the pprof sampler, and `SIGQUIT` is the trigger.
 const DUMP_SIGNAL: libc::c_int = libc::SIGUSR1;
 
 /// Signal every thread of this process in turn, pausing between each so no two
@@ -411,9 +399,8 @@ fn sweep_threads() -> usize {
             continue;
         };
         // SAFETY: `tgkill` on our own process group with a handler installed.
-        // `SYS_tgkill` rather than a hardcoded number — it is 234 on x86_64 but
-        // 131 on aarch64, and the wrong constant silently signals nothing (or
-        // something else entirely).
+        // `SYS_tgkill` rather than a hardcoded number: it is 234 on x86_64 but
+        // 131 on aarch64, and a wrong number silently calls something else.
         unsafe {
             libc::syscall(libc::SYS_tgkill, pid as i32, tid, DUMP_SIGNAL);
         }
@@ -423,13 +410,13 @@ fn sweep_threads() -> usize {
     n
 }
 
-/// macOS has no `tgkill`; the Mach layer is the way in.
+/// macOS has no `tgkill`, so this uses the Mach API.
 ///
-/// `task_threads` hands back a port for every thread in the task,
+/// `task_threads` returns a port for every thread in the task, and
 /// `pthread_from_mach_thread_np` converts each to the `pthread_t` that
-/// `pthread_kill` wants, and the port array is Mach-allocated memory the caller
-/// must hand back with `vm_deallocate`. Same serial pacing and cap as the Linux
-/// path, for the same reason: no two threads inside the unwinder at once.
+/// `pthread_kill` needs. Mach allocates the port array, and the caller must free
+/// it with `vm_deallocate`. The pause between threads and the cap are the same as
+/// on Linux, for the same reason: no two threads inside the unwinder at once.
 #[cfg(target_os = "macos")]
 fn sweep_threads() -> usize {
     let mut ports: mach2::mach_types::thread_act_array_t = std::ptr::null_mut();
@@ -478,9 +465,8 @@ fn sweep_threads() -> usize {
     n
 }
 
-/// Neither Linux nor macOS: no portable way to signal a specific thread, so dump
-/// the caller and say so rather than silently producing one backtrace where the
-/// reader expects all of them.
+/// Neither Linux nor macOS: there is no portable way to signal a specific thread.
+/// Dump only the caller, and warn, because the reader expects every thread.
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn sweep_threads() -> usize {
     warn!("Per-thread sweep is unsupported on this platform; dumping the calling thread only");
@@ -488,8 +474,8 @@ fn sweep_threads() -> usize {
     1
 }
 
-/// The OS thread id, for correlating a dump with the `tgkill`ed thread. Only
-/// meaningful on Linux (where this diagnostic is used); `-1` elsewhere.
+/// The OS thread id, which matches a backtrace to the signalled thread. Only
+/// Linux has one here. It is `-1` elsewhere.
 #[cfg(target_os = "linux")]
 fn os_tid() -> i64 {
     // SAFETY: gettid is a plain syscall, async-signal-safe.
@@ -501,10 +487,10 @@ fn os_tid() -> i64 {
 }
 
 /// Install [`on_dump_signal`] for [`DUMP_SIGNAL`], once, and only over the
-/// default disposition: a handler someone else installed — the entrypoint
-/// relay's listener for SIGUSR1 — is never replaced, which would leave the
-/// tool's SIGUSR1s to land here. `false` when the signal is not ours to use
-/// (the sweep then dumps no per-thread stacks).
+/// default disposition. It never replaces the handler of someone else, such as
+/// the SIGUSR1 listener of the entrypoint relay: the SIGUSR1s meant for the tool
+/// would then arrive here. Returns `false` when another handler has the signal,
+/// and the sweep then dumps no per-thread stacks.
 fn install_dump_handler() -> bool {
     static INSTALLED: AtomicBool = AtomicBool::new(false);
     if INSTALLED.load(Ordering::Acquire) {
@@ -531,9 +517,9 @@ fn install_dump_handler() -> bool {
 }
 
 extern "C" fn on_dump_signal(_sig: libc::c_int) {
-    // Once installed this handler stays: a SIGUSR1 sent to heph while an
-    // entrypoint runs is the tool's (the relay forwards it), not a request
-    // for heph's own stacks (R9).
+    // Once installed, this handler stays. A SIGUSR1 sent to heph while an
+    // entrypoint runs is meant for the tool (the relay forwards it). It is not a
+    // request for the stacks of heph.
     if hcore::shutdown::is_transparent() {
         return;
     }
@@ -555,20 +541,19 @@ extern "C" fn on_dump_signal(_sig: libc::c_int) {
 mod tests {
     use super::*;
 
-    /// The dump carries the parked-future state, and says how to turn on the
-    /// two views that are still gated.
+    /// The dump holds the state of the parked futures, and says how to turn on the
+    /// two sections that are off by default.
     ///
-    /// Thread backtraces alone answered "every thread is idle" on a wedged run
-    /// — true, and useless. The inventory is the half that names the stuck work,
-    /// and the gated sections must announce themselves rather than being absent,
-    /// or the next reader has no way to know a deeper view exists.
+    /// On a stuck run, thread backtraces only show that every thread is idle. The
+    /// inventory names the stuck work. A section that is off must say so, or the
+    /// reader cannot know that it exists.
     #[test]
     fn the_dump_carries_the_in_flight_state_and_names_its_gated_sections() {
         let text = inventory_report(&hcore::hmemoizer::capture_report());
         assert!(text.contains("in-flight inventory"), "{text}");
         assert!(text.contains("memoizer wait-for graph"), "{text}");
         assert!(text.contains("memoizer phases"), "{text}");
-        // Unset in a test process, so both must self-describe.
+        // Both variables are unset in a test process, so the dump must name them.
         assert!(text.contains("HEPH_DEBUG_MEMOIZER_CYCLE"), "{text}");
         assert!(text.contains("HEPH_PHASE_TRACE"), "{text}");
     }
@@ -576,20 +561,17 @@ mod tests {
     /// `SIGQUIT` writes the in-flight report and installs **no** signal handler
     /// unless `--diag-backtrace` asked for one.
     ///
-    /// The handler is the hazard: it captures a backtrace (DWARF unwinder) and
-    /// `format!`s it (allocator) from inside a signal, so a thread interrupted
-    /// in `malloc` deadlocks the process — observed on a real run, which is how
-    /// this default came to be. Asserting on `SIGUSR1`'s disposition rather than
-    /// on the file contents is deliberate: "no backtrace text appeared" would
-    /// also pass on a build where the sweep ran and simply found nothing, while
-    /// a handler still installed is the actual footgun.
+    /// The handler captures a backtrace (DWARF unwinder) and `format!`s it
+    /// (allocator) from inside a signal, so a thread interrupted in `malloc`
+    /// deadlocks the process. The test asserts on the disposition of `SIGUSR1`,
+    /// not on the file contents: a sweep that ran and found no thread would also
+    /// write no backtrace text.
     ///
-    /// Only the *off* path is exercised end to end. Driving the on path here
-    /// would signal every thread of the test binary — i.e. reproduce the
-    /// deadlock this test exists because of. For the same reason the flag round
-    /// trip is asserted *inside* this test rather than beside it: `BACKTRACES`
-    /// is process-global, and a sibling test setting it to `true` in parallel
-    /// with the `sweep()` below is exactly that reproduction, by accident.
+    /// Only the *off* path runs end to end. The on path would signal every thread
+    /// of the test binary, and could cause that deadlock. For the same reason,
+    /// this test also checks that the flag is stored: `BACKTRACES` is
+    /// process-global, and another test that set it to `true` in parallel would
+    /// turn the backtraces on for the `sweep()` below.
     #[test]
     fn a_dump_installs_no_handler_unless_backtraces_were_asked_for() {
         fn sigusr1_disposition() -> libc::sighandler_t {
@@ -604,8 +586,8 @@ mod tests {
             old.sa_sigaction
         }
 
-        // The flag reaches the sweeper. Without this the gate below could be
-        // wired to a constant and still pass.
+        // The flag reaches the sweeper. Without this check, the test would also
+        // pass if `install` ignored its argument.
         install(true, Arc::new(SessionSlot::new()));
         assert!(BACKTRACES.load(Ordering::Relaxed));
         install(false, Arc::new(SessionSlot::new()));
@@ -614,9 +596,9 @@ mod tests {
         let before = sigusr1_disposition();
 
         // Its own path, never `set_dump_dir`: that writes a process-global
-        // `OnceLock`, so this test would decide where every *other* test in the
-        // binary thinks dumps go — which is exactly how it broke
-        // `the_dump_path_is_absolute`, ordering-dependent and only on CI.
+        // `OnceLock`, so it would change where every other test in the binary
+        // sends its dumps, and `the_dump_path_is_absolute` would depend on the
+        // order of the tests.
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("dump.txt");
 
@@ -629,8 +611,8 @@ mod tests {
              the path that deadlocks a process interrupted inside the allocator"
         );
 
-        // The half that is always safe to produce must still be there — the
-        // point of the gate is to keep it, not to make SIGQUIT do nothing.
+        // The in-flight report is always safe to produce, so it must be there
+        // without the flag.
         let text = std::fs::read_to_string(&path).expect("dump written");
         assert!(
             text.contains("in-flight inventory"),
@@ -638,13 +620,8 @@ mod tests {
         );
     }
 
-    /// The dump lands at an absolute path.
-    ///
-    /// It used to be the literal `.heph3/diag/dump-<pid>.txt`, resolved against whatever cwd
-    /// the process was launched from — so telling someone where their dump went
-    /// meant telling them "under the directory you started the build in", which
-    /// is a round trip in exactly the situation where the process may already be
-    /// gone.
+    /// A relative path would only make sense to someone who knows the cwd of the
+    /// process, which may be gone when they read the path.
     #[test]
     fn the_dump_path_is_absolute() {
         let path = dump_path();
@@ -653,8 +630,8 @@ mod tests {
             path.ends_with(format!("dump-{}.txt", std::process::id())),
             "{path:?}"
         );
-        // No test sets `DUMP_DIR` (it is process-global), but tolerate one that
-        // did: either way the dump sits in a diag dir.
+        // No test sets `DUMP_DIR` (it is process-global), but this accepts both
+        // cases: the dump is in a diag dir either way.
         assert!(
             path.parent()
                 .is_some_and(|p| p.ends_with("diag") || p == fallback_dump_dir()),
@@ -662,12 +639,11 @@ mod tests {
         );
     }
 
-    /// Before the home is resolved, dumps go under the system temp dir — not a
-    /// cwd-relative guess at a home dir that may not be the workspace's.
+    /// Before the home is resolved, dumps go under the system temp dir. A home dir
+    /// guessed from the cwd may not be the home of the workspace.
     ///
     /// Tests the fallback itself rather than [`dump_dir`], which reads the
-    /// process-global `DUMP_DIR`: asserting through it would race any test that
-    /// set it.
+    /// process-global `DUMP_DIR` and would race with any test that sets it.
     #[test]
     fn the_fallback_dump_dir_is_under_the_temp_dir() {
         let dir = fallback_dump_dir();
@@ -684,7 +660,6 @@ mod tests {
         );
     }
 
-    /// A symlink planted where the dump goes is not written through.
     #[test]
     fn a_dump_is_not_written_through_a_symlink() {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -702,7 +677,6 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&target).expect("read"), "untouched");
     }
 
-    /// The private dir is created `0700` — only the leaf, not its parents.
     #[test]
     fn a_fresh_private_dir_is_0700_and_its_parents_are_not() {
         use std::os::unix::fs::PermissionsExt;
@@ -720,8 +694,6 @@ mod tests {
         );
     }
 
-    /// A dir that already exists open to others — or that is a symlink — is
-    /// refused rather than written into.
     #[test]
     fn a_preexisting_open_or_symlinked_private_dir_is_refused() {
         use std::os::unix::fs::PermissionsExt;
@@ -748,21 +720,17 @@ mod tests {
     }
 
     /// The `SIGQUIT` dump and the watchdog's companion file must be the same
-    /// text. Two formats for one thing means a reader has to work out which of
-    /// them is the truncated one, during an incident, which is exactly when
-    /// nobody should be reverse-engineering a diagnostic.
+    /// text. With two formats, a reader would have to find out which of them is
+    /// incomplete.
     ///
-    /// Both sides are the *writers*, not one library function against itself:
-    /// `inventory_report` is what the `SIGQUIT` sweeper appends to the dump,
-    /// `InflightLog::render` is what `heph run`'s stall watchdog writes to the
-    /// companion file. Change either and this fails.
+    /// The test compares the two *writers*: `inventory_report` is what the
+    /// `SIGQUIT` sweeper appends to the dump, and `InflightLog::render` is what
+    /// the stall watchdog of `heph run` writes to the companion file. A change to
+    /// only one of them fails here.
     ///
-    /// Both render *one* snapshot. Calling the renderers back to back compared
-    /// two separate reads of process-wide memoizer state instead, and any other
-    /// test in this binary building a request between them changed one read and
-    /// not the other — a ~10%-per-run failure that had nothing to do with the
-    /// formats being compared. Sampling once removes the only variable this test
-    /// was never about.
+    /// Both render *one* snapshot. The memoizer state is process-wide, so with
+    /// two snapshots, another test that builds a request between them would make
+    /// this test fail.
     #[test]
     fn the_dump_and_the_watchdog_companion_file_render_identically() {
         let snapshot = hcore::hmemoizer::capture_report();
@@ -772,8 +740,6 @@ mod tests {
         );
     }
 
-    /// A13: a request file is answered once — report written atomically,
-    /// request removed — and no request costs only the `stat`.
     #[test]
     fn an_inflight_request_is_answered_once() {
         use crate::tui::session::files;

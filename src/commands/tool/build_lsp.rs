@@ -28,8 +28,8 @@ pub struct Args {
 }
 
 /// `heph tool build-lsp --explain … --json`: the classification of one
-/// position. Fields are declared in key order, which is the order the command
-/// printed them in before it opted in.
+/// position. Fields are declared in alphabetical order, the order in which
+/// older hephs print the keys.
 #[derive(Debug, serde::Serialize, output::Record)]
 pub struct ExplainView<'a> {
     /// 1-based column, counted in characters.
@@ -77,17 +77,17 @@ pub fn execute(
     }
     // Engine construction spawns background tasks (signal/shutdown handlers), so
     // it must run inside a runtime context. The LSP itself is a blocking stdio
-    // loop that owns its own lifecycle via the LSP shutdown/exit handshake, so we
-    // run it on this thread rather than through the TUI/engine shutdown path.
+    // loop that ends with the LSP shutdown/exit handshake, so it runs on this
+    // thread and not through the TUI/engine shutdown path.
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .context("building tokio runtime for build-lsp")?;
     let _guard = runtime.enter();
     // The server builds a new engine when a local plugin or the config file
-    // changes. Each is built unwired, and Ctrl-C is wired once, to whichever
-    // engine serves at the time: wiring each one would leave a SIGINT task,
-    // a shutdown task and the hooks of every engine replaced behind.
+    // changes. Each is built without a Ctrl-C handler. One handler cancels
+    // whichever engine serves at the time. A handler per engine would leak a
+    // SIGINT task, a shutdown task and the hooks of every replaced engine.
     let current: Arc<std::sync::Mutex<std::sync::Weak<crate::engine::Engine>>> = Arc::default();
     let _shutdown = bootstrap::cancel_on_ctrl_c({
         let current = Arc::clone(&current);
@@ -99,9 +99,8 @@ pub fn execute(
     let engines = crate::pluginbuildfile::LspEngineFactory::new(root, {
         let (global, session) = (global.clone(), Arc::clone(session));
         move || {
-            // An editor's server: a missing cache backend leaves that cache
-            // out with a warning rather than leaving the editor with no
-            // server (D23).
+            // A missing cache backend leaves that cache out with a warning.
+            // An error here would leave the editor with no server.
             let engine = bootstrap::new_rebuildable_engine(&global, &session)?;
             if let Ok(mut current) = current.lock() {
                 *current = Arc::downgrade(&engine);
@@ -171,9 +170,9 @@ mod tests {
         .expect("--json with --explain");
     }
 
-    /// The keys, their order and their values are what `--explain --json`
-    /// printed before the command opted in: `file`, `line` and `col` merged
-    /// with the resolver's `site`, `reason` and `degraded`.
+    /// `--explain --json` keeps the keys, order and values that older hephs
+    /// print: `file`, `line` and `col` merged with the resolver's `site`,
+    /// `reason` and `degraded`.
     #[test]
     fn explain_json_keeps_its_shape() {
         let e = explanation();

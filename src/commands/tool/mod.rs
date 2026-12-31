@@ -51,16 +51,16 @@ pub enum ToolCommands {
     Gc(gc::GcArgs),
     /// Remove the selected targets' entries from the local cache
     ///
-    /// Deletes every locally cached revision of the selected target(s) — all of
-    /// them, whatever their `cache.history` budget and whether or not the target
-    /// still exists. `gc` is the sweep that reclaims space without being told
-    /// what; this is the one you point at something.
+    /// Deletes every locally cached revision of the selected target(s), whatever
+    /// their `cache.history` budget and whether or not the target still exists.
+    /// `gc` finds what to remove by itself; this command removes what you
+    /// select.
     ///
     /// Targets are selected exactly as for `run`: an address, a label followed
     /// by a package matcher, or `-e '<expr>'` (described below). The selection is
-    /// required — there is no whole-cache default, since this command deletes.
-    /// A selection that needs no resolution — an address, or `all <package
-    /// matcher>` — is answered from the cache alone: no BUILD files are read, so
+    /// required: there is no whole-cache default, since this command deletes.
+    /// A selection that needs no resolution (an address, or `all <package
+    /// matcher>`) is answered from the cache alone. No BUILD files are read, so
     /// an entry whose target has since been deleted is still cleanable.
     /// `label(...)` resolves the graph.
     ///
@@ -93,13 +93,13 @@ pub enum ToolCommands {
     GenGitignore(codegen::RemovedGenGitignoreArgs),
     /// Inspect and reclaim persistent scratch caches
     ///
-    /// A scratch cache is a directory a target declares and carries between runs
-    /// to go faster — a compiler cache, a dependency cache. Nothing else bounds
-    /// their growth, so this is where you look when disk is short, and
-    /// `heph tool gc` is what sweeps them on a schedule.
+    /// A scratch cache is a directory a target declares and keeps between runs
+    /// to go faster, such as a compiler cache or a dependency cache. Look here
+    /// when the disk is nearly full. Only this command and `heph tool gc`, which
+    /// has size and age budgets for them, limit their growth.
     ///
     /// Removing one is always safe: a target's outputs are identical whether its
-    /// scratch is warm, cold or absent, so it costs time and nothing else.
+    /// scratch is warm, cold or absent, so it costs only time.
     ///
     /// Example: `heph tool scratch ls`
     Scratch(scratch::ScratchArgs),

@@ -111,9 +111,9 @@ fn format_stdin() -> anyhow::Result<()> {
 
 /// What `build-fmt` does with one file whose source is `src`: the formatted
 /// bytes to write (and, under `--check`, the file to report), or `None` to
-/// leave it. The rule the `build-format-check` target applies too: a
-/// skip-file directive counts as formatted, and a file that doesn't parse
-/// fails the run, named, rather than being hidden.
+/// leave it. The `build-format-check` target applies the same rule: a skip-file
+/// directive counts as formatted, and a file that doesn't parse fails the run
+/// with an error that names it.
 fn decide(name: &str, src: &str, cfg: Config) -> anyhow::Result<Option<String>> {
     Ok(match hxstarlark_fmt::reformat(name, src, cfg)? {
         Reformat::Unchanged => None,
