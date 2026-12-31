@@ -24,16 +24,28 @@ fn race_with_pre_run() -> anyhow::Result<hcore::fsutil::TempDir> {
     Ok(dir)
 }
 
+/// The `with_dep` fixture, whose `//lib` has a test and declares `test.gen`.
+fn with_test_gen() -> anyhow::Result<hcore::fsutil::TempDir> {
+    let dir = fixture("with_dep")?;
+    let lib = dir.path().join("lib");
+    std::fs::write(
+        lib.join("BUILD"),
+        r#"provider_state(provider = "go", test = {"gen": {"out": ["testdata/*.golden"]}})"#,
+    )?;
+    std::fs::write(lib.join("lib_test.go"), "package lib\n")?;
+    Ok(dir)
+}
+
 // The go provider's `list` reports the labels, the driver and `has_codegen` of
 // each target. When these facts rule a target out, a walk trusts them and does
 // not resolve the spec. So every known listed fact must be exactly what `get`
 // and `parse` return.
 //
-// `heph validate` makes this check, and the test runs it over three fixtures.
+// `heph validate` makes this check, and the test runs it over four fixtures.
 // Together they have lint/format (a golangci config), a binary, internal tests,
-// external (`_test` package) tests, and a state that varies by package (`pre_run`
-// under `//racy`). So the check compares every name in the go provider's table,
-// in every variant.
+// external (`_test` package) tests, a package with `test.gen`, and a state that
+// varies by package (`pre_run` under `//racy`). So the check compares every name
+// in the go provider's table, in every variant.
 #[tokio::test]
 async fn go_listed_facts_equal_spec_and_def() -> anyhow::Result<()> {
     require_go!();
@@ -43,6 +55,7 @@ async fn go_listed_facts_equal_spec_and_def() -> anyhow::Result<()> {
         ("with_dep", fixture("with_dep")?),
         ("race", race_with_pre_run()?),
         ("xtest", fixture("xtest")?),
+        ("gen", with_test_gen()?),
     ] {
         let ws = make_workspace(dir)?;
         let mismatches = ws
@@ -92,6 +105,7 @@ async fn go_listed_facts_equal_spec_and_def() -> anyhow::Result<()> {
         "build_xtest",
         "xtest",
         "xtest_race",
+        "test_gen",
         "test_run",
         "test_file",
         "test_debug",
@@ -157,13 +171,14 @@ async fn auth_status_never_gets_go() -> anyhow::Result<()> {
     Ok(())
 }
 
-// Every go name except `format` and `lint` lists `has_codegen = false`, so
-// `tree_output()` drops it without its def. For `format` and `lint` the fact is
-// unknown, so the def decides.
+// Every go name except `format`, `lint` and `test_gen` lists
+// `has_codegen = false`, so `tree_output()` drops it without its def. For
+// `format` and `lint` the fact is unknown, and for `test_gen` it is true, so the
+// def decides.
 #[tokio::test]
 async fn tree_output_to_reads_has_codegen() -> anyhow::Result<()> {
     require_go!();
-    let ws = make_workspace(fixture("with_dep")?)?;
+    let ws = make_workspace(with_test_gen()?)?;
     let addrs: Vec<Addr> = ws
         .engine
         .clone()
@@ -176,10 +191,13 @@ async fn tree_output_to_reads_has_codegen() -> anyhow::Result<()> {
         .await?;
     let names: BTreeSet<String> = addrs.iter().map(|a| a.name.clone()).collect();
     assert!(
-        names.iter().all(|n| n == "format" || n == "lint"),
-        "only format/lint write a tree: {names:?}"
+        names
+            .iter()
+            .all(|n| n == "format" || n == "lint" || n == "test_gen"),
+        "only format/lint/test_gen write a tree: {names:?}"
     );
     assert!(names.contains("format"), "{names:?}");
+    assert!(names.contains("test_gen"), "{names:?}");
     Ok(())
 }
 
