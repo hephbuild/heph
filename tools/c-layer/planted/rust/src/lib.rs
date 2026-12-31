@@ -4,7 +4,7 @@
 #[cfg(test)]
 mod tests {
     use std::hint::{black_box, spin_loop};
-    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     /// `miri` must stop it.
     #[test]
@@ -22,26 +22,23 @@ mod tests {
     struct Apart<T>(T);
 
     /// `rust-tsan` must stop it, every time. As in `race.c`: one write after the other, with only a
-    /// relaxed flag between them, which orders nothing.
+    /// relaxed flag between them, which orders nothing. The first thread must not wait for the second
+    /// write: TSan remembers only the last events of a thread, each call of a function is one, and it
+    /// says nothing of a race whose first write it has forgotten.
     #[test]
     fn writes_from_two_threads() {
         static mut SHARED: Apart<u32> = Apart(0);
-        static TURN: Apart<AtomicU32> = Apart(AtomicU32::new(0));
+        static WRITTEN: Apart<AtomicBool> = Apart(AtomicBool::new(false));
         // SAFETY: none, on purpose.
         let write = || unsafe { (&raw mut SHARED.0).write(black_box(1)) };
-        let wait_for = |turn| {
-            while TURN.0.load(Ordering::Relaxed) != turn {
-                spin_loop();
-            }
-        };
         let other = std::thread::spawn(move || {
             write();
-            TURN.0.store(1, Ordering::Relaxed);
-            wait_for(2);
+            WRITTEN.0.store(true, Ordering::Relaxed);
         });
-        wait_for(1);
+        while !WRITTEN.0.load(Ordering::Relaxed) {
+            spin_loop();
+        }
         write();
-        TURN.0.store(2, Ordering::Relaxed);
         other.join().expect("join");
     }
 }
