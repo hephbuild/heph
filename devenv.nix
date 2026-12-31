@@ -296,6 +296,7 @@ let
     "output"
     "output-derive"
     "protogen"
+    "comment-check"
   ];
   qualityCrates = lib.concatMapStringsSep " " (c: "-p ${c}") qualityCrateNames;
 
@@ -695,6 +696,10 @@ in
   # interpolation hole rather than the flags guards nothing.
   scripts.lint.exec = ''
     set -euo pipefail
+    # First, because it takes seconds and the rest takes minutes. It must also
+    # come before the target of a cross lint is set, since it runs on the host.
+    echo '> comments'
+    cargo run --quiet --locked -p comment-check
     host="$(rustc -vV | sed -n 's/^host: //p')"
     target="''${HEPH_LINT_TARGET:-$host}"
     if [ "$target" != "$host" ]; then

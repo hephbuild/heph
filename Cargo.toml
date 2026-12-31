@@ -75,6 +75,7 @@ members = [
     "crates/output",
     "crates/output-derive",
     "tools/protogen",
+    "tools/comment-check",
 ]
 
 [workspace.dependencies]
