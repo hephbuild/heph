@@ -1,0 +1,799 @@
+//! What an engine knows of its machine's CAs, and what a command gets of them.
+//! Found at most once, when the first command is about to start.
+
+use super::attempts::Attempts;
+use super::certs::{CertSet, NamedFile, Sha, read_named, read_source_or_skip};
+use super::inherit::Inherited;
+use super::store::{OsCas, OsStore, SystemStore};
+use super::table::{CA_VARS, CaVarKind, PUBLIC_FILES};
+use super::{OwnEnv, bundle};
+use anyhow::Context as _;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::ffi::{OsStr, OsString};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, SystemTime};
+
+/// `off` and `on`; without it heph decides.
+pub const MODE_ENV: &str = "HEPH_ADDED_CAS";
+
+/// How long the machine's store and files may take, and a bundle's write.
+const LIMIT: Duration = Duration::from_secs(5);
+
+/// When the settings apply.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    /// On a machine that has something to add.
+    Auto,
+    /// Even when heph finds nothing to add.
+    On,
+    Off,
+}
+
+impl Mode {
+    /// The mode that the value of [`MODE_ENV`] asks for.
+    pub fn parse(value: Option<&OsStr>) -> anyhow::Result<Self> {
+        match value.map(OsStr::to_str) {
+            None | Some(Some("")) => Ok(Self::Auto),
+            Some(Some("on")) => Ok(Self::On),
+            Some(Some("off")) => Ok(Self::Off),
+            Some(_) => anyhow::bail!(
+                "{MODE_ENV} is {:?}: it can be `on` or `off`, or not set",
+                value.unwrap_or_default()
+            ),
+        }
+    }
+}
+
+/// Where an engine takes the settings from. The default is none: a test that
+/// does not ask for them runs the same on every machine.
+#[derive(Clone)]
+pub struct MachineConfig {
+    pub mode: Mode,
+    pub store: Arc<dyn OsStore>,
+    /// heph's own environment.
+    pub env: OwnEnv,
+    pub inherited: Inherited,
+}
+
+impl MachineConfig {
+    /// Those of this process, on this machine.
+    pub fn of_process(inherited: Inherited) -> anyhow::Result<Self> {
+        Ok(Self {
+            mode: Mode::parse(std::env::var_os(MODE_ENV).as_deref())?,
+            store: Arc::new(SystemStore),
+            env: std::env::vars_os().collect(),
+            inherited,
+        })
+    }
+}
+
+impl Default for MachineConfig {
+    fn default() -> Self {
+        Self {
+            mode: Mode::Off,
+            store: Arc::new(SystemStore),
+            env: OwnEnv::new(),
+            inherited: Inherited::default(),
+        }
+    }
+}
+
+/// Without `env`, which holds the user's secrets.
+impl std::fmt::Debug for MachineConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MachineConfig")
+            .field("mode", &self.mode)
+            .field("inherited", &self.inherited)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PartialEq for MachineConfig {
+    fn eq(&self, other: &Self) -> bool {
+        self.mode == other.mode
+            && Arc::ptr_eq(&self.store, &other.store)
+            && self.env == other.env
+            && self.inherited == other.inherited
+    }
+}
+
+/// Why a command gets nothing.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Nothing {
+    /// The machine has only the public CAs.
+    ToAdd,
+    Off,
+    /// heph could not find out, or could not write the bundle, and why.
+    Failed(Arc<str>),
+}
+
+/// What a command got.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Applied {
+    pub bundle: PathBuf,
+    /// The [`CA_VARS`] whose value the target or a credential decided.
+    pub overridden: Vec<&'static str>,
+}
+
+/// The CAs of this machine, when it has some to add.
+#[derive(Debug, Clone)]
+struct MachineCas {
+    all: CertSet,
+    denied: CertSet,
+}
+
+/// Variables of a command that have heph's own values, with the CAs in the files
+/// they name.
+type Copied = BTreeMap<String, CertSet>;
+
+/// What a bundle is made for: a runner's CAs, and the names in [`Copied`]. Their
+/// files are heph's own, the same for the whole process.
+type BundleKey = (Sha, Vec<String>);
+
+/// The settings of one engine.
+pub struct Machine {
+    cfg: MachineConfig,
+    dir: PathBuf,
+    /// `None` when there is nothing to add.
+    cas: Attempts<Option<Machine>>,
+    bundles: Mutex<HashMap<BundleKey, Arc<Attempts<PathBuf>>>>,
+    /// The files that variables with heph's own values name, each looked at once.
+    files: Mutex<HashMap<OsString, NamedFile>>,
+}
+
+impl std::fmt::Debug for Machine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Machine")
+            .field("cfg", &self.cfg)
+            .field("dir", &self.dir)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Machine {
+    /// `home` is heph's.
+    pub fn new(cfg: MachineConfig, home: &Path) -> Self {
+        Self {
+            cfg,
+            dir: home.join(bundle::MACHINE_DIR),
+            cas: Attempts::default(),
+            bundles: Mutex::default(),
+            files: Mutex::default(),
+        }
+    }
+
+    /// The folder of the bundles.
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// Whether this machine has something for its commands. Whoever has to ask a
+    /// runner for its CAs asks this first: without, there is no question.
+    ///
+    /// Free after the first time. This and [`apply`](Self::apply) are cancelled
+    /// by dropping them, and leave no partial file.
+    pub async fn check(&self) -> Result<(), Nothing> {
+        self.cas().await.map(drop)
+    }
+
+    /// Point the CA variables of a command at the bundle. Without something to
+    /// add, or when that fails, `env` stays as it is.
+    ///
+    /// `env` is what the target gets before its runner adds anything, so the
+    /// runner's own values stay below these. `runner` are the CAs that only this
+    /// runner trusts, and `presented` names what credentials set.
+    ///
+    /// - What a credential presents stays.
+    /// - A variable of any name with heph's own value was copied from there,
+    ///   whoever copied it. If it names a list of CAs, it gets the bundle, and
+    ///   the bundle those CAs.
+    /// - Any other value is the target's, and stays. A target that declares the
+    ///   [`CaVarKind::Main`] variable chose its list, so none of those that
+    ///   replace a tool's list is added.
+    pub async fn apply(
+        &self,
+        env: &mut Vec<(OsString, OsString)>,
+        runner: &CertSet,
+        presented: &BTreeSet<String>,
+    ) -> Result<Applied, Nothing> {
+        let machine = self.cas().await?;
+        let copied = self.copied(env, presented).await;
+        let bundle = self.bundle(&machine, runner, &copied).await?;
+
+        let declared: Vec<_> = CA_VARS
+            .iter()
+            .filter(|v| !copied.contains_key(v.name) && env.iter().any(|(k, _)| k == v.name))
+            .collect();
+        let chose_its_list = declared.iter().any(|v| v.kind == CaVarKind::Main);
+        for (_, value) in env
+            .iter_mut()
+            .filter(|(k, _)| k.to_str().is_some_and(|k| copied.contains_key(k)))
+        {
+            *value = bundle.clone().into_os_string();
+        }
+        for var in CA_VARS {
+            let left_out = chose_its_list && var.kind == CaVarKind::Replaces;
+            if !left_out && !env.iter().any(|(k, _)| k == var.name) {
+                env.push((var.name.into(), bundle.clone().into_os_string()));
+            }
+        }
+        Ok(Applied {
+            bundle,
+            overridden: declared.iter().map(|v| v.name).collect(),
+        })
+    }
+
+    async fn cas(&self) -> Result<Machine, Nothing> {
+        if self.cfg.mode == Mode::Off {
+            return Err(Nothing::Off);
+        }
+        let found = self.cas.get(|| async {
+            let cfg = self.cfg.clone();
+            let found = on_a_thread("find this machine's CAs", move || {
+                find(&cfg, Path::new("/"))
+            });
+            found.await.inspect_err(warn_no_settings)
+        });
+        match found.await {
+            Ok(Some(machine)) => Ok(machine),
+            Ok(None) => Err(Nothing::ToAdd),
+            Err(why) => Err(Nothing::Failed(why)),
+        }
+    }
+
+    /// The variables of `env` that name a list of CAs by heph's own value.
+    async fn copied(&self, env: &[(OsString, OsString)], presented: &BTreeSet<String>) -> Copied {
+        let same: Vec<(&str, &OsString)> = env
+            .iter()
+            .filter(|(k, v)| self.cfg.env.get(k) == Some(v) && Path::new(v).is_absolute())
+            .filter_map(|(k, v)| Some((k.to_str()?, v)))
+            .filter(|(k, _)| bundle::is_plain_name(k) && !presented.contains(*k))
+            .collect();
+        let new: BTreeSet<OsString> = {
+            let files = self.files.lock().unwrap_or_else(PoisonError::into_inner);
+            same.iter()
+                .filter(|(_, v)| !files.contains_key(*v))
+                .map(|(_, v)| (*v).clone())
+                .collect()
+        };
+        if !new.is_empty() {
+            let paths = new.clone();
+            let read = on_a_thread("read the files that variables name", move || {
+                Ok(paths.iter().map(|p| read_named(Path::new(p))).collect())
+            });
+            let read: Vec<NamedFile> = read.await.unwrap_or_else(|e| {
+                warn_no_settings(&e);
+                // Taken for no lists of CAs from here on, so that no other target
+                // waits for them.
+                vec![NamedFile::default(); new.len()]
+            });
+            let mut files = self.files.lock().unwrap_or_else(PoisonError::into_inner);
+            files.extend(new.into_iter().zip(read));
+        }
+        let files = self.files.lock().unwrap_or_else(PoisonError::into_inner);
+        same.into_iter()
+            .filter_map(|(name, value)| {
+                let file = files.get(value)?;
+                // The name says what the file is for.
+                let known = CA_VARS.iter().any(|v| v.name == name);
+                (file.is_ca_list || (known && !file.certs.is_empty()))
+                    .then(|| (name.to_string(), file.certs.clone()))
+            })
+            .collect()
+    }
+
+    /// The bundle for the commands of a runner with the CAs `runner`, that have
+    /// `copied`.
+    async fn bundle(
+        &self,
+        machine: &Machine,
+        runner: &CertSet,
+        copied: &Copied,
+    ) -> Result<PathBuf, Nothing> {
+        let key = (*runner.id(), copied.keys().cloned().collect());
+        let (bundle, first) = {
+            let mut bundles = self.bundles.lock().unwrap_or_else(PoisonError::into_inner);
+            // The first bundle sweeps the folder, for all of them.
+            let first = bundles.is_empty();
+            (Arc::clone(bundles.entry(key).or_default()), first)
+        };
+        let written = bundle.get(|| async {
+            let machine = machine.clone();
+            // What the machine has already is not the runner's to add, and what
+            // it denies nobody adds.
+            let runner = runner
+                .union(&self.cfg.inherited.runner)
+                .without(&machine.all)
+                .without(&machine.denied);
+            let (own, dir) = (self.cfg.env.clone(), self.dir.clone());
+            let copied = copied.clone();
+            let written = on_a_thread("write the CA bundle", move || {
+                let all = copied
+                    .values()
+                    .fold(machine.all.union(&runner), |all, file| all.union(file))
+                    .without(&machine.denied);
+                let names = copied.keys().map(String::as_str);
+                let path = bundle::ensure(&dir, &bundle::render(&own, names, &all, &runner))?;
+                if first {
+                    bundle::sweep(&dir, SystemTime::now());
+                }
+                Ok(path)
+            });
+            written.await.inspect_err(warn_no_settings)
+        });
+        written.await.map_err(Nothing::Failed)
+    }
+}
+
+fn warn_no_settings(e: &anyhow::Error) {
+    tracing::warn!(
+        error = %format!("{e:#}"),
+        "targets may run without the CAs added to this machine"
+    );
+}
+
+/// Run `f`, which may hang, for at most [`LIMIT`].
+///
+/// A thread of its own rather than the runtime's: the runtime waits for its
+/// blocking threads when it ends, and would hang with it.
+async fn on_a_thread<T: Send + 'static>(
+    what: &'static str,
+    f: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
+) -> anyhow::Result<T> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("heph-machine".to_string())
+        .spawn(move || {
+            // Nobody waits any more after a cancel or the limit.
+            _ = tx.send(f());
+        })
+        .with_context(|| format!("{what}: start a thread"))?;
+    match tokio::time::timeout(LIMIT, rx).await {
+        Ok(Ok(result)) => result.context(what),
+        Ok(Err(_)) => anyhow::bail!("{what}: it panicked"),
+        Err(_) => anyhow::bail!("{what}: no answer within {} seconds", LIMIT.as_secs()),
+    }
+}
+
+/// Whether the file at `path`, with links followed, is a system's own bundle.
+fn is_the_systems(root: &Path, path: &Path) -> bool {
+    path.canonicalize().is_ok_and(|path| {
+        PUBLIC_FILES
+            .iter()
+            .any(|f| root.join(f).canonicalize().is_ok_and(|f| f == path))
+    })
+}
+
+/// The CAs of this machine, or `None` when they are only the public ones.
+/// `root` is `/` outside tests.
+fn find(cfg: &MachineConfig, root: &Path) -> anyhow::Result<Option<Machine>> {
+    let OsCas {
+        added,
+        public,
+        denied,
+    } = cfg.store.read().context("read the system's CA store")?;
+
+    let mut something =
+        cfg.mode == Mode::On || !added.is_empty() || !cfg.inherited.runner.is_empty();
+    // Most of the variables replace a tool's list, so the bundle needs the
+    // public CAs: the system's, or a file that stands for a whole list already.
+    let mut complete = !public.is_empty();
+    let mut files: HashMap<&OsStr, CertSet> = HashMap::new();
+    for var in CA_VARS {
+        let value = cfg.env.get(OsStr::new(var.name));
+        let Some(value) = value.filter(|v| !v.is_empty()) else {
+            continue;
+        };
+        let path = Path::new(value);
+        let certs = files
+            .entry(value)
+            .or_insert_with(|| read_source_or_skip(var.name, path).into_iter().collect());
+        if certs.is_empty() {
+            continue;
+        }
+        complete |= var.kind != CaVarKind::Adds;
+        something |= !is_the_systems(root, path);
+    }
+    if !something {
+        return Ok(None);
+    }
+    anyhow::ensure!(
+        complete,
+        "found CAs added to this machine, but not the public ones, which a tool would lose"
+    );
+    let all = files
+        .values()
+        .fold(public.union(&added), |all, file| all.union(file))
+        .without(&denied);
+    Ok(Some(Machine { all, denied }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::machine::certs::read_source;
+    use crate::machine::certs::tests::{der, leaf, pem};
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    const SSL: &str = "SSL_CERT_FILE";
+    /// One that heph knows nothing of.
+    const UNKNOWN: &str = "NIX_SSL_CERT_FILE";
+
+    #[derive(Default)]
+    struct Fake {
+        cas: OsCas,
+        reads: AtomicU32,
+        fails: bool,
+        hangs: bool,
+    }
+
+    impl OsStore for Fake {
+        fn read(&self) -> anyhow::Result<OsCas> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            anyhow::ensure!(!self.fails, "the store is broken");
+            if self.hangs {
+                std::thread::park();
+            }
+            Ok(self.cas.clone())
+        }
+    }
+
+    fn set(certs: &[u8]) -> CertSet {
+        certs.iter().map(|n| der(*n)).collect()
+    }
+
+    /// A store with the public CA 100.
+    fn store(added: &[u8], denied: &[u8]) -> Fake {
+        Fake {
+            cas: OsCas {
+                added: set(added),
+                public: set(&[100]),
+                denied: set(denied),
+            },
+            ..Fake::default()
+        }
+    }
+
+    struct World {
+        home: tempfile::TempDir,
+        machine: Machine,
+    }
+
+    /// heph on a machine with `store`, with the environment `own`.
+    fn world(store: Fake, own: &[(&str, &Path)]) -> World {
+        let cfg = MachineConfig {
+            mode: Mode::Auto,
+            store: Arc::new(store),
+            env: own.iter().map(|(k, v)| (k.into(), v.into())).collect(),
+            inherited: Inherited::default(),
+        };
+        world_of(cfg)
+    }
+
+    fn world_of(cfg: MachineConfig) -> World {
+        let home = tempfile::tempdir().expect("tempdir");
+        let machine = Machine::new(cfg, home.path());
+        World { home, machine }
+    }
+
+    struct Got {
+        env: BTreeMap<String, String>,
+        bundle: String,
+        certs: CertSet,
+        overridden: Vec<&'static str>,
+    }
+
+    impl World {
+        async fn run(&self, env: &[(&str, &str)], runner: &[u8], presented: &[&str]) -> Got {
+            let mut env = env.iter().map(|(k, v)| (k.into(), v.into())).collect();
+            let presented = presented.iter().map(|p| p.to_string()).collect();
+            let applied = self.machine.apply(&mut env, &set(runner), &presented).await;
+            let applied = applied.expect("applied");
+            let count = env.len();
+            let env: BTreeMap<_, _> = env
+                .into_iter()
+                .map(|(k, v)| (k.into_string().expect("k"), v.into_string().expect("v")))
+                .collect();
+            assert_eq!(env.len(), count, "a variable is set twice");
+            let certs = read_source(&applied.bundle).expect("read the bundle");
+            Got {
+                env,
+                certs: certs.into_iter().collect(),
+                bundle: applied.bundle.to_str().expect("utf-8").to_string(),
+                overridden: applied.overridden,
+            }
+        }
+
+        fn no_folder(&self) {
+            assert!(!self.home.path().join("machine").exists());
+        }
+    }
+
+    /// A folder with the files `files`.
+    fn files(files: &[(&str, String)]) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for (name, text) in files {
+            std::fs::write(dir.path().join(name), text).expect("write");
+        }
+        dir
+    }
+
+    #[tokio::test]
+    async fn a_plain_target_gets_every_variable_and_keeps_the_rest() {
+        let got = world(store(&[1], &[]), &[])
+            .run(&[("PATH", "/bin")], &[], &[])
+            .await;
+        assert_eq!(got.certs, set(&[1, 100]));
+        assert!(CA_VARS.iter().all(|v| got.env[v.name] == got.bundle));
+        assert_eq!(got.env["PATH"], "/bin");
+        assert_eq!(got.env.len(), CA_VARS.len() + 1);
+        assert!(got.overridden.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_target_that_declares_its_list_gets_no_other() {
+        let got = world(store(&[1], &[]), &[])
+            .run(&[(SSL, "/mine")], &[], &[])
+            .await;
+        assert_eq!(got.overridden, [SSL]);
+        assert_eq!(got.env[SSL], "/mine");
+        assert_eq!(got.env["NODE_EXTRA_CA_CERTS"], got.bundle);
+        assert_eq!(got.env.len(), 2, "{:?}", got.env);
+    }
+
+    #[tokio::test]
+    async fn another_variable_stands_for_itself_only() {
+        let got = world(store(&[1], &[]), &[])
+            .run(&[("CURL_CA_BUNDLE", "/mine")], &[], &[])
+            .await;
+        assert_eq!(got.overridden, ["CURL_CA_BUNDLE"]);
+        assert_eq!(got.env["CURL_CA_BUNDLE"], "/mine");
+        assert_eq!(got.env[SSL], got.bundle);
+    }
+
+    #[tokio::test]
+    async fn a_copy_of_hephs_own_value_gets_the_bundle_whatever_its_name() {
+        let dir = files(&[
+            ("public.pem", pem(&der(7))),
+            ("client.pem", pem(&leaf(8))),
+            ("notes", "no certificate".to_string()),
+        ]);
+        let path = |f: &str| dir.path().join(f);
+        let text = |f: &str| path(f).to_str().expect("utf-8").to_string();
+        let world = world(
+            store(&[1], &[]),
+            &[
+                (UNKNOWN, &path("public.pem")),
+                ("CLIENT", &path("client.pem")),
+                ("NOTES", &path("notes")),
+                ("AWS_CA_BUNDLE", &path("public.pem")),
+            ],
+        );
+        let (public, client, notes) = (text("public.pem"), text("client.pem"), text("notes"));
+
+        let env = [
+            (UNKNOWN, public.as_str()),
+            ("CLIENT", &client),
+            ("NOTES", &notes),
+        ];
+        let got = world.run(&env, &[], &[]).await;
+        assert_eq!(got.env[UNKNOWN], got.bundle);
+        assert_eq!((&got.env["CLIENT"], &got.env["NOTES"]), (&client, &notes));
+        assert_eq!(got.certs, set(&[1, 7, 100]));
+
+        // The same file under a name that heph has not is somebody's own word.
+        let got = world.run(&[("MINE", &public)], &[], &[]).await;
+        assert_eq!(got.env["MINE"], public);
+
+        // And so is what a credential presents.
+        let env = [("AWS_CA_BUNDLE", public.as_str())];
+        let got = world.run(&env, &[], &["AWS_CA_BUNDLE"]).await;
+        assert_eq!(got.env["AWS_CA_BUNDLE"], public);
+        assert_eq!(got.overridden, ["AWS_CA_BUNDLE"]);
+        let got = world.run(&env, &[], &[]).await;
+        assert_eq!(got.env["AWS_CA_BUNDLE"], got.bundle);
+        assert!(got.overridden.is_empty());
+    }
+
+    /// A file is looked at once, not once per target.
+    #[tokio::test]
+    async fn a_copied_file_is_read_once() {
+        let dir = files(&[("ca.pem", pem(&der(7)))]);
+        let ca = dir.path().join("ca.pem");
+        let world = world(store(&[1], &[]), &[(UNKNOWN, &ca)]);
+        let env = [(UNKNOWN, ca.to_str().expect("utf-8"))];
+        let first = world.run(&env, &[], &[]).await;
+        std::fs::remove_file(&ca).expect("remove");
+        assert_eq!(world.run(&env, &[], &[]).await.bundle, first.bundle);
+    }
+
+    #[tokio::test]
+    async fn what_the_machine_denies_comes_from_nowhere() {
+        let dir = files(&[("corp.pem", pem(&der(2)) + &pem(&der(3)))]);
+        let corp = dir.path().join("corp.pem");
+        let own = [("REQUESTS_CA_BUNDLE", corp.as_path()), (UNKNOWN, &corp)];
+        let world = world(store(&[], &[3]), &own);
+        let env = [(UNKNOWN, corp.to_str().expect("utf-8"))];
+        assert_eq!(world.run(&[], &[], &[]).await.certs, set(&[2, 100]));
+        assert_eq!(world.run(&env, &[3, 4], &[]).await.certs, set(&[2, 4, 100]));
+    }
+
+    #[tokio::test]
+    async fn nothing_to_add_changes_nothing() {
+        let dir = files(&[]);
+        let missing = dir.path().join("missing.pem");
+        let proxy = ("HTTPS_PROXY", Path::new("http://localhost:3128"));
+        for own in [
+            (SSL, Path::new("")),
+            (SSL, Path::new("corp.pem")),
+            (SSL, &missing),
+            (SSL, dir.path()),
+            proxy,
+        ] {
+            let world = world(store(&[], &[]), &[own]);
+            let mut env = vec![(OsString::from(own.0), OsString::from(own.1))];
+            let before = env.clone();
+            let got = world
+                .machine
+                .apply(&mut env, &set(&[5]), &BTreeSet::new())
+                .await;
+            assert_eq!(got, Err(Nothing::ToAdd), "{own:?}");
+            assert_eq!(env, before);
+            world.no_folder();
+        }
+    }
+
+    #[test]
+    fn the_systems_own_bundle_adds_nothing_and_a_near_miss_does() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let put = |file: &str| {
+            let path = root.path().join(file);
+            std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+            std::fs::write(&path, pem(&der(9))).expect("write");
+            path
+        };
+        let look = |added: &[u8], path: &Path| {
+            let cfg = MachineConfig {
+                mode: Mode::Auto,
+                store: Arc::new(store(added, &[])),
+                env: OwnEnv::from([(SSL.into(), path.into())]),
+                inherited: Inherited::default(),
+            };
+            find(&cfg, root.path()).expect("find").map(|m| m.all)
+        };
+        let system = put("etc/ssl/cert.pem");
+        let linked = root.path().join("linked.pem");
+        std::os::unix::fs::symlink(&system, &linked).expect("link");
+        for path in [&system, &linked] {
+            assert_eq!(look(&[], path), None, "{path:?}");
+            // It is in the bundle all the same, once something else is to add.
+            assert_eq!(look(&[1], path), Some(set(&[1, 9, 100])));
+        }
+        for near in [
+            "etc/ssl/cert.pem.bak",
+            "etc/ssl/certs/ca-certificates.crt2",
+            "home/etc/ssl/cert.pem",
+        ] {
+            assert_eq!(look(&[], &put(near)), Some(set(&[9, 100])), "{near}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_list_without_the_public_cas_replaces_nothing() {
+        let mut only_added = store(&[1], &[]);
+        only_added.cas.public = CertSet::default();
+        let got = world(only_added, &[]).machine.check().await;
+        assert!(matches!(got, Err(Nothing::Failed(_))), "{got:?}");
+    }
+
+    #[tokio::test]
+    async fn the_mode_decides_before_the_store_does() {
+        let mut cfg = MachineConfig {
+            mode: Mode::On,
+            store: Arc::new(store(&[], &[])),
+            ..MachineConfig::default()
+        };
+        let got = world_of(cfg.clone()).run(&[], &[], &[]).await;
+        assert_eq!(got.certs, set(&[100]));
+
+        let unread = Arc::new(store(&[1], &[]));
+        cfg.store = unread.clone();
+        cfg.mode = Mode::Off;
+        assert_eq!(world_of(cfg).machine.check().await, Err(Nothing::Off));
+        assert_eq!(unread.reads.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn a_mode_with_a_typo_is_an_error() {
+        let mode = |v: &str| Mode::parse(Some(OsStr::new(v)));
+        assert_eq!(Mode::parse(None).expect("unset"), Mode::Auto);
+        assert_eq!(mode("on").expect("on"), Mode::On);
+        assert_eq!(mode("off").expect("off"), Mode::Off);
+        for typo in ["of", "OFF", "0", "true"] {
+            assert!(mode(typo).is_err(), "{typo}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_home_that_cannot_be_written_gives_a_reason_and_no_variable() {
+        let world = world(store(&[1], &[]), &[]);
+        std::fs::write(world.home.path().join("machine"), "in the way").expect("write");
+        let mut env = Vec::new();
+        let got = world
+            .machine
+            .apply(&mut env, &CertSet::default(), &BTreeSet::new())
+            .await;
+        let Err(Nothing::Failed(why)) = got else {
+            panic!("applied");
+        };
+        assert!(why.contains("write the CA bundle"), "{why}");
+        assert_eq!(env, []);
+    }
+
+    #[tokio::test]
+    async fn a_failure_is_tried_once_more_and_never_again() {
+        let broken = Arc::new(Fake {
+            fails: true,
+            ..Fake::default()
+        });
+        let world = world_of(MachineConfig {
+            mode: Mode::Auto,
+            store: broken.clone(),
+            ..MachineConfig::default()
+        });
+        for _ in 0..5 {
+            assert!(matches!(
+                world.machine.check().await,
+                Err(Nothing::Failed(_))
+            ));
+        }
+        assert_eq!(broken.reads.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn a_store_that_hangs_holds_nobody_who_was_cancelled() {
+        let hangs = Fake {
+            hangs: true,
+            ..Fake::default()
+        };
+        let world = world(hangs, &[]);
+        tokio::time::timeout(Duration::from_millis(50), world.machine.check())
+            .await
+            .expect_err("it hangs");
+        world.no_folder();
+    }
+
+    /// One runner's CAs are in no other bundle, and many targets share one.
+    #[tokio::test]
+    async fn each_runner_has_its_own_bundle() {
+        let world = world(store(&[1], &[]), &[]);
+        let one = world.run(&[], &[5], &[]).await;
+        assert_eq!(one.certs, set(&[1, 5, 100]));
+        assert_eq!(world.run(&[], &[6], &[]).await.certs, set(&[1, 6, 100]));
+
+        // Checked once: a file that goes later is not looked for per target.
+        std::fs::remove_file(&one.bundle).expect("remove");
+        let mut env = Vec::new();
+        let again = world
+            .machine
+            .apply(&mut env, &set(&[5]), &BTreeSet::new())
+            .await;
+        assert_eq!(again.expect("applied").bundle, Path::new(&one.bundle));
+        assert!(!Path::new(&one.bundle).exists());
+    }
+
+    /// heph in a target under a runner with a CA of its own, and that target's
+    /// heph's target again.
+    #[tokio::test]
+    async fn an_inherited_runner_ca_is_kept_all_the_way_down() {
+        let mut cfg = MachineConfig {
+            mode: Mode::Auto,
+            store: Arc::new(store(&[], &[])),
+            ..MachineConfig::default()
+        };
+        cfg.inherited.runner = set(&[5]);
+        let got = world_of(cfg).run(&[], &[], &[]).await;
+        assert_eq!(got.certs, set(&[5, 100]));
+    }
+}

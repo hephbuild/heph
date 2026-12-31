@@ -24,9 +24,15 @@ rustix = { version = "1.1", features = ["net", "fs", "process"] }
 libc = "0.2"
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 tokio = { version = "1.54.1", features = ["rt", "rt-multi-thread", "macros", "time", "sync"] }
+base64 = "0.23"
+rustls-pki-types = "1.16"
+sha2 = "0.11"
+tempfile = "3"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework = "3.7"
 
 [dev-dependencies]
 hplugin = { package = "plugin", path = "../plugin", features = ["in-tree"] }
 hproc = { package = "proc", path = "../proc", features = ["test-support"] }
-tempfile = "3"
 tokio = { version = "1.54.1", features = ["rt", "rt-multi-thread", "macros"] }
