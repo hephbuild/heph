@@ -72,6 +72,11 @@ const UNMARKED: &[(&str, usize, &str)] = &[
         1,
         "`git`, for the generator of the protocol's code, not heph",
     ),
+    (
+        "tools/comment-check/src/main.rs",
+        1,
+        "`git`, for a step of `lint`, not heph",
+    ),
 ];
 
 /// The code of `text` that a build without tests has: no comments, no contents

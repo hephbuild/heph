@@ -730,13 +730,25 @@ fn without_type_url<'a>(rel: &str, text: &'a str) -> std::borrow::Cow<'a, str> {
     }
 }
 
+/// `line` without the host of its links, if it is a comment. A comment may link
+/// to the PR or the upstream bug that shows a problem, and that link names where
+/// the code is hosted. It does not mean that heph knows a vendor.
+fn without_link_host(line: &str) -> std::borrow::Cow<'_, str> {
+    if line.trim_start().starts_with("//") {
+        line.replace("https://github.com/", "").into()
+    } else {
+        line.into()
+    }
+}
+
 /// Every line of `text` that names a word outside [`STANDARDS`] and the
 /// words [`ALLOWED`] and [`ALLOWED_FIXTURES`] list for `rel`, as
-/// `rel:line: names `word`: line`. In [`GENERATED`], [`TYPE_URL`] is not read.
+/// `rel:line: names `word`: line`. In [`GENERATED`], [`TYPE_URL`] is not read,
+/// and in a comment the host of a link is not ([`without_link_host`]).
 fn lines_naming_a_vendor(rel: &str, text: &str) -> Vec<String> {
     let mut out = Vec::new();
     for (i, line) in text.lines().enumerate() {
-        for w in named_words(&without_type_url(rel, line)) {
+        for w in named_words(&without_type_url(rel, &without_link_host(line))) {
             let allowed = STANDARDS.contains(&w)
                 || ALLOWED
                     .iter()
@@ -815,6 +827,12 @@ fn every_line_check_reads_comments_and_honours_allowances() {
     );
     // `src/log.rs` may name `oci` in its code, so in its comments too.
     assert!(lines_naming_a_vendor("src/log.rs", "// oci_client=error\n").is_empty());
+    // A link passes in a comment only, and no other mention passes with it.
+    let link = "https://github.com/hephbuild/heph/pull/180";
+    let named = |line: &str| lines_naming_a_vendor("crates/x/src/lib.rs", line).len();
+    assert_eq!(named(&format!("    /// It hangs: {link}\n")), 0);
+    assert_eq!(named(&format!("// github hangs: {link}\n")), 1);
+    assert_eq!(named(&format!("let a = \"{link}\";\n")), 1);
     // Protobuf's type URL passes only in the protocols' generated code, and no
     // other mention passes with it.
     let url = "const TYPE_URL: &str = \"type.googleapis.com/heph.toy.Addr\";\n";
