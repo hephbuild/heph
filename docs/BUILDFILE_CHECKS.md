@@ -4,15 +4,15 @@ Every package with a BUILD file gets three targets: `build-lint-check`,
 `build-format-check` and `build-format`. They are always on. The code lives in
 `crates/plugin-buildfile/src/pluginbuildfile/checks/`.
 
-Upgrading changes what `heph run //...` does: it now rewrites BUILD files and
-fails on type errors and unformatted files. See
+`heph run //...` rewrites BUILD files, and it fails on type errors and on
+unformatted files. If you upgrade from a version without these checks, see
 [What changes on upgrade](#what-changes-on-upgrade).
 
 ## What is not checked
 
-`build-lint-check` runs Starlark's static typechecker without executing
-anything, and that checker only checks the **body of each `def`**. Top-level
-statements are not statically checked, and most of a BUILD file is top level:
+`build-lint-check` runs Starlark's static typechecker and executes nothing. The
+typechecker only checks the **body of each `def`**. It does not check top-level
+statements, and most of a BUILD file is top level:
 
 ```python
 def lib(name: str) -> None:
@@ -22,40 +22,50 @@ x: int = "s"               # not reported: top level
 lib(1)                     # not reported: top level
 ```
 
-A bad top-level statement is not missed, though. Evaluation runs it with
-runtime type checks, so `heph run`, `query` and `validate` already fail on it.
-A passing `build-lint-check` means that every def body typechecks. It does not
-mean the whole file does.
+heph still finds a bad top-level statement. Evaluation runs it with runtime type
+checks, so `heph run`, `query` and `validate` fail on it. When
+`build-lint-check` passes, every def body typechecks. It does not mean that the
+whole file does.
 
-A `def` with no return type gets one inferred from its `return` statements,
-and calls to it are checked against that type. Lambdas cannot be annotated, so
-they are exempt.
+For a `def` with no return type, the typechecker infers one from its `return`
+statements, and checks calls to the `def` against that type. Lambdas cannot be
+annotated, so they are exempt.
 
 ## The targets
 
 | Target | Does | Writes | Labels |
 |---|---|---|---|
-| `//<pkg>:build-lint-check` | Static typecheck of the files the package owns; with `requireTypeAnnotations`, every `def` parameter (`*args`, `**kwargs` included) must have a type. The return type may be left out, and so may the type of a parameter with a scalar literal default (not `None`, and not a list, dict or tuple display; see [Inferred types](#inferred-types)) | nothing | `build-lint-check`, `lint-check` |
+| `//<pkg>:build-lint-check` | Static typecheck of the files the package owns. With `requireTypeAnnotations`, every `def` parameter (`*args`, `**kwargs` included) must have a type. You may leave out the return type, and the type of a parameter with a scalar literal default (not `None`, and not a list, dict or tuple display; see [Inferred types](#inferred-types)) | nothing | `build-lint-check`, `lint-check` |
 | `//<pkg>:build-format-check` | Fails when an owned file differs from the formatter's output, the same rule as `heph tool build-fmt --check` | nothing | `build-format-check`, `format-check` |
 | `//<pkg>:build-format` | Rewrites owned files to the formatter's output (`codegen = in_place`) | owned files | `build-format`, `format`, `fix` |
 
-The labels are the Go plugin's, so one label run covers both languages. All
-three are cached locally and never remotely: a check costs milliseconds per
-package. `//...` includes `build-format`, and so do `label(fix)` and
-`label(format)`.
+The Go plugin uses the same labels, so one label run covers both languages. heph
+caches all three targets locally and never remotely, because a check costs
+milliseconds per package. `//...` includes `build-format`, and so do
+`label(fix)` and `label(format)`.
 
-The lint key is the owned files, every file they load (transitively, by
-content), `requireTypeAnnotations`, heph's version, the names of the plugin
-functions, `driverKwargsDigest` and the BUILD `patterns`.
+The lint key holds:
+
+- the owned files;
+- every file they load, transitively and by content;
+- `requireTypeAnnotations`;
+- heph's version;
+- the names of the plugin functions;
+- `driverKwargsDigest`;
+- the BUILD `patterns`.
+
 `driverKwargsDigest` covers the [`Kwargs`](#driver-kwargs) types of every
-registered driver: each driver's name, keys and key types. A driver schema
-change that leaves those types alone, a doc edit say, does not re-run lint.
-The format key is the owned files,
-`indent` and heph's version. Nothing about either reaches an ordinary target:
-turning the option on or off leaves every other def hash unchanged.
+registered driver: each driver's name, keys and key types. A change to a driver's
+schema that does not change those types, such as a doc edit, does not re-run
+lint.
 
-`heph tool build-fmt` stays. Use it for ad-hoc and editor formatting, and
-`build-format` for the cached gate. Both share one format function.
+The format key holds the owned files, `indent` and heph's version.
+
+Neither key affects an ordinary target. Turning the option on or off leaves
+every other def hash unchanged.
+
+Use `heph tool build-fmt` to format by hand or from an editor, and
+`build-format` for the cached check. Both use the same format function.
 
 ## The option
 
@@ -66,44 +76,50 @@ plugins:
       requireTypeAnnotations: true   # default false
 ```
 
-The typechecker always runs. Only the annotation rule sits behind the option.
+The typechecker always runs. The option controls only the annotation rule.
 
 A profile does not merge plugin options key by key. A profile's
-`builtin: buildfile` entry replaces the base entry wholesale, so it must repeat
-`requireTypeAnnotations` (and `patterns`, `indent`) to keep them.
+`builtin: buildfile` entry replaces the whole base entry. To keep
+`requireTypeAnnotations` (and `patterns`, `indent`), the profile must repeat
+them.
 
 ## Inferred types
 
-heph's starlark infers two types the rule would otherwise ask for, so their
-annotations stay optional and calls are still checked against them:
+heph's starlark infers two types that the rule would otherwise ask for. Their
+annotations are therefore optional, and the typechecker still checks calls
+against them:
 
 - **The return type** of a top-level `def`: the union of what its `return`s
-  give, plus `None` when the body can run off its end.
+  give, plus `None` when the body can reach its end without a `return`.
 - **A parameter with a literal default** takes the literal's type. `1` and
   `-1` give `int`. `1.5` and `-1.5` give `int | float`, the same type as
   `heph.types.Number`, so `f(2)` passes against `scale = 1.0`. `"s"` gives
   `str`, and `True` and `False` give `bool`.
 
-`True` and `False` count only while the module does not rebind them anywhere
-(an assignment, a `for`, a `load`, a `def`, even one local to another def).
-Where it does, annotate the parameter.
+`True` and `False` count only while the module does not rebind them anywhere.
+An assignment, a `for`, a `load` or a `def` rebinds them, even one local to
+another def. If the module rebinds them, annotate the parameter.
 
 A list display (`[]`, `["a"]`), a dict display (`{}`) or a tuple display
-(`()`), empty or not, gives a `list`, `dict` or `tuple` of `Any`: the checker
-holds callers to the container, never to its elements. That type describes
-nothing, since a display does not say what goes in it, so
-`requireTypeAnnotations` still asks for an annotation with no `Any` in it:
-write `srcs: list[str] = []`. Only a type a default gives is held to that; an
-annotation you write may contain `Any`.
+(`()`), empty or not, gives a `list`, `dict` or `tuple` of `Any`. The
+typechecker checks that callers pass the container, but never checks its
+elements. A display does not say what goes in it. `requireTypeAnnotations`
+therefore still asks for an annotation with no `Any` in it: write
+`srcs: list[str] = []`. This limit holds only for a type that comes from a
+default. An annotation that you write may contain `Any`.
 
 These defaults infer nothing, so the parameter still needs an annotation:
-`None` (it means "optional something"; write `x: str | None = None`), a name
-(`x = DEFAULT`), a call, an operator (`1 + 1`, `not True`), `+` or `-` on
-anything but a number (`-True`, `--1`), and `...`.
+
+- `None`, which means "optional something" (write `x: str | None = None`);
+- a name (`x = DEFAULT`);
+- a call;
+- an operator (`1 + 1`, `not True`);
+- `+` or `-` on anything but a number (`-True`, `--1`);
+- `...`.
 
 To accept more than the default's type, annotate the parameter. An annotation
-always wins over the default: `n: heph.types.Number = 1` takes a float too,
-and `name: str | None = ""` takes `None`.
+always takes precedence over the default: `n: heph.types.Number = 1` takes a
+float too, and `name: str | None = ""` takes `None`.
 
 A wrapper parameter that forwards to a `target()` field (`deps`, `labels`,
 `env`, `tools`, `pass_env`, `runtime_pass_env`) takes its `heph.types` alias:
@@ -111,8 +127,8 @@ A wrapper parameter that forwards to a `target()` field (`deps`, `labels`,
 unannotated `deps = []` gets a finding that suggests the alias.
 
 Only `build-lint-check` checks these types. Evaluation (`heph run`, `query`,
-`validate`) checks annotations alone, so it still accepts any argument for a
-parameter typed only by its default.
+`validate`) checks only annotations. It accepts any argument for a parameter
+whose type comes only from its default.
 
 ### Functions and `Any`
 
@@ -131,14 +147,14 @@ def keep(xs: list[str], filter: list[str] | typing.Callable[[str], bool]) -> lis
 `build-lint-check` checks a function passed there against that signature:
 `apply(_len, "s")`, with `def _len(s: str) -> int`, reports
 ``type-error: Expected type `typing.Callable[[str], str]` but got `def(s: str) -> int` ``.
-Evaluation checks only that the argument is a function. Bare `typing.Callable`
-takes any function, and `typing.Any` takes any value; both satisfy
-`requireTypeAnnotations`, and neither is checked any further.
+Evaluation checks only that the argument is a function. `typing.Callable` alone
+takes any function, and `typing.Any` takes any value. Both satisfy
+`requireTypeAnnotations`, and heph checks neither any further.
 
 ### Allowing `None`
 
-A parameter takes `None` only when its annotation says `| None`, or when its
-annotation is a field alias, which includes `None`. An inferred type never
+An annotated parameter takes `None` only when its annotation says `| None`, or
+is a field alias, which includes `None`. The inferred type of a parameter never
 includes `None`.
 
 | Parameter | Takes `None` | Type checked by |
@@ -153,8 +169,8 @@ includes `None`.
 ## Failure output
 
 There is one line per finding, sorted by file, line and column. Each line
-starts with a stable prefix and ends with the fix where there is one. A count
-line follows:
+starts with a stable prefix. It ends with the fix, if there is one. A count line
+follows:
 
 ```
 pkg/BUILD:3:9: annotation: parameter `x` of `make_lib` has no type; add `: <type>`
@@ -166,9 +182,10 @@ annotations are required by requireTypeAnnotations in .hephconfig (plugins: buil
 
 The last line appears only when there is an `annotation:` finding. When a
 parameter is named like a `heph.types` alias (`deps`, `labels`, …), its finding
-suggests that alias: `deps = []` ends with ``add `: heph.types.Deps` ``. A
-dict default suggests `dict[str, str]` and a tuple default
-`tuple[str, ...]`; put in the element types the parameter really takes.
+suggests that alias: `deps = []` ends with ``add `: heph.types.Deps` ``. For a
+dict default the finding suggests `dict[str, str]`, and for a tuple default
+`tuple[str, ...]`. Replace the element types with those the parameter really
+takes.
 
 The expected type in a `type-error:` may come from a parameter's default
 rather than from an annotation. After `def f(n = 1)` on line 1, a call
@@ -185,14 +202,14 @@ To accept a `str` there too, annotate `n` (see
 `run heph run //pkg:build-format to fix`.
 
 A format finding names the first line that differs from the formatter's
-output, and only that line. There is no diff, on purpose: the fix is to run
-`build-format`, not to edit by hand, and one line is enough to find the spot.
+output, and only that line. It deliberately shows no diff. The fix is to run
+`build-format`, not to edit by hand, and one line is enough to find the place.
 
 The text goes to the target's failure log (`heph inspect failure <addr>`). The
 run's error is the count line. The line format is the contract. The checks
-have no `--json` of their own. For a machine-readable route,
-`heph inspect failure --json <addr>` gives the path of the failure log, which
-holds these lines.
+have no `--json` of their own. A program can run
+`heph inspect failure --json <addr>`, which gives the path of the failure log.
+The log holds these lines.
 
 ## CI
 
@@ -200,59 +217,61 @@ holds these lines.
 heph validate && heph run -e 'label(lint-check) || label(format-check)'
 ```
 
-A bare `label()` in `-e` selects across the whole workspace, wherever it is
-run from. The positional form takes one bare label only, so
-`heph run 'label(lint-check) || …' //...` is refused. `heph validate` comes
-first because it is what reports a shadowed check (below). `run` stays quiet
-about one.
+A `label()` alone in `-e` selects across the whole workspace, from any
+directory. The positional form takes only one label on its own, so heph refuses
+`heph run 'label(lint-check) || …' //...`. `heph validate` comes first because
+it reports a shadowed check (see [Shadowing](#shadowing)). `run` does not report
+one.
 
 ## Ownership: one owner per file
 
-A file is checked and formatted by the package whose directory holds it, never
-by a package that only loads it. A loaded file's findings are discarded in the
-loading package, but its interface still types the calls made to it.
+The package whose directory holds a file checks and formats it. A package that
+only loads the file never does. The loading package discards the findings of a
+loaded file, but still checks its own calls against the file's interface.
 
-- **Name shared helpers `*.BUILD`.** A `defs.BUILD` next to a BUILD file is
-  owned by that package like any BUILD file, so its def bodies are checked
-  and it is formatted.
-- **The gap.** A file nobody owns goes unchecked: a non-BUILD file (`defs.star`)
-  that only other packages load, or a loaded file in a directory with no BUILD
-  file. It is still an input of every check that loads it, so editing it
-  re-runs them. Finding these files would take a workspace-wide scan.
-- **A symlinked file is never owned**, even in the package's own directory.
-  `build-format` neither reads nor rewrites it, since a rewrite would land on
-  the link's target, which another package may own. Lint discards its
-  findings, but its interface still types the calls made to it. Like the gap
-  above, it is checked only by the package that owns the link's target, if
-  one does.
+- **Name shared helpers `*.BUILD`.** The package owns a `defs.BUILD` next to its
+  BUILD file like any BUILD file. Its def bodies are checked and it is
+  formatted.
+- **The gap.** Nothing checks a file that no package owns. Such a file is a
+  non-BUILD file (`defs.star`) that only other packages load, or a loaded file in
+  a directory with no BUILD file. It is still an input of every check that loads
+  it, so editing it re-runs them. To find these files, heph would have to scan
+  the whole workspace.
+- **A package never owns a symlinked file**, even in its own directory.
+  `build-format` neither reads nor rewrites it. A rewrite would change the
+  link's target, which another package may own. Lint discards its findings, but
+  still checks calls against its interface. Only the package that owns the link's
+  target checks it, if there is one.
 
 ## Shadowing
 
 There are no reserved names. A target declared with a check's name (in
-`target()`, or by a plugin function) shadows the check: `list` emits it once,
-`get` returns the user's, and `heph run //...` runs the user's target and
-stays green. `heph validate` fails on every such conflict. It names the
-address, where the target was declared and the check it shadows, and ends with
-the fix: rename the target, or remove it to get the check back.
+`target()`, or by a plugin function) shadows the check. `list` emits the name
+once, `get` returns the user's target, and `heph run //...` runs the user's
+target and does not fail because of the conflict.
+
+`heph validate` fails on every such conflict. It names the address, the place
+where the target was declared and the check it shadows. It ends with the fix:
+rename the target, or remove it to get the check back.
 
 ## Editor and CI differ
 
 With `requireTypeAnnotations` on, the BUILD-file LSP marks each missing
-annotation at its parameter, from the same checker. Type errors are **not**
-shown in the editor. Only `build-lint-check` reports them.
+annotation at its parameter, from the same checker. The editor does **not** show
+type errors. Only `build-lint-check` reports them.
 
 ## Dev builds reuse stale verdicts
 
-heph's version is in both keys. A dev build always reports `v0.0.0-dev`, so a
-checker change (or a starlark fork change) in a local dev build can hit an old
-local verdict. That entry is local only, and stamped builds are exact. Run with
-`--force` after changing the checker.
+heph's version is in both keys. A dev build always reports `v0.0.0-dev`. After a
+change to the checker or to the starlark fork, a local dev build can therefore
+hit an old local result. That cache entry is local only, and builds stamped with
+a version do not have this problem. Run with `--force` after you change the
+checker.
 
 ## `heph.types`
 
-`heph.types.X` names what `target()` accepts for one field, so a wrapper `def`
-can type the parameters it passes through instead of falling back to
-`**kwargs`:
+`heph.types.X` names what `target()` accepts for one field. With it, a wrapper
+`def` can type the parameters it passes through, and does not need `**kwargs`:
 
 ```python
 def lib(name: str, deps: heph.types.Deps = None, labels: heph.types.Labels = None):
@@ -264,23 +283,25 @@ The field aliases are `Deps`, `Env`, `Labels`, `PassEnv`,
 
 - A field alias means what `target()` accepts for that field at this heph
   version, **`None` included**, since every field is optional.
-- A field alias widens with its field and never narrows. Once a name ships, it
-  is removed only through a deprecation.
-- Field aliases are built from `target()`'s own fields only. A driver's
-  fields are typed by its [`Kwargs`](#driver-kwargs) instead.
+- A field alias widens with its field and never narrows. After a release contains
+  a name, heph removes it only through a deprecation.
+- Field aliases come only from `target()`'s own fields. A driver's
+  [`Kwargs`](#driver-kwargs) types the driver's fields.
 - `transitive` and `approval` have no alias. No Starlark type expresses a dict
   with fixed keys, so an alias would accept keys `target()` refuses.
 
-One more alias is not built from a field: `heph.types.Number` is
+One more alias does not come from a field. `heph.types.Number` is
 `int | float`, the type a float default gives a parameter (see
 [Inferred types](#inferred-types)). It does not include `None`, and no
 annotation finding suggests it.
 
-`heph.types.Nope` fails before evaluation, naming the known aliases and the
-driver namespaces. `heph.types.Callable`, `heph.types.Any` and the other
-names of starlark's `typing` fail pointing at `typing.<name>` (see
-[Functions and `Any`](#functions-and-any)). The editor completes `heph.types.` with the aliases, then
-the driver namespaces, and shows each alias's expansion on hover.
+An unknown name such as `heph.types.Nope` fails before evaluation. The error
+names the known aliases and the driver namespaces. `heph.types.Callable`,
+`heph.types.Any` and the other names of starlark's `typing` also fail, and the
+error points to `typing.<name>` (see [Functions and `Any`](#functions-and-any)).
+
+The editor completes `heph.types.` with the aliases, then the driver namespaces.
+On hover it shows what each alias stands for.
 
 ### Driver kwargs
 
@@ -311,17 +332,17 @@ The contract is:
   itself, and `target()` reports a missing required field at evaluation.
 - `driver` is not a key. The wrapper writes it, and the name of the type
   already fixes it.
-- A struct-shaped field (`transitive`, `approval`) is
-  `dict[str, typing.Any]`, since no Starlark type has fixed keys.
+- A field with fixed keys (`transitive`, `approval`) is
+  `dict[str, typing.Any]`, because no Starlark type has fixed keys.
 - A float field's key is `int | float`. It accepts an int, as the field does.
-- A key is never narrower than its field. Lint may miss what evaluation
-  catches, never the reverse.
-- Inside the def, `kwargs` is a dict of the keys' types, so forwarding it to
+- A key is never narrower than its field. Lint may miss an error that evaluation
+  finds, but never reports a value that evaluation accepts.
+- Inside the def, `kwargs` is a dict of the keys' types, so passing it to
   `target()` typechecks.
 - Lint checks every call, and so does evaluation.
 
-The two report differently. Lint reports at the argument and does not name the
-key:
+Lint and evaluation report an error differently. Lint reports at the argument and
+does not name the key:
 
 ```
 pkg/BUILD:6:21: type-error: Expected type `None | str | list[str]` but got `int`
@@ -333,27 +354,29 @@ Evaluation fails the call and names the key:
 ``Value `1` of type `int` for key `run` does not match the type annotation …``.
 
 `heph.types.nope.Kwargs` fails before evaluation. The error names the drivers
-that have one and points at `.hephconfig` `plugins:`, where drivers come from.
-`heph.types.bash.Nope` names the members that exist. A driver whose name
-cannot be written as an attribute path gets no namespace: one with an empty
-segment, a segment named `Kwargs`, or a first segment named like a field alias
-(`Deps`, …). Registry names are lowercase, so none is in practice.
+that have one and points to `.hephconfig` `plugins:`, where drivers come from.
+The error for `heph.types.bash.Nope` names the members that exist.
 
-`Kwargs` tracks the registered driver. It is not a frozen copy:
+A driver whose name cannot be written as an attribute path gets no namespace. The
+name is one with an empty segment, a segment named `Kwargs`, or a first segment
+named like a field alias (`Deps`, …). Registry names are lowercase, so in
+practice there is no such driver.
 
-- A driver removed, renamed or left out of `plugins:` fails every file that
-  names its `Kwargs`, before evaluation. That includes a file that only
-  `load()`s a wrapper using it, even if the wrapper is never called.
-- A call that passes a removed or narrowed driver field fails at evaluation,
-  naming the key. Lint reports it at the argument.
-- A driver field added widens the type.
-- A `target()` field added later retypes a driver key of the same name: the
+`Kwargs` follows the registered driver. It is not a fixed copy:
+
+- If a driver is removed, renamed or left out of `plugins:`, every file that
+  names its `Kwargs` fails before evaluation. That includes a file that only
+  `load()`s a wrapper using it, even if nothing calls the wrapper.
+- A call that passes a removed or narrowed driver field fails at evaluation, and
+  the error names the key. Lint reports it at the argument.
+- A new driver field widens the type.
+- A new `target()` field changes the type of a driver key with the same name: the
   key becomes `target()`'s.
 
 The editor completes `heph.types.<driver…>.` with `Kwargs` and the namespaces
-under it. Hovering `Kwargs` lists its keys and their types, and marks each key
-the driver's schema requires with `(required by the driver)`. The mark is for
-reading only: the key stays optional in the type.
+under it. A hover on `Kwargs` lists its keys and their types. It marks each key
+that the driver's schema requires with `(required by the driver)`. The mark is
+only information: the key stays optional in the type.
 
 ## What changes on upgrade
 
@@ -368,21 +391,23 @@ reading only: the key stays optional in the type.
 - `label(fix)` and `label(format)` now include `build-format` too.
 - `label(lint-check)` and `label(format-check)` now fail on BUILD files with
   type errors or bad formatting that were never checked before.
-- A call to an unannotated def is now checked against its inferred return
-  type, which can report findings in code that used to pass.
-- A parameter with a literal default now has that literal's type: after
+- Lint now checks a call to an unannotated def against its inferred return
+  type. This can report findings in code that used to pass.
+- A parameter with a literal default now has that literal's type. After
   `def f(n = 1)`, `f(n = "s")` is a type error, and so is using `n` as a
-  `str` inside `f`. The commonest new findings are `f(1.5)` against `n = 1`,
-  `f(None)` against `name = ""`, and a def passing `deps = "//a:b"` to a
-  wrapper declared with `deps = []`, which types it `list`. Annotate the
-  parameter to widen it (`n: heph.types.Number = 1`, `name: str | None = ""`,
-  `deps: heph.types.Deps = []`).
+  `str` inside `f`. Annotate the parameter to widen it. The most common new
+  findings are:
+  - `f(1.5)` against `n = 1`: write `n: heph.types.Number = 1`;
+  - `f(None)` against `name = ""`: write `name: str | None = ""`;
+  - a def that passes `deps = "//a:b"` to a wrapper declared with `deps = []`,
+    which gives `deps` the type `list`: write `deps: heph.types.Deps = []`.
 - With `requireTypeAnnotations` on, a parameter whose default is a list, dict
   or tuple display (`srcs = []`, `creds = {}`, `t = ()`) now needs an
-  annotation with no `Any` in it, although its default types it. The finding
-  says what the default types it as and suggests a fix.
+  annotation. The annotation must have no `Any` in it. The default gives the
+  parameter a type, but that is not enough. The finding names that type and
+  suggests a fix.
 - A plugin named `types` no longer loads. The name is reserved for
   `heph.types`, like `core`.
-- `target(labels = None)` is now accepted and means labels left out, so a
-  wrapper can pass `labels: heph.types.Labels = None` straight through. It used
-  to be a type error.
+- `target(labels = None)` is now accepted and means that labels are left out. It
+  used to be a type error. A wrapper can now pass
+  `labels: heph.types.Labels = None` to `target()` unchanged.
