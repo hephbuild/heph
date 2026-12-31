@@ -71,7 +71,8 @@
 //! - Only the files, symlinks and hard links whose own path matches are
 //!   extracted. Directory entries are skipped, and the parents an extracted
 //!   entry needs are created.
-//! - An entry left out is still checked by the rules above and counts towards
+//! - The path of an entry left out is still checked, but not the target of a
+//!   link, nor whether the path is a duplicate. The entry counts towards
 //!   [`Limits::max_entries`]. In a tar its bytes are decoded to reach the next
 //!   entry, and count towards [`Limits::max_bytes`] as written ones do. A zip
 //!   entry left out is never read, and costs nothing.
