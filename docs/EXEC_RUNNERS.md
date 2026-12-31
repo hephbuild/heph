@@ -356,8 +356,9 @@ A machine with nothing to add sees no change. heph looks once, when the first
 command starts. If it cannot find the CAs, it warns, and targets run without the
 bundle.
 
-**No cache key depends on this**: not on the CAs, the path, or whether there is a
-bundle. A laptop behind an interceptor and a CI machine share cache entries.
+**The key of a target does not depend on this**: not on the CAs, the path, or whether
+there is a bundle. A laptop behind an interceptor and a CI machine share cache
+entries. The one exception is a heph that runs inside a runner (see "Runners" below).
 
 #### `HEPH_ADDED_CAS`
 
@@ -432,16 +433,23 @@ only `launch_env`.
 
 **A heph that runs inside a runner** gives the CAs of that runner to all of its own
 targets, not only to those under a runner. If one of its targets names
-`SSL_CERT_FILE` in `pass_env`, the key holds the value that the outer heph has, not
-the value that the runner sets. So the target has the same key inside and outside
-the runner.
+`SSL_CERT_FILE` in `pass_env`, the key depends on the machine:
+
+- With added CAs, the key holds the value that the outer heph has.
+- With nothing to add, the key holds the value that the runner sets.
+
+If the two values differ, the machines do not share that target's cache entries. The
+same is true for a variable that has the bundle's path inside a longer value, such as
+`--cacert <path>`: the inner heph does not restore it.
 
 **`runner.json` must not depend on the network.** It is in the key of every target
 of the runner. heph refuses a `runner.json` that names a bundle, in its `config` or
-its `fingerprint`, and warns once about a `config` that holds a proxy. A bundle is
-any path that ends in `/machine/<64 hex digits>.pem`, also in the home of another
-heph. A runner target that records its environment must leave these variables out. heph cannot detect a
-hash of a whole environment: such a runner has another key on each machine.
+its `fingerprint`, and warns once about a `config` that holds a proxy. It looks for
+`/machine/<64 hex digits>.pem` anywhere in the text, also in the home of another heph.
+
+A runner target that records its environment must leave these variables out. heph
+does not check other files that the target writes, and cannot detect a hash of a
+whole environment. In both cases the runner has another key on each machine.
 
 ### `PATH`
 
