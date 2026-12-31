@@ -13,6 +13,11 @@ const STANDARDS: &[&str] = &["UTF-", "SHA-", "ISO-", "GPL-", "MPL-"];
 /// A spec ID: `I4`, `D6.1c`, `R-I5`, `RUN-19`.
 const ID: &str = r"(?:[A-Z]{1,5}-)?[A-Z]\d{1,3}(?:[a-z]|\.\d+[a-z]?|-\d+)?|[A-Z]{2,5}-\d{1,3}";
 
+/// A rule of the gosec linter, which is a real name: `G101`.
+fn is_gosec_rule(text: &str) -> bool {
+    text.len() == 4 && text.starts_with('G')
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Finding {
     pub line: usize,
@@ -40,7 +45,7 @@ impl Rules {
             pr: regex(r"(?:^|[\s(\[,;:/])(#\d{2,5}|PRs? #?\d+)\b")?,
             date: regex(r"\b(20\d\d-\d\d-\d\d)(?:$|[^\dT])")?,
             design: regex(
-                r"(?i)(\bdesign doc\b|\bSPEC\.md\b|\(spec\b[^)]|\bconfirmed by the user\b|\bthis PR\b)",
+                r"(?i)(\bdesign doc\b|\bSPEC\.md\b|\(spec\b[^)]|\bconfirmed by the user\b|\bthis PR\b|\b(?:decision|invariant|finding) \d+)",
             )?,
             cited: regex(&format!(r#"(?:\(|^")((?:{ID})(?:, (?:{ID}))*)(?:\)|: )"#))?,
         })
@@ -84,7 +89,10 @@ impl Rules {
 
 fn push(found: &mut Vec<Finding>, line: usize, what: &str, captures: &regex::Captures<'_>) {
     let text = captures.get(1).map_or("", |m| m.as_str());
-    if !NAMES.contains(&text) && !STANDARDS.iter().any(|s| text.starts_with(s)) {
+    let real_name = NAMES.contains(&text)
+        || is_gosec_rule(text)
+        || STANDARDS.iter().any(|s| text.starts_with(s));
+    if !real_name {
         found.push(Finding {
             line,
             what: format!("{what}: {text}"),
@@ -121,6 +129,7 @@ mod tests {
             "// Accepted (user, 2026-10-06).",
             "//! One file (spec \"The resolver\").",
             "// See the design doc.",
+            "// One write at a time (Decision 19).",
             "/* a\n * b (I3)\n */",
             "/// `code` then D7.",
         ] {
@@ -140,7 +149,7 @@ mod tests {
             "// The `#[doc]` of issue#12 and a colour #1.",
             "// The \"I1\" value.",
             "// The spec of the target (specs too).",
-            "let a = \"D7\"; let b = \"#180\";",
+            "let a = \"D7\"; let b = \"#180\"; let c = \"G101: a password\";",
             "struct D7;",
         ] {
             assert_eq!(found(text), Vec::<String>::new(), "{text}");

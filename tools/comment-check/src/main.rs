@@ -1,8 +1,8 @@
 //! Checks the comments of this repository against `.claude/writing.md`.
 //!
 //! ```text
-//! comment-check                       check every file that is not pending
-//! comment-check <path>...             check these files or directories, pending or not
+//! comment-check                       check every file
+//! comment-check <path>...             check these files or directories
 //! comment-check --same-code <base> [<path>...]
 //!                                     fail if anything but comments differs from <base>
 //! ```
@@ -18,9 +18,6 @@ use anyhow::{Context, bail};
 use lex::Lang;
 use std::path::Path;
 use std::process::{Command, ExitCode};
-
-/// Paths whose comments still break the rules, one prefix per line. The list only shrinks.
-const PENDING: &str = "tools/comment-check/pending.txt";
 
 /// Files whose text is not ours to edit: vendored, generated, recorded, or held by
 /// `scripts/protocol-frozen.sh`. The rest are inputs of tests, where a comment is data.
@@ -90,23 +87,13 @@ fn under(path: &str, prefix: &str) -> bool {
 
 fn check(only: &[&str]) -> anyhow::Result<bool> {
     let files = git(&["ls-files", "--cached", "--others", "--exclude-standard"])?;
-    let list = match std::fs::read_to_string(PENDING) {
-        Ok(list) => list,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(err) => return Err(err).with_context(|| format!("reading {PENDING}")),
-    };
-    let pending: Vec<&str> = list.lines().filter(|l| !l.is_empty()).collect();
     let rules = rules::Rules::new()?;
     let mut found = 0usize;
     let mut checked = 0usize;
     for path in files.lines() {
         let Some(lang) = Lang::of(path) else { continue };
-        let skipped = if only.is_empty() {
-            pending.iter().any(|p| under(path, p))
-        } else {
-            !only.iter().any(|p| under(path, p))
-        };
-        if exempt(path) || skipped || !Path::new(path).is_file() {
+        let asked = only.is_empty() || only.iter().any(|p| under(path, p));
+        if exempt(path) || !asked || !Path::new(path).is_file() {
             continue;
         }
         let text = std::fs::read_to_string(path).with_context(|| format!("reading {path}"))?;
@@ -116,14 +103,7 @@ fn check(only: &[&str]) -> anyhow::Result<bool> {
             println!("{path}:{}: {}", finding.line, finding.what);
         }
     }
-    for gone in pending
-        .iter()
-        .filter(|p| !files.lines().any(|f| under(f, p)))
-    {
-        found += 1;
-        println!("{PENDING}: `{gone}` names no file, so remove it");
-    }
-    if checked == 0 && !only.is_empty() {
+    if checked == 0 {
         bail!("no file to check under {only:?}: a path is from the root of the repository");
     }
     if found > 0 {
