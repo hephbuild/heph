@@ -1,92 +1,87 @@
-//! **A plugin that was published once keeps loading.** The pinned builds of `fixtures/plugins.lock`
-//! run in this tree's heph, and give what this tree's own build of the plugin gives.
+//! **A plugin that was published once keeps working.** The pinned plugins of `fixtures/plugins.lock`
+//! run in this tree's heph, and give what they give in the heph they were published with.
 //!
 //! Here because the promise is about published bytes: nothing built from this tree can break it.
+//! Both sides are downloaded, so it does not matter where a plugin's source is.
 
 mod common;
 
 use anyhow::Context as _;
-use common::pins::{self, Fixture, PINNED};
-use common::{Dist, sha256_file, write_manifest};
+use common::Dist;
+use common::pins::{self, Fixture};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Each plugin that is pinned of `number` loads, its targets run, and a second run hits. Its
-/// outputs and its cache keys are those of this tree's build of it, with what came after `number`
-/// turned off. Gives the plugins it ran.
-fn run_pinned(number: u32) -> Vec<&'static str> {
-    let dist = Dist::locate();
-    let mut ran = Vec::new();
-    for &plugin in pins::plugins(number).expect("a pinned number") {
-        let pinned = Fixture::new(&dist, plugin, |dir| pins::place_plugin(number, plugin, dir))
-            .and_then(|fixture| fixture.observe())
-            .with_context(|| format!("the {plugin} plugin pinned of number {number}"))
-            .expect("an old plugin runs");
-
-        let own = Fixture::new(&dist, plugin, |dir| {
-            let lib = dist.plugin(plugin);
-            let manifest = dir.join(format!("plugin-{plugin}.json"));
-            write_manifest(&manifest, plugin, &lib, Some(&sha256_file(&lib)?))?;
-            Ok(manifest)
-        })
-        .and_then(|fixture| fixture.protocol_max(number).observe())
-        .with_context(|| format!("this tree's {plugin} plugin at number {number}"))
-        .expect("this tree's plugin runs");
-
-        assert_eq!(
-            pinned, own,
-            "the {plugin} plugin pinned of number {number} (left) and this tree's differ. If a key was \
-             moved on purpose: docs/PLUGIN_PROTOCOL.md, \"Pinning a published build\""
-        );
-        ran.push(plugin);
-    }
-    ran
-}
-
+/// Of every pinned number: each plugin loads, its targets run, a second run hits, and its outputs
+/// and its cache keys are those that the heph of that number gives.
 #[test]
-fn r1_runs() {
-    assert_eq!(run_pinned(1), ["gh", "go"]);
+fn every_pinned_plugin_runs() {
+    let new = Dist::locate();
+    for number in pins::numbers().expect("the lock") {
+        let dir = tempfile::tempdir().expect("a folder for the pinned heph");
+        let old = pins::place_heph(number, dir.path()).expect("the pinned heph");
+        for plugin in &pins::plugins(number).expect("a pinned number") {
+            let observe = |heph| {
+                Fixture::new(heph, plugin, |dir| pins::place_plugin(number, plugin, dir))?.observe()
+            };
+            let then = observe(&old)
+                .with_context(|| format!("the {plugin} plugin and the heph of number {number}"))
+                .expect("they run together");
+            let now = observe(&new)
+                .with_context(|| format!("the {plugin} plugin of number {number} in this heph"))
+                .expect("an old plugin runs");
+            assert_eq!(
+                then, now,
+                "the {plugin} plugin of number {number} gives something else in this heph (right) \
+                 than in the one it was published with"
+            );
+        }
+    }
 }
 
-/// The lock has, of every number, one release's files for every platform, and nothing that no test
-/// runs.
+/// Of every number: heph and at least one plugin, each with all its files, and each from one release.
 #[test]
 fn the_lock_has_every_file_of_each_number() {
     let lock = pins::lock().expect("every line is a pin");
-    let mut files: BTreeMap<u32, Vec<String>> = BTreeMap::new();
-    let mut releases: BTreeMap<u32, BTreeSet<&str>> = BTreeMap::new();
-    for pin in &lock {
-        files
-            .entry(pin.number)
-            .or_default()
-            .push(pin.file().to_owned());
-        releases
-            .entry(pin.number)
-            .or_default()
-            .insert(pin.release());
-    }
-    for files in files.values_mut() {
+    let numbers = pins::numbers().expect("the lock");
+    assert_eq!(numbers.first(), Some(&1), "number 1 stays pinned");
+    for number in numbers {
+        let plugins = pins::plugins(number).expect("a plugin of each number");
+        let of = |file: &str| {
+            let plugin = plugins.iter().find(|plugin| {
+                file == format!("plugin-{plugin}.json")
+                    || file.starts_with(&format!("plugin-{plugin}-lib_"))
+            });
+            plugin.map_or("heph", String::as_str).to_owned()
+        };
+        let mut files = Vec::new();
+        let mut releases: BTreeMap<String, BTreeSet<&str>> = BTreeMap::new();
+        for pin in lock.iter().filter(|pin| pin.number == number) {
+            files.push(pin.file().to_owned());
+            let releases = releases.entry(of(pin.file())).or_default();
+            releases.insert(pin.release());
+        }
         files.sort();
-    }
-    let want: BTreeMap<u32, Vec<String>> = PINNED
-        .iter()
-        .map(|(number, plugins)| (*number, pins::files_of(plugins)))
-        .collect();
-    assert_eq!(files, want);
-    for (number, releases) in releases {
-        assert_eq!(releases.len(), 1, "number {number} is of {releases:?}");
+        assert_eq!(files, pins::files_of(&plugins), "number {number}");
+        for (what, releases) in releases {
+            assert_eq!(
+                releases.len(),
+                1,
+                "{what} of number {number} is of {releases:?}"
+            );
+        }
     }
 }
 
 #[test]
 fn a_line_that_is_no_pin_is_refused() {
-    let url = "https://github.com/hephbuild/heph-artifacts-v1/releases/download/v1/plugin-gh.json";
     let sum = "0".repeat(64);
-    assert_eq!(
-        pins::parse(&format!("r1 {url} sha256={sum}\n"))
-            .expect("a pin")
-            .len(),
-        1
-    );
+    let release = "https://github.com/someone/their-plugin/releases/download/v1";
+    let url = format!("{release}/plugin-gh.json");
+    let pins = pins::parse(&format!("r1 {url} sha256={sum}\n")).expect("a pin");
+    let [pin] = pins.as_slice() else {
+        panic!("one line is one pin: {pins:?}");
+    };
+    assert_eq!((pin.file(), pin.release()), ("plugin-gh.json", release));
     for line in [
         String::new(),
         "# a comment".to_owned(),
@@ -99,6 +94,12 @@ fn a_line_that_is_no_pin_is_refused() {
         format!("r1 {url} sha256={}", "A".repeat(64)),
         format!("r1 {url}/more sha256={sum}"),
         format!("r1 https://example.com/v1/plugin-gh.json sha256={sum}"),
+        format!("r1 https://github.com/someone/releases/download/v1/plugin-gh.json sha256={sum}"),
+        // What is not of a release can change.
+        format!("r1 https://github.com/someone/their-plugin/raw/v1/plugin-gh.json sha256={sum}"),
+        format!(
+            "r1 https://github.com/someone/their-plugin/releases/latest/download/plugin-gh.json sha256={sum}"
+        ),
     ] {
         assert!(pins::parse(&format!("{line}\n")).is_err(), "`{line}`");
     }
