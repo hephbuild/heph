@@ -349,10 +349,13 @@ skipped records.
 **`path`.** A skipped record's `path` is read off the final graph, as is the
 text end report, so it is the same on every run of the same graph. A
 culprit's own record is streamed when it fails, so its `path` is *a shortest
-path known when it failed*: in rare cases, when a shorter route into it was
-discovered after it failed, it differs between runs. For a file culprit, the
-`path` ends at the address whose lookup evaluated the file
-(`["//a:t", "//c:y", "//d:t"]`); nothing says the file defines it. The text box's
+path known when it failed*: in rare cases, when a shorter route into it, or an
+equally short one that would sort first, was discovered after it failed, it
+differs between runs. So with several requested targets above one culprit, it
+can start at any of the nearest ones, and at another one than the text end
+report of the same run. For a file culprit, the `path` ends at the address
+whose lookup evaluated the file (`["//a:t", "//c:y", "//d:t"]`); nothing says
+the file defines it. The text box's
 `reached by:` row stops one hop earlier, at the declarer, and adds a row for
 the last edge: `evaluated while looking up //d:t, a dependency of //c:y`. Its wording,
 the elided middle of a long path included (`… 3 more (--json has the full

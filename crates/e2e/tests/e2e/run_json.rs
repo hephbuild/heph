@@ -12,11 +12,14 @@ use anyhow::Context as _;
 use heph::commands::run::{RunArgs, build, request_events};
 use heph::commands::run_json::{Sources, collect};
 use heph::engine::event::BuildEventKind;
+use heph::engine::fault_provider::{FaultProvider, Faults};
+use heph::engine::request_state::RequestState;
 use heph::engine::{Discovery, Engine, Gaps, HomeDir, ResultOptions};
 use heph::htaddr::parse_addr;
 use heph::htmatcher::Matcher;
 use heph::htpkg::PkgBuf;
 use serde_json::Value;
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -123,7 +126,14 @@ pub(crate) async fn run_json_with(
     cancel_at: Option<&str>,
     fail_fast: bool,
 ) -> JsonRun {
-    run_json_full(engine, m, flags, cancel_at, fail_fast, false, None).await
+    let cancel = |ev: &BuildEventKind, rs: &RequestState| {
+        if let BuildEventKind::ExecuteStart { addr, .. } = ev
+            && cancel_at == Some(addr.as_str())
+        {
+            rs.ctoken().cancel();
+        }
+    };
+    run_json_full(engine, m, flags, &cancel, fail_fast, false, None).await
 }
 
 /// [`run_json`], cancelled (Ctrl-C) once `marker` exists: for a stop in
@@ -135,17 +145,17 @@ pub(crate) async fn run_json_cancel_on_file(
     flags: &[&str],
     marker: &std::path::Path,
 ) -> JsonRun {
-    run_json_full(engine, m, flags, None, false, false, Some(marker)).await
+    run_json_full(engine, m, flags, &|_, _| {}, false, false, Some(marker)).await
 }
 
-/// [`run_json_with`]; with `cancel_first`, the request is cancelled before
-/// the build starts, so the walk never runs; with `cancel_on`, once that
-/// file exists.
+/// [`run_json_with`], calling `on_event` with each event the display sees;
+/// with `cancel_first`, the request is cancelled before the build starts, so
+/// the walk never runs; with `cancel_on`, once that file exists.
 async fn run_json_full(
     engine: &Arc<Engine>,
     m: &Matcher,
     flags: &[&str],
-    cancel_at: Option<&str>,
+    on_event: &dyn Fn(&BuildEventKind, &RequestState),
     fail_fast: bool,
     cancel_first: bool,
     cancel_on: Option<&std::path::Path>,
@@ -195,11 +205,7 @@ async fn run_json_full(
             tokio::select! {
                 ev = shown.recv() => {
                     let Some(ev) = ev else { break };
-                    if let BuildEventKind::ExecuteStart { addr, .. } = &ev.kind
-                        && cancel_at == Some(addr.as_str())
-                    {
-                        rs.ctoken().cancel();
-                    }
+                    on_event(&ev.kind, &rs);
                     seen.push(ev);
                 }
                 () = &mut on_file, if !filed => filed = true,
@@ -852,8 +858,9 @@ async fn unselected_culprit_emitted_selected_false() {
 /// D5 / U2: `//a:t1` and `//a:t2` both reach `//d:t` through `//b:t` and
 /// `//c:t`, and `d/BUILD` does not parse. One record for the file:
 /// `addr: null`, `file` set, its own root, never selected, with the path
-/// from the smaller requested address to the address that led into it. Each
-/// requested target is skipped because of the file, with its full path.
+/// from a requested address to the address that led into it; the box, drawn
+/// at the request end, has the one from the smaller address. Each requested
+/// target is skipped because of the file, with its full path.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn file_culprit_record_shape() {
     let root = tempfile::tempdir().expect("root tempdir");
@@ -900,10 +907,18 @@ async fn file_culprit_record_shape() {
     );
     assert!(file["root"].is_null(), "{file}");
     assert_eq!(file["selected"], false, "a file is never selected: {file}");
-    assert_eq!(
-        file["path"],
-        serde_json::json!(["//a:t1", "//b:t", "//c:t", "//d:t"]),
-        "{file}"
+    // Written when the file failed, before `//a:t1` was sure to have reached
+    // it (`file_culprit_path_is_the_one_known_when_it_failed`).
+    assert!(
+        ["//a:t1", "//a:t2"]
+            .iter()
+            .any(|t| file["path"] == serde_json::json!([t, "//b:t", "//c:t", "//d:t"])),
+        "from a requested target to the address that led into it: {file}"
+    );
+    assert!(
+        run.boxes.contains("reached by: //a:t1 → //b:t → //c:t"),
+        "the request end starts at the smaller one: {}",
+        run.boxes
     );
     assert!(
         file["error"]
@@ -930,6 +945,80 @@ async fn file_culprit_record_shape() {
         assert_eq!(e["more"], 0, "{e}");
         assert!(e["file"].is_null(), "{e}");
         assert!(e["error"].is_null(), "{e}");
+    }
+}
+
+/// A culprit's record is written when it fails, so its `path` starts at a
+/// requested target known to reach it by then: `//a:t1` resolves only once
+/// `d/BUILD`'s failure is announced, so the record starts at `//a:t2`. What
+/// is read at the request end, the box and the skipped records, does not
+/// depend on that order: the box starts at the smaller `//a:t1`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn file_culprit_path_is_the_one_known_when_it_failed() {
+    let target = |addr: &str, dep: &str| heph::pluginstatictarget::Target {
+        addr: addr.into(),
+        driver: "bash".into(),
+        run: Some("echo ok > $OUT".into()),
+        out: HashMap::from([(String::new(), vec!["o.txt".into()])]),
+        deps: HashMap::from([(String::new(), vec![dep.into()])]),
+        ..Default::default()
+    };
+    let held = Arc::new(tokio::sync::Semaphore::new(0));
+    let provider = FaultProvider::new(
+        vec![
+            target("//a:t1", "//b:t"),
+            target("//a:t2", "//b:t"),
+            target("//b:t", "//c:t"),
+            target("//c:t", "//d:t"),
+        ],
+        Faults {
+            held_get: vec![(parse_addr("//a:t1").expect("addr"), Arc::clone(&held))],
+            ..Faults::default()
+        },
+    )
+    .expect("provider");
+    let ws = htestkit::WorkspaceBuilder::new()
+        .expect("workspace")
+        .with_provider(move |_| Box::new(provider))
+        .with_provider(|init| crate::common::buildfile_provider(init.root.to_path_buf(), init))
+        .with_managed_driver(Box::new(heph::pluginexec::Driver::new_bash()))
+        .build()
+        .expect("engine");
+    ws.write_build_file("d", BROKEN_BUILD);
+
+    let release = |ev: &BuildEventKind, _: &RequestState| {
+        if matches!(ev, BuildEventKind::FileFailed { .. }) {
+            held.add_permits(1);
+        }
+    };
+    let m = Matcher::Or(vec![addr("//a:t1"), addr("//a:t2")]);
+    let run = tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        run_json_full(&ws.engine, &m, &["--json"], &release, false, false, None),
+    )
+    .await
+    .expect("the run ends once //a:t1 is released");
+
+    assert!(run.closed, "{:?}", run.entries);
+    let file = &run.entries[0];
+    assert_eq!(file["file"], "d/BUILD", "{file}");
+    assert_eq!(
+        file["path"],
+        serde_json::json!(["//a:t2", "//b:t", "//c:t", "//d:t"]),
+        "{file}"
+    );
+    assert!(
+        run.boxes.contains("reached by: //a:t1 → //b:t → //c:t"),
+        "{}",
+        run.boxes
+    );
+    for t in ["//a:t1", "//a:t2"] {
+        assert_eq!(
+            run.entry(t)["path"],
+            serde_json::json!([t, "//b:t", "//c:t", "//d:t"]),
+            "{:?}",
+            run.entries
+        );
     }
 }
 
@@ -1109,7 +1198,7 @@ async fn broken_named_package_cancelled_before_the_walk() {
             &engine,
             &addr("//d:t"),
             &["--json"],
-            None,
+            &|_, _| {},
             false,
             true,
             None,
