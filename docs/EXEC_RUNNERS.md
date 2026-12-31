@@ -222,7 +222,8 @@ The `wrap` config has no `pass_env` and no `cwd`, on purpose:
   `env_clear`. It holds what `launch` needs to start: `PATH` to find `devenv`,
   `HOME` for the settings of nix.
   - **Hashed**, because it is in the output of the runner target.
-  - Nothing of heph's own environment reaches the launch in any other way.
+  - Nothing else of heph's own environment reaches the launch, except the names in
+    `launch_pass_env` and the CA variables.
   - **A hand-written runner declares at least `PATH`**, unless `launch` names an
     absolute program. heph refuses a bare name with no `PATH` before anything
     runs.
@@ -233,6 +234,60 @@ The `wrap` config has no `pass_env` and no `cwd`, on purpose:
               "launch_env": { "PATH": "/run/current-system/sw/bin:/usr/bin:/bin",
                               "HOME": "/home/me" } } }
 ```
+
+These fields are optional. An empty one is left out of the file:
+
+- `launch_pass_env`: names of host variables that only the launch command gets.
+  `launch_env` wins for a name in both. The names are hashed, the values are not.
+  - The agent removes each one that still has the host's value, so targets do not
+    get it.
+  - It cannot remove a value that the environment changed. A `PATH` that starts
+    with the environment's folders still has those of the host. `recorded_env`
+    finds this.
+  - `PATH` here is enough for a `launch` that is a bare name.
+- `runtime_pass_env`: names of host variables that targets get, if the environment
+  does not set them. No key has the value, also if the environment sets one.
+- `recorded_env`: a hash of each variable that the environment must have, and the
+  `version` of the rule that made the hashes. See below.
+- `drop_env`: names of variables to drop before the comparison. `SHELL` and
+  `__CF_USER_TEXT_ENCODING` are always dropped.
+- `drop_folders`: folders that differ per machine. A variable whose value names one
+  is dropped, and `PATH` loses only those entries. The file holds labels, and each
+  machine fills in its own paths:
+  - `project`: the workspace root, and the folder that the launch runs in.
+  - `heph`: heph's home, which also holds the sandboxes.
+  - `home` and `temp`: the user's home folder, and the one for temporary files.
+  - `$NAME`: the folder that this variable of the opened environment names.
+
+**With `recorded_env`, the session is checked when it opens.** The launch runs in
+the real workspace, where a file that the runner target does not declare can
+change the environment. The agent drops what differs per machine, hashes the rest,
+and compares:
+
+- If the hashes are the same, targets get exactly that environment, plus the
+  variables of `runtime_pass_env`.
+- If they differ, no target runs. The error lists the names that are extra,
+  missing or changed, without values. It is not cached. Declare the file that
+  changed the environment, or add the name to `runtime_pass_env`.
+
+The rule is in `crates/execrunner/src/normalize.rs`, for whoever records the
+environment. `drop_env` and `drop_folders` without `recorded_env` are an error.
+
+**A CA of this machine does not change whether a session opens.** Record the
+environment without the CAs of the machine. The launch command gets the bundle (see
+[The CAs added to this machine](#the-cas-added-to-this-machine)), and the agent then
+treats CAs like this:
+
+- `SSL_CERT_FILE` and the names that the `exec` driver's `caVariables` adds are not
+  compared. A value that the environment sets stays, unless `drop_env` has the name.
+- Another variable whose whole value is the path of the bundle counts as unset, and
+  is not compared either.
+- A variable that has the path inside a longer value is dropped. If the environment
+  was recorded with that variable, the session is refused. Add the name to
+  `drop_env` or to `runtime_pass_env`.
+
+heph sends the values to the agent in a file beside the agent's socket. Only the
+user can read the file, and the agent deletes it once it has read it.
 
 `launch_env` is not the environment of the targets. The launch puts the agent
 *inside* the environment, so the agent's own `environ` **is** the environment. A

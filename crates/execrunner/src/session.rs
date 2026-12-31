@@ -95,8 +95,9 @@ pub struct SessionConfig {
     /// agent inside. This is what the launch needs to get there (`PATH` to find
     /// `devenv`, `HOME` for nix's settings). **Hashed**: it lives in
     /// `runner.json`, so the runner target's hashout, and through it every
-    /// consumer's key, covers it. Nothing of heph's own environment reaches the
-    /// launch any other way.
+    /// consumer's key, covers it. The launch gets nothing else of heph's own
+    /// environment, except [`launch_pass_env`](Self::launch_pass_env) and the CA
+    /// variables.
     #[serde(default)]
     pub launch_env: BTreeMap<String, String>,
     /// Variables that the launch command gets from the host, unless `launch_env`

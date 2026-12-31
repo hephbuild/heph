@@ -457,6 +457,126 @@ target(
     );
 }
 
+/// The hash that a runner target records for a variable. Recorded files hold
+/// these, so a heph that computes another one refuses a correct environment.
+fn recorded_hash(name: &str, value: &str) -> String {
+    use sha2::Digest as _;
+    let mut hash = sha2::Sha256::new();
+    for field in [name, value] {
+        hash.update((field.len() as u64).to_le_bytes());
+        hash.update(field);
+    }
+    hex::encode(hash.finalize())
+}
+
+/// Write a session runner that recorded an environment, and a target
+/// that writes its environment to the returned path.
+fn write_checked_runner(ws: &Workspace) -> std::path::PathBuf {
+    let marker = ws.root().join("env.txt");
+    let script = ws.root().join("launch.sh");
+    let config = serde_json::json!({
+        "launch": ["sh", script],
+        "launch_pass_env": ["PATH", "XR_LAUNCH_ONLY"],
+        "runtime_pass_env": ["XR_RUNTIME"],
+        "drop_folders": ["project"],
+        "recorded_env": {"version": 1, "vars": {
+            "CFLAGS": recorded_hash("CFLAGS", "-O2"),
+            "PATH": recorded_hash("PATH", "/usr/bin:/bin"),
+            "XR_SET": recorded_hash("XR_SET", "1"),
+        }},
+    });
+    let build = format!(
+        r#"
+target(
+    name = "runner",
+    driver = "bash",
+    run = """cat > $OUT <<'JSON'
+{{"version": 1, "fingerprint": "e2e-checked-v1", "runner": "session",
+ "config": {config}}}
+JSON""",
+    out = "runner.json",
+)
+target(
+    name = "dump_env",
+    driver = "bash",
+    run = "/usr/bin/env > {}",
+    out = [],
+    runner = "//xr:runner",
+)
+"#,
+        marker.display()
+    );
+    ws.write("xr/BUILD", &build).expect("write BUILD");
+    marker
+}
+
+/// Build the target of [`write_checked_runner`] in an environment that a launch
+/// script opens, with `extra` as one more variable in it.
+fn run_checked(dist: &Dist, ws: &Workspace, extra: &str) -> std::process::Output {
+    // The seed and the folder differ from what any other machine records.
+    let launch = format!(
+        r#"[ "$XR_LAUNCH_ONLY" = from-the-host ] || {{ echo "no variable of the host"; exit 1; }}
+exec /usr/bin/env -i XR_SET=1 PATH=/usr/bin:/bin "CFLAGS=-O2 -frandom-seed=$$" "XR_ROOT={}" \
+  "XR_LAUNCH_ONLY=$XR_LAUNCH_ONLY" {extra} "$@"
+"#,
+        ws.root().display()
+    );
+    ws.write("launch.sh", &launch).expect("write launch.sh");
+    let child = ws
+        .cmd(dist, &["run", "//xr:dump_env"])
+        .env("XR_LAUNCH_ONLY", "from-the-host")
+        .env("XR_RUNTIME", "from-the-host")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn heph");
+    common::wait_output(child, common::RUN_DEADLINE).expect("run")
+}
+
+/// The agent gets variables that the runner target could not record, such as
+/// `__CF_USER_TEXT_ENCODING` on macOS. They must not refuse the session, and a
+/// target must not see a value that no hash covers.
+#[test]
+fn a_target_of_a_checked_session_gets_the_recorded_environment() {
+    let dist = Dist::locate();
+    let ws = Workspace::new().expect("workspace");
+    let marker = write_checked_runner(&ws);
+
+    let out = run_checked(&dist, &ws, "");
+    assert!(out.status.success(), "{}", describe(&out));
+    let env = std::fs::read_to_string(&marker)
+        .unwrap_or_else(|e| panic!("the target never ran ({e})\n{}", describe(&out)));
+    for line in ["XR_SET=1", "CFLAGS=-O2", "XR_RUNTIME=from-the-host"] {
+        assert!(env.lines().any(|l| l == line), "no {line} in\n{env}");
+    }
+    for name in ["XR_LAUNCH_ONLY=", "XR_ROOT=", "HEPH_RUNNER_SOCK="] {
+        let leaked = env.lines().any(|l| l.starts_with(name));
+        assert!(!leaked, "{name} reached the target:\n{env}");
+    }
+}
+
+/// Without the check, an undeclared file changes the results of targets and no
+/// key.
+#[test]
+fn a_session_that_differs_from_the_recorded_one_runs_no_target() {
+    let dist = Dist::locate();
+    let ws = Workspace::new().expect("workspace");
+    let marker = write_checked_runner(&ws);
+
+    let out = run_checked(&dist, &ws, "XR_EXTRA=not-for-the-log");
+    let text = describe(&out);
+    assert!(!out.status.success(), "{text}");
+    assert!(text.contains("extra: XR_EXTRA"), "{text}");
+    assert!(!text.contains("not-for-the-log"), "{text}");
+    assert!(!marker.exists(), "the target ran:\n{text}");
+
+    // The refusal is not cached.
+    let out = run_checked(&dist, &ws, "");
+    assert!(out.status.success(), "{}", describe(&out));
+    assert!(marker.exists(), "{}", describe(&out));
+}
+
 /// A tool that exists only on the runner's `PATH` resolves inside the target.
 ///
 /// This is why the exec driver does not inject a default `PATH` of its own, such
