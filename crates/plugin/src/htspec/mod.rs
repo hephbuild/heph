@@ -187,6 +187,38 @@ pub trait FromSpecValue: Sized {
     fn spec_param_type() -> ParamType;
 }
 
+/// The type of a `#[derive(SpecStruct)]` struct that names its keys, so the
+/// editor flags an unknown one. Implemented by the derive.
+///
+/// For a provider state's schema. A driver's schema keeps
+/// [`FromSpecValue::spec_param_type`]: the kwargs types of every driver are in
+/// the key of each package's `build-lint-check`, and a struct there is typed
+/// as a dict of anything, so using this one would move those keys and make
+/// that check weaker. A type that already was a struct may use it.
+///
+/// Building the type gives null to the parser of each field without an
+/// explicit `ty`.
+pub trait KeyedType {
+    fn keyed_param_type() -> ParamType;
+}
+
+/// The type of one field in [`KeyedType::keyed_param_type`]: `ty`, and null too
+/// when `parse` takes it. A `bool` or a list reads `None` as "not set", which
+/// its own type does not say.
+///
+/// Called by the derive.
+#[doc(hidden)]
+pub fn keyed_field_type<T>(
+    ty: ParamType,
+    parse: impl Fn(&Value) -> anyhow::Result<T>,
+) -> ParamType {
+    if ty.matches(&Value::Null()) || parse(&Value::Null()).is_err() {
+        ty
+    } else {
+        ParamType::union(vec![ty, ParamType::Null])
+    }
+}
+
 /// Reject a value that carries a deferred reference in a field that cannot take
 /// one.
 ///
@@ -1418,5 +1450,34 @@ mod tests {
     fn struct_param_type_is_map_of_value_union() {
         // Heterogeneous field types collapse to map[bool | int].
         assert_eq!(CacheCfg::spec_param_type().render(), "map[bool | int]");
+    }
+
+    #[test]
+    fn keyed_type_names_the_keys() {
+        assert_eq!(
+            CacheCfg::keyed_param_type().render(),
+            "struct(enabled: bool | null, remote: bool | null, history: int)"
+        );
+    }
+
+    /// The keyed type takes a `None` where the parser does, and only there; it
+    /// refuses a key the parser does not know, and a value of another field's
+    /// type.
+    #[test]
+    fn keyed_type_agrees_with_the_parser() {
+        let ty = CacheCfg::keyed_param_type();
+        for (entry, ok) in [
+            (("enabled", Value::Null()), true),
+            (("enabled", Value::Bool(false)), true),
+            (("enabled", Value::Int(1)), false),
+            (("history", Value::Null()), false),
+            (("history", Value::Int(2)), true),
+            (("local", Value::Bool(true)), false),
+        ] {
+            let v = cache_map(&[entry]);
+            assert_eq!(CacheCfg::from_spec_value(&v).is_ok(), ok, "parser: {v:?}");
+            assert_eq!(ty.matches(&v), ok, "schema: {v:?}");
+        }
+        assert!(ty.matches(&cache_map(&[])));
     }
 }

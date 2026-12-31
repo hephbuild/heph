@@ -28,10 +28,14 @@
 
 use crate::plugingo::factors::{BuildMode, Factors, VariantRef, debug_from_args, race_from_args};
 use crate::plugingo::pkg_analysis::path_in_prefix;
+use crate::plugingo::provider::state_option;
 use anyhow::{Context, bail};
-use hcore::htvalue::{Value, parse_strings};
+use hcore::htvalue::Value;
+use hcore::htvalue::signature::ParamType;
 use hmodel::htaddr::Addr;
 use hmodel::htpkg::PkgBuf;
+use hplugin::driver::Deferred;
+use hplugin::htspec::{FromSpecValue, SpecStruct};
 use hplugin::provider::{ProviderExecutor, State};
 use std::collections::BTreeMap;
 
@@ -39,31 +43,44 @@ use std::collections::BTreeMap;
 /// returns states for all providers).
 pub(crate) const GO_PROVIDER: &str = "go";
 
-/// Keys accepted inside a single variant definition struct.
-pub(crate) const VARIANT_KEYS: &[&str] = &[
-    "goos",
-    "goarch",
-    "tags",
-    "goexperiment",
-    "gcflags",
-    "ldflags",
-    "buildmode",
-    "inherit",
-];
-
 /// A variant definition before inheritance is applied: every factor is optional
 /// (an omitted field inherits from `inherit`, if any), plus the optional parent
 /// reference.
-#[derive(Debug, Clone, Default)]
-struct RawVariant {
+#[derive(SpecStruct)]
+pub(crate) struct RawVariant {
+    #[spec(parse = present::<String>, ty = ParamType::String)]
     goos: Option<String>,
+    #[spec(parse = present::<String>, ty = ParamType::String)]
     goarch: Option<String>,
+    #[spec(parse = present::<Vec<String>>)]
     tags: Option<Vec<String>>,
+    #[spec(parse = present::<Vec<String>>)]
     goexperiment: Option<Vec<String>>,
+    #[spec(parse = present::<Vec<String>>)]
     gcflags: Option<Vec<String>>,
-    ldflags: Option<Vec<String>>,
+    #[spec(parse = present::<Vec<Deferred<String>>>)]
+    ldflags: Option<Vec<Deferred<String>>>,
+    #[spec(parse = parse_buildmode, ty = BuildMode::param_type())]
     buildmode: Option<BuildMode>,
+    #[spec(parse = present::<String>, ty = ParamType::String)]
     inherit: Option<String>,
+}
+
+/// A key that is written is set, whatever its value: `tags = None` is an empty
+/// list, which replaces the inherited one. A plain `Option` would inherit it.
+fn present<T: FromSpecValue>(v: &Value) -> anyhow::Result<Option<T>> {
+    T::from_spec_value(v).map(Some)
+}
+
+/// A variant refuses the `""` that a `go_compile` spec takes for `exe`.
+fn parse_buildmode(v: &Value) -> anyhow::Result<Option<BuildMode>> {
+    if String::from_spec_value(v)?.is_empty() {
+        bail!(
+            "unknown `buildmode` `` (allowed: {})",
+            BuildMode::NAMES.join(", ")
+        );
+    }
+    present(v)
 }
 
 /// Whether `pkg` lies within the module rooted at `module_root` (i.e. is the root
@@ -71,59 +88,6 @@ struct RawVariant {
 /// everything.
 fn under_module_root(pkg: &str, module_root: &str) -> bool {
     module_root.is_empty() || path_in_prefix(pkg, module_root)
-}
-
-/// Parse one raw variant definition (`Value::Map`). Rejects unknown keys; wrong
-/// value types fail-fast.
-fn parse_raw(name: &str, v: &Value) -> anyhow::Result<RawVariant> {
-    let Value::Map(m) = v else {
-        bail!("go variant `{name}` must be a struct, got: {v:?}");
-    };
-    for key in m.keys() {
-        if !VARIANT_KEYS.contains(&key.as_str()) {
-            bail!(
-                "unknown key `{key}` in go variant `{name}` (allowed: {})",
-                VARIANT_KEYS.join(", ")
-            );
-        }
-    }
-    let opt_str = |k: &str| -> anyhow::Result<Option<String>> {
-        match m.get(k) {
-            Some(Value::String(s)) => Ok(Some(s.clone())),
-            Some(other) => bail!("go variant `{name}`: `{k}` must be a string, got: {other:?}"),
-            None => Ok(None),
-        }
-    };
-    let opt_list = |k: &str| -> anyhow::Result<Option<Vec<String>>> {
-        match m.get(k) {
-            Some(val) => {
-                Ok(Some(parse_strings(val).with_context(|| {
-                    format!("go variant `{name}`: parsing `{k}`")
-                })?))
-            }
-            None => Ok(None),
-        }
-    };
-    let buildmode = match opt_str("buildmode")? {
-        Some(s) => Some(BuildMode::parse(&s).ok_or_else(|| {
-            anyhow::anyhow!(
-                "go variant `{name}`: unknown `buildmode` `{s}` (allowed: {})",
-                BuildMode::NAMES.join(", ")
-            )
-        })?),
-        None => None,
-    };
-    let ldflags = opt_list("ldflags")?;
-    Ok(RawVariant {
-        goos: opt_str("goos")?,
-        goarch: opt_str("goarch")?,
-        tags: opt_list("tags")?,
-        goexperiment: opt_list("goexperiment")?,
-        gcflags: opt_list("gcflags")?,
-        ldflags,
-        buildmode,
-        inherit: opt_str("inherit")?,
-    })
 }
 
 /// Parse a state's `variants` provider_state map into raw (pre-inheritance) defs.
@@ -137,8 +101,13 @@ fn raw_variants(state: &State) -> anyhow::Result<BTreeMap<String, RawVariant>> {
     };
     variants
         .iter()
-        .map(|(k, v)| Ok((k.clone(), parse_raw(k, v)?)))
-        .collect()
+        .map(|(name, v)| {
+            let raw =
+                RawVariant::from_spec_value(v).with_context(|| format!("go variant `{name}`"))?;
+            Ok((name.clone(), raw))
+        })
+        .collect::<anyhow::Result<_>>()
+        .with_context(|| state_option(state, "variants"))
 }
 
 /// Resolve `name` within a single raw map, applying inheritance. `inherit`
@@ -188,7 +157,7 @@ fn resolve_in_map(
         f.gcflags = v.clone();
     }
     if let Some(v) = &def.ldflags {
-        f.ldflags = v.clone();
+        f.ldflags = v.iter().map(|flag| flag.raw().to_string()).collect();
     }
     if let Some(v) = def.buildmode {
         f.buildmode = v;
@@ -460,6 +429,7 @@ mod tests {
     use super::*;
     use hcore::htvalue::Value;
     use hmodel::htpkg::PkgBuf;
+    use hplugin::htspec::KeyedType as _;
     use std::collections::HashMap;
 
     fn variant_val(fields: &[(&str, Value)]) -> Value {
@@ -505,7 +475,7 @@ mod tests {
     #[test]
     fn parse_rejects_unknown_key() {
         let st = go_state(
-            "",
+            "app",
             &[(
                 "v",
                 variant_val(&[
@@ -516,7 +486,78 @@ mod tests {
             )],
         );
         let err = variant_in_state(&st, "v").unwrap_err();
-        assert!(err.to_string().contains("unknown key `bogus`"), "{err}");
+        let err = format!("{err:#}");
+        let want = "`variants` in the go provider_state of //app: \
+                    go variant `v`: unknown option `bogus`";
+        assert!(err.contains(want), "{err}");
+    }
+
+    /// A null list is an empty one, which replaces the inherited list: reading
+    /// it as "not set" would build other flags under another key.
+    #[test]
+    fn a_null_list_replaces_the_inherited_one() {
+        let lists = ["tags", "goexperiment", "gcflags", "ldflags"];
+        let mut base = vec![("goos", s("linux")), ("goarch", s("amd64"))];
+        base.extend(lists.map(|k| (k, list(&["x"]))));
+        let mut child = vec![("inherit", s("base"))];
+        child.extend(lists.map(|k| (k, Value::Null())));
+        let st = go_state(
+            "",
+            &[("base", variant_val(&base)), ("child", variant_val(&child))],
+        );
+        let lists_of = |name| {
+            let f = variant_in_state(&st, name).unwrap().unwrap();
+            [f.build_tags, f.goexperiment, f.gcflags, f.ldflags]
+        };
+        assert_eq!(lists_of("base"), [["x"]; 4]);
+        assert_eq!(lists_of("child"), [const { Vec::<String>::new() }; 4]);
+    }
+
+    /// `go.link` resolves references in its flags, so they reach it as written.
+    /// The drivers that read the other lists refuse them, and so does a variant.
+    #[test]
+    fn only_ldflags_takes_a_reference() {
+        let flag = "main.v=${read://pkg:version}";
+        let with = |key| {
+            let mut fields = vec![("goos", s("linux")), ("goarch", s("amd64"))];
+            fields.push((key, list(&["-X", flag])));
+            variant_in_state(&go_state("", &[("v", variant_val(&fields))]), "v")
+        };
+        assert_eq!(with("ldflags").unwrap().unwrap().ldflags, ["-X", flag]);
+        for key in ["tags", "goexperiment", "gcflags"] {
+            let err = format!("{:#}", with(key).unwrap_err());
+            assert!(
+                err.contains(&format!("go variant `v`: parse `{key}`")),
+                "{err}"
+            );
+            assert!(err.contains("deferred value reference"), "{err}");
+        }
+    }
+
+    #[test]
+    fn a_null_string_and_an_empty_buildmode_are_refused() {
+        for (key, value) in [
+            ("goos", Value::Null()),
+            ("goarch", Value::Null()),
+            ("inherit", Value::Null()),
+            ("buildmode", Value::Null()),
+            ("buildmode", s("")),
+        ] {
+            let mut fields = HashMap::from([
+                ("goos".to_string(), s("linux")),
+                ("goarch".to_string(), s("amd64")),
+            ]);
+            fields.insert(key.to_string(), value.clone());
+            let st = go_state("", &[("v", Value::Map(fields))]);
+            let err = format!("{:#}", variant_in_state(&st, "v").unwrap_err());
+            assert!(
+                err.contains(&format!("go variant `v`: parse `{key}`")),
+                "{err}"
+            );
+            let ty = RawVariant::keyed_param_type();
+            let written = variant_val(&[(key, value)]);
+            assert!(!ty.matches(&written), "the editor flags `{key}` too");
+        }
     }
 
     #[test]

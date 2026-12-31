@@ -3,7 +3,6 @@
 
 use super::*;
 use crate::plugingo::pkg_analysis::{GoPackage, encode_go_package};
-use crate::plugingo::provider::parse_str_map;
 use crate::plugingo::{Config, Provider, WalkIgnore};
 use futures::future::BoxFuture;
 use hcore::hartifactcontent::{Content, WalkEntry, WalkEntryKind};
@@ -326,7 +325,7 @@ fn group(spec: &TargetSpec, key: &str, group: &str) -> Vec<String> {
 }
 
 fn env(spec: &TargetSpec, key: &str) -> BTreeMap<String, String> {
-    parse_str_map(&field(spec, key)).expect(key)
+    as_written(BTreeMap::from_spec_value(&field(spec, key)).expect(key)).collect()
 }
 
 fn pairs(entries: &[(&str, &str)]) -> BTreeMap<String, String> {

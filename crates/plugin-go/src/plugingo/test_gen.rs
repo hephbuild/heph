@@ -17,7 +17,7 @@ use hcore::htvalue::signature::ParamType;
 use hmodel::htaddr::Addr;
 use hmodel::htpkg::PkgBuf;
 use hplugin::driver::Deferred;
-use hplugin::htspec::{FromSpecValue, SpecStruct, ordered_map};
+use hplugin::htspec::{FromSpecValue, KeyedType, SpecStruct, ordered_map};
 use hplugin::provider::{ProviderExecutor, State};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -38,7 +38,7 @@ const TEST_BINARY_FILE: &str = "test_binary";
 pub(crate) struct GenState {
     out: Option<Vec<String>>,
     env: BTreeMap<String, Deferred<String>>,
-    #[spec(parse = parse_variants, ty = ParamType::map(GenVariant::spec_param_type()))]
+    #[spec(parse = parse_variants, ty = ParamType::map(GenVariant::keyed_param_type()))]
     variants: Option<BTreeMap<String, GenVariant>>,
 }
 
@@ -51,7 +51,9 @@ struct GenVariant {
 
 /// `env` as written: the driver that runs the tests is the one whose
 /// references heph substitutes.
-fn as_written(env: BTreeMap<String, Deferred<String>>) -> impl Iterator<Item = (String, String)> {
+pub(crate) fn as_written(
+    env: BTreeMap<String, Deferred<String>>,
+) -> impl Iterator<Item = (String, String)> {
     env.into_iter().map(|(k, v)| (k, v.raw().to_string()))
 }
 
