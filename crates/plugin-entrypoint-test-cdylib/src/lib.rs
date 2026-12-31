@@ -31,6 +31,9 @@
 //! [`SHUTDOWN_GATE_ENV`] holds up, for `tui_pty.rs`'s rows on what heph shows
 //! while it waits for one.
 //!
+//! With the option `heard` it also has a provider, a function and a hook
+//! ([`heard`]), for `old_hephs.rs`.
+//!
 //! The first driver, `tool`: its own `parse` declares the entrypoint (no exec
 //! underneath), and its `run` spawns `/bin/sh -c SCRIPT sh <args>` through the
 //! SDK's foreground spawn with everything the run's `RunOptions` carry. It is
@@ -72,6 +75,8 @@ use std::ffi::OsString;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+
+mod heard;
 
 /// [`futures::future::BoxFuture`], spelled out: the [`Provider`] trait's
 /// return type, without the dependency.
@@ -914,6 +919,10 @@ fn build(cx: CreateCx) -> anyhow::Result<Plugin> {
     }
     if provider_fault() {
         plugin = plugin.provider(Arc::new(FaultProvider));
+    }
+    let file = plugin_sdk::config::decode_opt(&cx.options, &cx.name, "heard")?;
+    if let Some(file) = file {
+        plugin = heard::add(plugin, &cx.name, file);
     }
     Ok(plugin)
 }

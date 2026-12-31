@@ -40,7 +40,8 @@ Each addition goes the same way. Only the first and the last step differ:
    - a feature of heph's: a line in `protocol/heph.txt`, a constant in `plugin_sdk::heph`, and the names in `features.rs`;
    - an op: a scenario in `crates/plugin-test-fixture/tests/conformance` that calls it (`every_op.rs`), and one where its answer comes late (`late.rs`);
    - anything a scenario there says differently now: `HEPH_FIXTURE_UPDATE=1 cargo test -p plugin-test-fixture --test conformance` records it in `recorded/2/`, only the lines that differ from the number before. Read them. The scenarios are played at every number, and the recordings of the older ones never change: if one of those fails, heph does something else for plugins that are built.
-8. `cargo run -p protogen -- check`, then `scripts/protocol-frozen.sh`.
+8. [Pin a published build](#pinning-a-published-build) of the number before yours, if none is pinned.
+9. `cargo run -p protogen -- check`, then `scripts/protocol-frozen.sh`.
 
 If you change the schema again before the merge, repeat 4 and 5. If somebody else merges your number first, take the next one: change `since` and your ledger line, rename your `.lines` file, take over the merged line and file, and repeat 4 and 5.
 
@@ -148,11 +149,22 @@ To see what a plugin does with an older heph, start heph with `HEPH_PROTOCOL_MAX
 
 ## Pinning a published build
 
-`crates/bin-e2e/fixtures/plugins.lock` names published builds, one file per line: `r<N> <url> sha256=<hex>`, where N is the newest number that the build speaks. `old_plugins` runs the pinned plugins in this tree's heph, and `old_hephs` runs this tree's plugins in the pinned heph.
+`crates/bin-e2e/fixtures/plugins.lock` names published builds, one file per line: `r<N> <url> sha256=<hex>`, where N is the newest number that the build speaks. Two tests of `crates/bin-e2e` use them, for each number that is there:
 
-A number is pinned in a pull request of its own, after it is merged: take the release that `master` published for it in `hephbuild/heph-artifacts-v1`, never one of a pull request's build, and wait until it says "complete". Add the lines for heph and for each plugin (the manifest once, the library for every platform), with the hash of what you downloaded; it must be the one that the manifest states. Then add the number to `PINNED` in `crates/bin-e2e/tests/common/pins.rs`, and a test `r<N>_runs` and `v<N>_runs`. Lines are never changed or removed, and a pinned release must stay: don't delete it, and don't re-run the CI run that made it, which would replace its files.
+- `old_plugins` runs the pinned plugins in this tree's heph. They have to give what they give in the pinned heph, cache keys included.
+- `old_hephs` runs a plugin that is built with this tree's SDK, the test cdylib, in the pinned heph.
 
-If a plugin's driver gives another key on purpose, `r<N>_runs` fails for its target. Say so in the pull request, and leave that target's key out of the comparison with the builds from before.
+Neither needs the source of a pinned plugin, so a plugin can be in any repository. Which numbers a plugin speaks comes with the SDK, so its author has nothing of this to test.
+
+**The pull request that adds number N + 1 pins number N.** `scripts/protocol-frozen.sh` fails without it. Nothing has to be done after a release.
+
+1. Take the first release of heph that `master` published with number N, in `hephbuild/heph-artifacts-v1`, and wait until it says "complete". Never take one of a pull request's build.
+2. Take at least one plugin whose newest number is N, from any repository's releases. For one that is not pinned yet, `crates/bin-e2e/tests/common/pins.rs` needs its options, a workspace and its targets.
+3. Add a line for each file: heph for every platform, and of each plugin the manifest and the library for every platform. The hash is that of what you downloaded, and it must be the one that the manifest states.
+
+Lines are never changed or removed, and a pinned release must stay: don't delete it, and don't re-run the CI run that made it, which would replace its files.
+
+If heph gives an old plugin's target another key on purpose, `old_plugins` fails for that target. Say so in the pull request, and leave its key out of the comparison.
 
 ## Cache keys
 

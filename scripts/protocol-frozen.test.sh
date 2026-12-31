@@ -131,7 +131,7 @@ echo 'mod number_1;' >$old_sources/mod.rs
 echo 'fn build() {}' >$old_sources/number_1.rs
 echo '{"plain": {}}' >$old_sources/number_1.json
 printf '{"sent": 1}\n' | tee $transcript >$recorded/hooks.json
-printf 'r1 https://example.com/r1.tar sha256=00\n' >$pins
+for n in $(seq "$newest"); do echo "r$n https://example.com/r$n.tar sha256=00"; done >$pins
 commit "every number there is"
 passes "nothing is merged yet"
 case "$out" in *"nothing to compare with"*) ;; *) echo "FAIL: does not say that nothing is merged: $out"; exit 1 ;; esac
@@ -280,7 +280,7 @@ branch unpinned
 : >$pins && commit
 fails "a pinned plugin" "$pins:1:" "a pinned plugin"
 branch more
-printf 'r2 https://example.com/r2.tar sha256=01\n' >>$pins
+echo "r$next https://example.com/r$next.tar sha256=01" >>$pins
 printf '{"sent": 2}\n' >>$transcript && commit
 passes "a pin and a line of a transcript more"
 
@@ -338,6 +338,21 @@ swap $records '  bytes source = 2;' '  string source = 2;' && commit "a lower la
 git checkout -q -b top && echo more >README && commit "the top does not"
 fails "a break in a lower layer of a stack" "\`field InputEntry.2 "
 
+# The newest merged number is not pinned yet.
+all_pinned=$(git rev-parse origin/master)
+branch no_pin
+grep -v "^r$newest " $pins >"$tmp/pins" || true
+cp "$tmp/pins" $pins && commit && merge
+swap $records '// ' '// Really: ' && commit
+passes "a PR that adds no number, before the pin"
+branch next_number && add_next && commit
+fails "a new number before the pin of the last" "$pins:1:" "no published build of $newest is pinned" "pin one in this PR"
+echo "r$next https://example.com/r$next.tar sha256=00" >>$pins && commit
+fails "a pin of another number" "no published build of $newest is pinned"
+echo "r$newest https://example.com/r$newest.tar sha256=00" >>$pins && commit
+passes "a new number, with the pin of the last"
+git update-ref refs/remotes/origin/master "$all_pinned"
+
 # The next number is merged too.
 branch second && add_next && mkdir $recorded/$next
 echo '{"sent": 2}' >$recorded/$next/hooks.json && commit "the next number" && merge
@@ -353,15 +368,6 @@ merge
 branch converter
 echo 'more' >>"$abi/src/revs/$next_vectors" && commit
 fails "a merged converter's vectors" "$next_vectors:2: what a merged converter does"
-
-# The first published plugin is not pinned yet.
-branch wait && : >$pins && commit && merge
-echo '1 break nothing really' >>$abi/protocol/exceptions.txt && commit
-passes "a PR beside the protocol, before the pin"
-swap $records '// ' '// Really: ' && commit
-fails "the protocol before the pin" "the protocol waits until"
-printf 'r1 https://example.com/r1.tar sha256=00\n' >$pins && commit
-passes "the PR that pins"
 
 # What cannot be compared fails.
 git clone -q --depth 1 --no-local "file://$tmp/repo" "$tmp/shallow" 2>/dev/null

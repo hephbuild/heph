@@ -7,18 +7,14 @@
 
 use super::{Dist, RUN_DEADLINE, Workspace, describe, host_go, host_os_arch, wait_output};
 use anyhow::{Context as _, Result};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 const LOCK: &str = include_str!("../../fixtures/plugins.lock");
 
-/// Where a pinned file may come from: what CI on `master` publishes.
-const RELEASES: &str = "https://github.com/hephbuild/heph-artifacts-v1/releases/download/";
-
-/// What is pinned of each number: heph itself, and these plugins. The lock's own test holds the
-/// lock to it, so a number that is pinned and that no test runs fails there.
-pub const PINNED: &[(u32, &[&str])] = &[(1, &["gh", "go"])];
+/// The plugin that `old_hephs` builds from this tree: the test cdylib. It is never pinned.
+pub const TEST_PLUGIN: &str = "entrypoint_test";
 
 /// Every platform heph has, in the spelling of the published files.
 pub const PLATFORMS: [(&str, &str); 3] =
@@ -41,12 +37,13 @@ impl Pin {
             .strip_prefix('r')
             .and_then(|n| n.parse().ok())
             .context("does not start with `r<N>`")?;
-        let path = url
-            .strip_prefix(RELEASES)
-            .with_context(|| format!("the url is not below {RELEASES}"))?;
+        // Of a release with a version: anything else may be another file tomorrow.
+        let path = url.strip_prefix("https://github.com/").unwrap_or_default();
+        let path: Vec<&str> = path.split('/').collect();
         anyhow::ensure!(
-            path.split('/').count() == 2 && path.split('/').all(|part| !part.is_empty()),
-            "the url is not `{RELEASES}<version>/<file>`"
+            matches!(path.as_slice(), [_, _, "releases", "download", _, _])
+                && path.iter().all(|part| !part.is_empty()),
+            "the url is not `https://github.com/<owner>/<repo>/releases/download/<version>/<file>`"
         );
         let sha256 = sha256
             .strip_prefix("sha256=")
@@ -65,9 +62,9 @@ impl Pin {
         self.url.rsplit('/').next().unwrap_or_default()
     }
 
-    /// The version of heph that it is a file of.
+    /// The url of the release that it is a file of.
     pub fn release(&self) -> &str {
-        self.url.rsplit('/').nth(1).unwrap_or_default()
+        self.url.rsplit_once('/').unwrap_or_default().0
     }
 
     /// Its path in the suite's cache folder, where it is downloaded once. Its bytes are the pinned
@@ -133,8 +130,8 @@ pub fn lock() -> Result<Vec<Pin>> {
     parse(LOCK)
 }
 
-/// The files that are pinned of a number, by the names of [`PINNED`].
-pub fn files_of(plugins: &[&str]) -> Vec<String> {
+/// The files that have to be pinned of a number, with these plugins.
+pub fn files_of(plugins: &[String]) -> Vec<String> {
     let mut files: Vec<String> = plugins.iter().map(|p| format!("plugin-{p}.json")).collect();
     for (os, arch) in PLATFORMS {
         files.push(format!("heph_{os}_{arch}.zst"));
@@ -156,15 +153,27 @@ fn fetch(number: u32, file: &str) -> Result<PathBuf> {
         .fetch()
 }
 
-/// The plugins that are pinned of a number. None is an error, so that a test of a number that
-/// nothing is pinned of can't pass.
-pub fn plugins(number: u32) -> Result<&'static [&'static str]> {
-    PINNED
+/// The numbers that are pinned, lowest first. None is an error, so that a test of each of them
+/// can't pass without having run.
+pub fn numbers() -> Result<Vec<u32>> {
+    let numbers: BTreeSet<u32> = lock()?.iter().map(|pin| pin.number).collect();
+    anyhow::ensure!(!numbers.is_empty(), "plugins.lock pins nothing");
+    Ok(numbers.into_iter().collect())
+}
+
+/// The plugins that are pinned of a number, by their manifests. None is an error too.
+pub fn plugins(number: u32) -> Result<Vec<String>> {
+    let plugins: BTreeSet<String> = lock()?
         .iter()
-        .find(|(n, _)| *n == number)
-        .map(|(_, plugins)| *plugins)
-        .filter(|plugins| !plugins.is_empty())
-        .with_context(|| format!("no plugin is pinned of number {number}"))
+        .filter(|pin| pin.number == number)
+        .filter_map(|pin| pin.file().strip_prefix("plugin-")?.strip_suffix(".json"))
+        .map(str::to_owned)
+        .collect();
+    anyhow::ensure!(
+        !plugins.is_empty(),
+        "no plugin is pinned of number {number}"
+    );
+    Ok(plugins.into_iter().collect())
 }
 
 /// Puts the published manifest of a pinned plugin into `dir`, as it is, with this platform's
@@ -196,23 +205,32 @@ pub fn place_heph(number: u32, dir: &Path) -> Result<Dist> {
     Ok(Dist::at(dir.to_owned()))
 }
 
-/// The targets of the workspace that a pinned plugin runs or stands behind, with what the plugin
-/// does for each.
+/// The targets of the workspace that a plugin runs or stands behind, with what the plugin does for
+/// each.
 fn targets(plugin: &str) -> Result<&'static [&'static str]> {
     Ok(match plugin {
         // A driver; a credential's presentation, which a target of heph's own driver gets.
         "gh" => &["//gh:url", "//gh:presented"],
         // A provider that finds the package, and the drivers behind its target.
         "go" => &["//lib:build_lib@v=host"],
-        other => anyhow::bail!("there is no target for the pinned plugin {other}"),
+        // A provider and a driver; what a driver is told of its run; a function, and a credential's
+        // presentation.
+        TEST_PLUGIN => &["//given:greet", "//app:allot", "//app:said"],
+        other => anyhow::bail!("there is no target for the plugin {other}"),
     })
 }
 
-/// What a plugin did in the workspace: all that must be the same with every build of it.
+/// Whether one of heph's own drivers runs the target. Its input hash is then heph's to change, with
+/// its coreutils for one, and says nothing of the plugin.
+fn is_hephs(target: &str) -> bool {
+    ["//gh:presented", "//app:said"].contains(&target)
+}
+
+/// What a plugin did in the workspace: all that must be the same in every heph.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Observed {
-    /// Of each target, its input and its output hashes.
-    pub keys: BTreeMap<&'static str, (String, String)>,
+    /// Of each target, its input hash unless it [`is_hephs`], and its output hashes.
+    pub keys: BTreeMap<&'static str, (Option<String>, String)>,
     /// Of each target, its files with their content.
     pub outputs: BTreeMap<&'static str, BTreeMap<PathBuf, Vec<u8>>>,
     /// The drivers of the targets that a function of the plugin declares.
@@ -224,7 +242,6 @@ pub struct Fixture<'a> {
     pub ws: Workspace,
     heph: &'a Dist,
     plugin: &'a str,
-    protocol_max: Option<u32>,
 }
 
 impl<'a> Fixture<'a> {
@@ -237,9 +254,10 @@ impl<'a> Fixture<'a> {
         let ws = Workspace::new()?;
         let manifest = place(ws.root())?;
         let options = match plugin {
-            "gh" => "      hook:\n        enable: true\n",
-            "go" => "      gotool: \"//tools:go\"\n",
-            other => anyhow::bail!("there are no options for the pinned plugin {other}"),
+            "gh" => "      hook:\n        enable: true\n".to_owned(),
+            "go" => "      gotool: \"//tools:go\"\n".to_owned(),
+            TEST_PLUGIN => format!("      heard: {}\n", ws.root().join(HEARD).display()),
+            other => anyhow::bail!("there are no options for the plugin {other}"),
         };
         ws.config(&format!(
             "{}  - path: {}\n    options:\n{options}",
@@ -248,29 +266,15 @@ impl<'a> Fixture<'a> {
         ))?;
         match plugin {
             "gh" => write_gh(&ws)?,
-            _ => write_go(&ws)?,
+            "go" => write_go(&ws)?,
+            _ => write_app(&ws)?,
         }
-        Ok(Self {
-            ws,
-            heph,
-            plugin,
-            protocol_max: None,
-        })
-    }
-
-    /// heph speaks no number above `max`, so what came after it is off: a new build of a plugin
-    /// can then be compared with one that has `max` as its newest.
-    pub fn protocol_max(mut self, max: u32) -> Self {
-        self.protocol_max = Some(max);
-        self
+        Ok(Self { ws, heph, plugin })
     }
 
     pub fn run(&self, args: &[&str]) -> Result<std::process::Output> {
         let mut cmd = self.ws.cmd(self.heph, args);
         super::clear_actions_env(&mut cmd);
-        if let Some(max) = self.protocol_max {
-            cmd.env("HEPH_PROTOCOL_MAX", max.to_string());
-        }
         let child = cmd
             .env("HEPH_NO_SESSION", "1")
             .env("GITHUB_STEP_SUMMARY", self.summary())
@@ -325,18 +329,20 @@ impl<'a> Fixture<'a> {
             let first = self.outcomes(target)?;
             anyhow::ensure!(first.contains(&"ran".to_owned()), "{target}: {first:?}");
             let second = self.outcomes(target)?;
-            // `gh.asset_url` never keeps its result.
-            let kept = target != "//gh:url";
+            // `gh.asset_url` and the test plugin's `allot` never keep their result.
+            let kept = !["//gh:url", "//app:allot"].contains(&target);
             anyhow::ensure!(
                 !kept || second.iter().all(|outcome| outcome == "cached"),
                 "{target}: a second run is no cache hit: {second:?}"
             );
-            let hashes = (
-                self.ok(&["inspect", "hashin", target])?,
-                self.ok(&["inspect", "hashout", target])?,
+            let hashin = self.ok(&["inspect", "hashin", target])?;
+            let hashout = self.ok(&["inspect", "hashout", target])?;
+            anyhow::ensure!(
+                !hashin.is_empty() && !hashout.is_empty(),
+                "{hashin:?} {hashout:?}"
             );
-            anyhow::ensure!(!hashes.0.is_empty() && !hashes.1.is_empty(), "{hashes:?}");
-            seen.keys.insert(target, hashes);
+            let hashin = (!is_hephs(target)).then_some(hashin);
+            seen.keys.insert(target, (hashin, hashout));
             let dir = tempfile::tempdir().context("a folder for the outputs")?;
             let to = dir.path().to_str().context("the tempdir is not UTF-8")?;
             self.ok(&["run", target, "--copy-out", to])?;
@@ -365,7 +371,7 @@ impl<'a> Fixture<'a> {
                 // The hook heard of the run and wrote its report.
                 anyhow::ensure!(self.summary().is_file(), "the plugin's hook wrote nothing");
             }
-            _ => {
+            "go" => {
                 let files: Vec<_> = seen
                     .outputs
                     .values()
@@ -378,8 +384,25 @@ impl<'a> Fixture<'a> {
                     "not a compiled package and its export data: {files:?}"
                 );
             }
+            _ => {
+                let gave = ["//given:greet", "//app:allot", "//app:said"]
+                    .map(|target| text(&seen, target).concat());
+                anyhow::ensure!(
+                    gave == ["hello", "cpu=1", "hello t"],
+                    "the plugin gave {gave:?}"
+                );
+            }
         }
         Ok(seen)
+    }
+
+    /// What the test plugin's hook hears when a target fails: one line for each.
+    pub fn hears(&self) -> Result<String> {
+        let out = self.run(&["run", "//app:fails"])?;
+        anyhow::ensure!(out.status.code() == Some(1), "{}", describe(&out));
+        let heard = self.ws.root().join(HEARD);
+        std::fs::read_to_string(&heard)
+            .with_context(|| format!("the hook wrote no {}: {}", heard.display(), describe(&out)))
     }
 }
 
@@ -400,6 +423,34 @@ fn contents(dir: &Path) -> Result<BTreeMap<PathBuf, Vec<u8>>> {
             Ok((file.strip_prefix(dir)?.to_owned(), bytes))
         })
         .collect()
+}
+
+/// The file in the workspace that the test plugin's hook writes to.
+const HEARD: &str = "heard.txt";
+
+fn write_app(ws: &Workspace) -> Result<()> {
+    ws.write(
+        "app/BUILD",
+        r#"
+target(name = "allot", driver = "entrypoint_test.allot", resources = {"cpu": 1})
+
+target(
+    name = "token",
+    driver = "auth.credential",
+    sources = [heph.auth.env(["PINNED_TOKEN"], kind = "bearer")],
+    present = {"helper": {"presenter": "entrypoint_test.vault"}},
+)
+target(
+    name = "said",
+    driver = "bash",
+    credentials = [":token"],
+    run = 'echo "' + heph.entrypoint_test.greeting() + ' $VAULT_TOKEN" > $OUT',
+    out = "said",
+)
+
+target(name = "fails", driver = "bash", run = "echo broken; exit 1")
+"#,
+    )
 }
 
 /// Nothing here is on the network: the release is a text file, and nothing asks for the token.

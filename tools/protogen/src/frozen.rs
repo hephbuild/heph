@@ -9,6 +9,8 @@
 //! - the limits and heph's own hello, in the direction that breaks no plugin;
 //! - the transcripts and the pinned plugins, which only grow.
 //!
+//! A checkout that adds a number also has to pin a published build of the newest merged one.
+//!
 //! `protocol/marks.txt` is not: it may change with a review. A new `<N> break <what>` line in
 //! `protocol/exceptions.txt` is the owner's decision, and lifts what number N defines and what the line
 //! names of the limits and of heph's hello; nothing lifts the rest.
@@ -24,7 +26,6 @@ use std::path::{Path, PathBuf};
 const LIMITS: &str = "crates/plugin-abi/protocol/limits.txt";
 const HEPH: &str = "crates/plugin-abi/protocol/heph.txt";
 const AGREE: &str = "crates/plugin-abi/protocol/agree.vectors";
-const INCLUDE: &str = "crates/plugin-abi/include";
 const HEADER: &str = "crates/plugin-abi/include/heph_plugin.h";
 const RULES: &str = "crates/plugin-abi/include/heph_plugin.rules.md";
 const HELLO: &str = "proto/protocol/hello.proto";
@@ -112,7 +113,7 @@ pub fn compare(master: &Path, here: &Path) -> anyhow::Result<Report> {
     gate.limits(ledger.newest() > merged)?;
     gate.heph()?;
     gate.fixed_texts()?;
-    gate.first_pin()?;
+    gate.pinned(merged, ledger.newest())?;
     Ok(Report {
         merged,
         breaks: gate.breaks,
@@ -524,35 +525,20 @@ impl Gate<'_> {
         Ok(())
     }
 
-    /// Until the first published plugin is pinned nothing real stands for number 1, so the
-    /// protocol waits for the PR that pins it.
-    fn first_pin(&mut self) -> anyhow::Result<()> {
-        let pinned = |text: &str| {
-            let mut lines = text.lines().map(str::trim);
-            lines.any(|line| !line.is_empty() && !line.starts_with('#'))
-        };
-        let Some(master) = optional(&self.master.join(PINS))? else {
-            return Ok(());
-        };
-        let here = optional(&self.here.join(PINS))?.unwrap_or_default();
-        if pinned(&master) || pinned(&here) {
+    /// Who adds a number pins a published build of the one before. It can't be pinned with its own
+    /// number, for it is not published yet, and this way no release has to be followed by a PR.
+    fn pinned(&mut self, merged: u32, newest: u32) -> anyhow::Result<()> {
+        if newest <= merged {
             return Ok(());
         }
-        let mut protocol: BTreeSet<PathBuf> =
-            [LEDGER, LIMITS, HEPH, AGREE].map(PathBuf::from).into();
-        for dir in [SCHEMA, INCLUDE, REVS].map(Path::new) {
-            for root in [self.master, self.here] {
-                protocol.extend(files(&root.join(dir), dir)?);
-            }
-        }
-        for file in protocol {
-            if optional(&self.master.join(&file))? != optional(&self.here.join(&file))? {
-                let rule =
-                    format!("the protocol waits until {PINS} pins the first published plugin");
-                let instead = "land the PR that pins it first";
-                self.add(file, 1, rule, instead);
-                break;
-            }
+        let pins = optional(&self.here.join(PINS))?.unwrap_or_default();
+        let of_merged = format!("r{merged} ");
+        if !pins.lines().any(|line| line.starts_with(&of_merged)) {
+            let rule =
+                format!("number {newest} is added, and no published build of {merged} is pinned");
+            let instead =
+                "pin one in this PR: docs/PLUGIN_PROTOCOL.md, \"Pinning a published build\"";
+            self.add(PINS, 1, rule, instead);
         }
         Ok(())
     }
